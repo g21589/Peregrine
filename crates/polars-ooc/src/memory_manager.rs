@@ -28,6 +28,10 @@ use crate::spill_context::{
 };
 use crate::spill_token::{DynSpillToken, SpillStatus, TrySpillError};
 
+/// The share of the default budget, in percent, for queries that hold nothing but groups. Rows that
+/// a group-by stores are read only once more, so compressing them early costs little time.
+const GROUPS_BUDGET_PERCENT: u64 = 60;
+
 static MEMORY_MANAGER: LazyLock<MemoryManager> = LazyLock::new(MemoryManager::new);
 
 /// Return a reference to the global [`MemoryManager`].
@@ -50,11 +54,20 @@ pub struct MemoryManager {
     spill_done: Notify,
     // Number of live `OocActivity` guards.
     activity: AtomicU64,
-    /// The number of running queries, and the memory in use when the first of them began.
-    queries: Mutex<usize>,
+    queries: Mutex<Queries>,
+    /// The memory in use when the first of the running queries began.
     usage_before_queries: AtomicU64,
+    /// Whether all running queries hold nothing but groups.
+    holds_only_groups: AtomicBool,
     /// The memory held by results of running queries.
     results: AtomicU64,
+}
+
+/// The number of running queries, and of those that hold more than groups.
+#[derive(Default)]
+struct Queries {
+    running: usize,
+    with_full_budget: usize,
 }
 
 impl MemoryManager {
@@ -76,8 +89,9 @@ impl MemoryManager {
             reserved: AtomicU64::new(0),
             spill_done: Notify::new(),
             activity: AtomicU64::new(0),
-            queries: Mutex::new(0),
+            queries: Mutex::default(),
             usage_before_queries: AtomicU64::new(0),
+            holds_only_groups: AtomicBool::new(false),
             results: AtomicU64::new(0),
         }
     }
@@ -85,19 +99,37 @@ impl MemoryManager {
     /// Marks that a query runs until the guard is dropped. Memory that was in use before any
     /// query ran, such as frames of the user, does not count towards the default budget:
     /// spilling can't free it, and with it every query on a large frame would spill all it holds.
-    pub fn start_query(&self) -> QueryGuard {
+    ///
+    /// The default budget is smaller if all running queries have `holds_only_groups` set.
+    pub fn start_query(&self, holds_only_groups: bool) -> QueryGuard {
         let mut queries = self.queries.lock().unwrap();
-        if *queries == 0 {
+        if queries.running == 0 {
             self.usage_before_queries
                 .store(crate::estimate_memory_usage(), Ordering::Relaxed);
         }
-        *queries += 1;
-        QueryGuard(())
+        queries.running += 1;
+        queries.with_full_budget += usize::from(!holds_only_groups);
+        self.holds_only_groups
+            .store(queries.with_full_budget == 0, Ordering::Relaxed);
+        QueryGuard { holds_only_groups }
+    }
+
+    /// The memory that the running queries may take together, in bytes.
+    pub fn query_budget(&self) -> u64 {
+        self.for_queries(config().ooc_memory_budget_bytes())
+    }
+
+    fn for_queries(&self, bytes: u64) -> u64 {
+        if self.holds_only_groups.load(Ordering::Relaxed) && !config().ooc_memory_budget_is_set() {
+            bytes / 100 * GROUPS_BUDGET_PERCENT
+        } else {
+            bytes
+        }
     }
 
     /// The memory that may be in use before spilling.
     fn budget(&self) -> u64 {
-        self.above_usage_before_queries(config().ooc_memory_budget_bytes())
+        self.above_usage_before_queries(self.query_budget())
     }
 
     fn above_usage_before_queries(&self, bytes: u64) -> u64 {
@@ -144,7 +176,8 @@ impl MemoryManager {
         let usage = crate::estimate_memory_usage();
         let likely_incoming = self.est_prefetch_in_progress.load(Ordering::Relaxed)
             + self.reserved.load(Ordering::Relaxed);
-        let limit = self.above_usage_before_queries(config().ooc_memory_prefetch_bytes());
+        let prefetch_bytes = self.for_queries(config().ooc_memory_prefetch_bytes());
+        let limit = self.above_usage_before_queries(prefetch_bytes);
         (usage + likely_incoming) < limit
     }
 
@@ -600,14 +633,21 @@ impl Drop for OocActivity {
 }
 
 /// Marks a running query, see [`MemoryManager::start_query`].
-pub struct QueryGuard(());
+pub struct QueryGuard {
+    holds_only_groups: bool,
+}
 
 impl Drop for QueryGuard {
     fn drop(&mut self) {
         let mm = memory_manager();
         let mut queries = mm.queries.lock().unwrap();
-        *queries -= 1;
-        if *queries == 0 {
+        queries.running -= 1;
+        queries.with_full_budget -= usize::from(!self.holds_only_groups);
+        mm.holds_only_groups.store(
+            queries.running > 0 && queries.with_full_budget == 0,
+            Ordering::Relaxed,
+        );
+        if queries.running == 0 {
             mm.usage_before_queries.store(0, Ordering::Relaxed);
         }
     }

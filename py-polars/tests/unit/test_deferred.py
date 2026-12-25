@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import io
+import math
 import os
 import pickle
 from datetime import date, datetime, timedelta
@@ -14,6 +15,7 @@ import pytest
 
 import polars as pl
 from polars import _deferred
+from polars import selectors as cs
 from polars.exceptions import (
     ColumnNotFoundError,
     ComputeError,
@@ -462,6 +464,95 @@ def test_windows(
     for offset in np.random.default_rng(1).integers(-N, N, size=200).tolist():
         assert_frame_equal(deferred.slice(offset, 20), df.slice(offset, 20))
     assert deferred._deferred._contents is not None
+
+
+@pytest.mark.parametrize("min_part_size", [0, 100, 10_000])
+def test_parts(
+    path: Path,
+    df: pl.DataFrame,
+    plmonkeypatch: pytest.MonkeyPatch,
+    min_part_size: int,
+) -> None:
+    plmonkeypatch.setattr(_deferred, "WINDOW_SIZE", 3000)
+    plmonkeypatch.setattr(_deferred, "MIN_PART_SIZE", min_part_size)
+    operations = [
+        lambda part: part,
+        lambda part: part["a"],
+        lambda part: part["a"].sum(),
+        lambda part: part.filter(pl.col("a") > 3),
+        lambda part: part.group_by("a", maintain_order=True).agg(pl.all()),
+        lambda part: part.slice(1, 2),
+        lambda part: part.rechunk().n_chunks("all"),
+        lambda part: part.with_columns(x=pl.col("a").cum_sum()),
+        lambda part: part.rows(),
+        lambda part: part.columns,
+        lambda part: (part.estimated_size() > 0) == (part.height > 0),
+    ]
+    for by, include_key in [("b", True), ("c", False)]:
+        expected = df.partition_by(by, include_key=include_key)
+        parts = pl.read_parquet(path).partition_by(by, include_key=include_key)
+        assert all(is_deferred(part) for part in parts)
+        assert [part.height for part in parts] == [part.height for part in expected]
+        order = np.random.default_rng(1).integers(0, len(parts), size=100).tolist()
+        for i in [*range(len(parts)), *order]:
+            for operation in operations:
+                actual = operation(parts[i])
+                if isinstance(actual, pl.DataFrame):
+                    assert_frame_equal(actual, operation(expected[i]))
+                elif isinstance(actual, pl.Series):
+                    assert_series_equal(actual, operation(expected[i]))
+                else:
+                    assert actual == operation(expected[i])
+
+    as_dict = pl.read_parquet(path).partition_by("b", "c", as_dict=True)
+    assert list(as_dict) == list(df.partition_by("b", "c", as_dict=True))
+    with pytest.raises(ValueError, match="cannot use `partition_by`"):
+        pl.read_parquet(path).partition_by(
+            "b", maintain_order=False, include_key=False, as_dict=True
+        )
+
+
+def test_zeros_as_keys_of_parts(tmp_path: Path) -> None:
+    df = pl.DataFrame({"f": [-0.0, 1.0, 0.0, 1.0]})
+    df.write_parquet(tmp_path / "data.parquet")
+    deferred = pl.read_parquet(tmp_path / "data.parquet")
+    for include_key in [True, False]:
+        parts = deferred.partition_by("f", as_dict=True, include_key=include_key)
+        expected = df.partition_by("f", as_dict=True, include_key=include_key)
+        assert str(list(parts)) == str(list(expected))
+
+
+@pytest.mark.parametrize("n_rows", [3, 100_000, 1_500_000])
+@pytest.mark.parametrize("with_replacement", [True, False])
+def test_gathering_many_rows(
+    tmp_path: Path,
+    plmonkeypatch: pytest.MonkeyPatch,
+    n_rows: int,
+    with_replacement: bool,
+) -> None:
+    # The rows are divided into parts of about 600,000 rows.
+    n = 1_600_000
+    row = pl.int_range(n, eager=True)
+    df = pl.DataFrame(
+        {
+            "i": row,
+            "text": "a longer text " + (row % 1000).cast(pl.String),
+            "null": pl.select(pl.when(row % 3 > 0).then(row % 7 == 0)).to_series(),
+            "list": pl.select(pl.concat_list(row, row + 1)).to_series(),
+        }
+    )
+    df.write_parquet(tmp_path / "data.parquet")
+    deferred = pl.read_parquet(tmp_path / "data.parquet")
+    rows = row.sample(n_rows, with_replacement=with_replacement, seed=1, shuffle=True)
+    actual = deferred[rows]
+    assert_frame_equal(actual, df[rows])
+    assert_frame_equal(deferred.filter(pl.col("i") > 5)[rows[:2]], df[6:][rows[:2]])
+
+    # Results that are not small are kept compressed.
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "1")
+    actual = pl.read_parquet(tmp_path / "data.parquet")[rows]
+    assert is_deferred(actual) == (n_rows > 3)
+    assert_frame_equal(actual, df[rows])
 
 
 def test_changing_a_column_that_is_kept(path: Path, df: pl.DataFrame) -> None:
@@ -1361,6 +1452,230 @@ def test_text_files(
     if isinstance(expected, pl.DataFrame):
         assert not is_deferred(expected)
         assert_same(first, [expected.head(3), expected.max(), expected.height])
+    assert_same(actual, expected)
+
+
+@pytest.fixture
+def cells(tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
+    """The rows of a pivot in memory, and deferred."""
+    n = pl.int_range(3000)
+    order = (n * 7919) % 3001
+    pl.select(
+        text=pl.when(order % 6 != 0).then(pl.format("t {}", order % 6)),
+        float=pl.Series([0.0, -0.0, math.nan, None, 1.5]).gather(order % 5),
+        day=pl.lit(date(2020, 1, 1)) + pl.duration(days=order % 4),
+        flag=order % 3 == 0,
+        category=pl.format("c {}", order % 4).cast(pl.Categorical),
+        a=pl.when(order % 11 != 0).then(order),
+        b=(order % 100).cast(pl.Int8),
+        c=(order / 7).cast(pl.Float32),
+        d=pl.when(order % 5 > 0).then(order.cast(pl.Decimal(10, 2))),
+        e=pl.format("text {}", order),
+        f=order.cast(pl.Duration("ms")),
+    ).write_parquet(tmp_path / "cells.parquet", row_group_size=700)
+    deferred = pl.read_parquet(tmp_path / "cells.parquet")
+    assert is_deferred(deferred)
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    return pl.read_parquet(tmp_path / "cells.parquet"), deferred
+
+
+@pytest.mark.parametrize(
+    ("pivot", "computes_cells"),
+    [
+        *(
+            (
+                lambda df, f=f: df.drop("float").pivot(
+                    "text", index="day", aggregate_function=f
+                ),
+                True,
+            )
+            for f in ("first", "last", "min", "max", "len")
+        ),
+        *(
+            (
+                lambda df, f=f: df.pivot(
+                    "text",
+                    index="float",
+                    values=["a", "b", "c", "d", "f", "flag"],
+                    aggregate_function=f,
+                ),
+                True,
+            )
+            for f in ("sum", "mean", "median")
+        ),
+        (lambda df: df.pivot("float", index="text", values="a"), None),
+        (lambda df: df.pivot(["text", "flag"], index=["day", "float"]), None),
+        (
+            lambda df: (
+                df.unique("day", keep="first", maintain_order=True)
+                .sort("a")
+                .pivot("day", index="flag", values="a")
+            ),
+            False,
+        ),
+        (
+            lambda df: df.pivot(
+                ["day", "category"],
+                index=["text", "float"],
+                values="a",
+                aggregate_function="sum",
+            ),
+            True,
+        ),
+        (
+            lambda df: df.pivot(
+                "category",
+                index=cs.boolean(),
+                values=["a", "c"],
+                aggregate_function="len",
+                sort_columns=True,
+                separator=":",
+            ),
+            True,
+        ),
+        (
+            lambda df: df.pivot(
+                "text",
+                on_columns=["t 5", "missing", None],
+                index="day",
+                values="b",
+                aggregate_function="sum",
+                column_naming="combine",
+            ),
+            True,
+        ),
+        (
+            lambda df: df.select("text", "flag", "a").pivot(
+                "text", values="a", aggregate_function="max"
+            ),
+            True,
+        ),
+        (
+            lambda df: df.pivot(
+                "text", index="day", values="a", aggregate_function=pl.element().max()
+            ),
+            False,
+        ),
+        # A column of values can be a key too.
+        (
+            lambda df: df.pivot(
+                "text", index="day", values="text", aggregate_function="len"
+            ),
+            False,
+        ),
+        # There are as many cells as rows.
+        (
+            lambda df: df.pivot(
+                "text", index="e", values="a", aggregate_function="first"
+            ),
+            False,
+        ),
+        # These fail.
+        (
+            lambda df: df.pivot(
+                "text", index="day", values="e", aggregate_function="mean"
+            ),
+            None,
+        ),
+        (
+            lambda df: df.pivot(
+                "text", index="day", values="category", aggregate_function="sum"
+            ),
+            None,
+        ),
+        (lambda df: df.pivot("x", index="day", aggregate_function="sum"), None),
+        (lambda df: df.pivot("text", aggregate_function="sum"), None),
+        (
+            lambda df: df.pivot(
+                "text", index="day", values="a", aggregate_function="item"
+            ),
+            None,
+        ),
+        (
+            lambda df: df.pivot(
+                "text", index="day", values="a", aggregate_function="count"
+            ),
+            None,
+        ),
+    ],
+)
+def test_pivot(
+    cells: tuple[pl.DataFrame, pl.DataFrame],
+    pivot: Callable[[pl.DataFrame], Any],
+    computes_cells: bool | None,
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    computed = []
+
+    def pivot_cells(*args: Any) -> Any:
+        computed.append(original(*args))
+        return computed[-1]
+
+    original = _deferred.pivot_cells
+    plmonkeypatch.setattr(_deferred, "pivot_cells", pivot_cells)
+    df, deferred = cells
+    expected = outcome(lambda: pivot(df))
+    computed.clear()
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
+    actual = outcome(lambda: pivot(deferred))
+    if isinstance(expected, tuple):
+        # Several cells are not valid, and any of them can raise the error.
+        assert actual[0] == expected[0]
+    else:
+        # The order in which the rows of a cell are added is not the same.
+        assert_frame_equal(actual, expected, rel_tol=1e-5)
+        assert str(actual.select(cs.exclude(cs.float()))) == str(
+            expected.select(cs.exclude(cs.float()))
+        )
+    assert any(cells is not None for cells in computed) == bool(computes_cells)
+    assert isinstance(expected, tuple) == (computes_cells is None)
+
+
+@pytest.mark.parametrize("compression", ["uncompressed", "lz4", "zstd"])
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda path: pl.read_ipc(path),
+        lambda path: pl.read_ipc(str(path), columns=["d", "a"]),
+        lambda path: pl.read_ipc(path, columns=[2, 0]),
+        lambda path: pl.read_ipc(path, n_rows=4000),
+        lambda path: pl.read_ipc(path, row_index_name="n", row_index_offset=3),
+        lambda path: pl.read_ipc(path.parent / "*.arrow"),
+        lambda path: pl.read_ipc(path.read_bytes()),
+        lambda path: pl.read_ipc(io.BytesIO(path.read_bytes())),
+        lambda path: pl.read_ipc(path)["sorted"].flags,
+        lambda path: pl.read_ipc(path).sort("sorted").head(3000),
+        # These fail.
+        lambda path: pl.read_ipc(path, columns=["e"]),
+        lambda path: pl.read_ipc(path.parent / "missing.arrow"),
+        lambda path: pl.read_ipc(path.read_bytes()[:-1000]),
+        lambda path: pl.read_ipc(b"damaged" * 1000),
+    ],
+)
+def test_ipc_files(
+    tmp_path: Path,
+    compression: Any,
+    read: Callable[[Path], Any],
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "data.arrow"
+    n = pl.int_range(5000)
+    pl.select(
+        a=n,
+        b=pl.when(n % 7 != 0).then(n / 8),
+        c=pl.format("text {}", n % 9).cast(pl.Categorical),
+        d=pl.struct(x=n, y=pl.concat_list(n, n)),
+        sorted=n.sort(descending=True),
+        when=pl.lit(datetime(2020, 1, 1)) + pl.duration(minutes=n),
+    ).write_ipc(path, compression=compression, record_batch_size=1000)
+
+    actual = outcome(lambda: read(path))
+    if isinstance(actual, pl.DataFrame):
+        assert is_deferred(actual)
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    expected = outcome(lambda: read(path))
+    if isinstance(expected, pl.DataFrame):
+        assert not is_deferred(expected)
     assert_same(actual, expected)
 
 

@@ -191,6 +191,15 @@ def csv_session(pl, data):
     )
 
 
+@query(float_sum=True)
+def ipc_session(pl, data):
+    """Read an Arrow file, and use it a few times."""
+    df = pl.read_ipc(data / "fact.arrow")
+    users = df.filter(pl.col("price") > 50).select(pl.col("user").n_unique()).item()
+    by_category = df.group_by("category").agg(pl.col("price").mean()).sort("category")
+    return by_category.with_columns(users=pl.lit(users))
+
+
 @query(ordered=False, float_sum=True)
 def session(pl, data):
     """Many operations on a table that is read once, as in a report or a notebook."""

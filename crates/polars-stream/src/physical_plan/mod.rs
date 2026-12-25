@@ -1221,6 +1221,53 @@ fn split_wide_rows(
     }
 }
 
+/// Whether the groups of group-bys are all that a plan holds in memory, apart from its result.
+pub fn holds_only_groups(phys_sm: &DenseSlotMap<PhysNodeKey, PhysNode>) -> bool {
+    let mut has_groups = false;
+    for node in phys_sm.values() {
+        match node.kind() {
+            PhysNodeKind::GroupBy { .. } => has_groups = true,
+            PhysNodeKind::InMemorySource { .. }
+            | PhysNodeKind::CompressedSource { .. }
+            | PhysNodeKind::MultiScan { .. }
+            | PhysNodeKind::Select { .. }
+            | PhysNodeKind::InputIndependentSelect { .. }
+            | PhysNodeKind::WithRowIndex { .. }
+            | PhysNodeKind::Filter { .. }
+            | PhysNodeKind::SimpleProjection { .. }
+            | PhysNodeKind::Map { .. }
+            | PhysNodeKind::Reduce { .. }
+            | PhysNodeKind::StreamingSlice { .. }
+            | PhysNodeKind::InMemorySink { .. }
+            | PhysNodeKind::CallbackSink { .. } => {},
+            _ => return false,
+        }
+    }
+    has_groups
+}
+
+/// Lets scans read files without mapping them if a callback gets the rows and all columns are
+/// read. Other plans can depend on columns in mapped files, which take no other memory.
+fn copy_files(root: PhysNodeKey, phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>) {
+    if !matches!(phys_sm[root].kind(), PhysNodeKind::CallbackSink { .. }) {
+        return;
+    }
+    visit_nodes_mut(vec![root], phys_sm, |key, phys_sm| {
+        if let PhysNodeKind::MultiScan {
+            file_reader_builder,
+            file_schema,
+            output_schema,
+            ..
+        } = phys_sm[key].kind()
+            && file_schema
+                .iter_names()
+                .all(|name| output_schema.contains(name))
+        {
+            file_reader_builder.set_copy_files();
+        }
+    });
+}
+
 /// Sets `rechunk_input` on any `Select` node directly feeding into a `GroupBy`.
 ///
 /// The group-by consumes the selected key/aggregation columns in bulk, so it is
@@ -1274,6 +1321,7 @@ pub fn build_physical_plan(
     fuse_drops(vec![phys_root.node], phys_sm, &mut phys_to_ir);
     drop_unused_window_columns(vec![phys_root.node], phys_sm, expr_arena);
     split_wide_rows(vec![phys_root.node], phys_sm, expr_arena);
+    copy_files(phys_root.node, phys_sm);
 
     // TODO: remove this after fusing pre-select into group-by node.
     rechunk_group_by_inputs(vec![phys_root.node], phys_sm);

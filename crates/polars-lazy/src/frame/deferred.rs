@@ -14,11 +14,12 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "parquet")]
 use polars_arrow::array::Array;
-#[cfg(feature = "parquet")]
+use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_arrow::compute::concatenate::concatenate;
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::prelude::*;
+use polars_core::runtime::RAYON;
 use polars_core::series::IsSorted;
 use polars_core::utils::accumulate_dataframes_vertical;
 #[cfg(feature = "dynamic_group_by")]
@@ -29,13 +30,14 @@ use polars_plan::prelude::*;
 use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
 use polars_stream::adds_floats;
 use polars_stream::compressed_table::{
-    CompressedScan, CompressedTable, CompressedTableBuilder, release_unused_memory,
+    CompressedFrame, CompressedScan, CompressedTable, CompressedTableBuilder, release_unused_memory,
 };
 use polars_utils::arena::{Arena, Node};
 use polars_utils::regex_cache::compile_regex;
 #[cfg(feature = "parquet")]
 use polars_utils::source_file::{FileCache, SourceFile};
 use polars_utils::unitvec;
+use rayon::prelude::*;
 
 use crate::prelude::*;
 
@@ -288,6 +290,13 @@ const MAX_DEFERRED_NODES: usize = 32;
 /// Columns that are computed from whole columns are computed in groups that take up to this many
 /// bytes.
 const MAX_COMPUTED_TOGETHER: usize = 64 << 20;
+
+/// The rows that are gathered are divided into up to this many parts, each of which takes a bit for
+/// every row of the input.
+const MAX_GATHER_PARTS: usize = 16;
+
+/// The parts of the rows that are gathered have at least this many rows, unless there is only one.
+const MIN_GATHER_ROWS: usize = 512 * 1024;
 
 /// Plans that compute more are not run again for every operation on their result.
 const MAX_CHEAP_OPERATIONS: usize = 8;
@@ -809,19 +818,96 @@ impl LazyFrame {
             return Ok(Collected::Plain(df));
         }
         let schema = self.collect_schema()?;
-        let eager = self.clone().with_optimizations(deferred_opt_flags(false));
-        let can_stream = match engine_for(&eager)? {
-            Some((engine, _)) => {
-                self = eager;
-                matches!(engine, Engine::Streaming)
-            },
-            None => {
-                let plan = self.deferred_ir()?;
-                (plan.lp_arena.iter(plan.lp_top)).all(|(_, ir)| can_stream(ir, &plan))
-            },
-        };
+        let can_stream = self.set_flags_for_engine()?;
         let min_bytes = min_bytes.unwrap_or_else(min_compressed_bytes);
         collect_stored(self, &schema, can_stream, min_bytes)
+    }
+
+    /// Prepares this plan to run. Returns whether the streaming engine can run it.
+    fn set_flags_for_engine(&mut self) -> PolarsResult<bool> {
+        let eager = self.clone().with_optimizations(deferred_opt_flags(false));
+        if let Some((engine, _)) = engine_for(&eager)? {
+            *self = eager;
+            return Ok(matches!(engine, Engine::Streaming));
+        }
+        let plan = self.deferred_ir()?;
+        Ok((plan.lp_arena.iter(plan.lp_top)).all(|(_, ir)| can_stream(ir, &plan)))
+    }
+
+    /// Returns the rows of this plan at some positions, which have to be smaller than `height`, in
+    /// that order. The result is compressed if it takes `min_bytes` bytes or more.
+    ///
+    /// Reads the plan once. Each row that is needed is first put with the others that end up in the
+    /// same part of the result, so that one part at a time has to be read in another order.
+    pub fn gather_rows(
+        mut self,
+        positions: &[IdxSize],
+        height: usize,
+        min_bytes: usize,
+    ) -> PolarsResult<Collected> {
+        let schema = self.collect_schema()?;
+        if !self.set_flags_for_engine()? || !can_compress(&schema) {
+            let positions = IdxCa::from_slice(PlSmallStr::EMPTY, positions);
+            return Ok(Collected::Plain(self.collect()?.take(&positions)?));
+        }
+
+        if positions.is_empty() {
+            return Ok(Collected::Plain(DataFrame::empty_with_schema(&schema)));
+        }
+        let part_rows = positions.len().div_ceil(MAX_GATHER_PARTS);
+        let part_rows = part_rows
+            .max(MIN_GATHER_ROWS)
+            .next_multiple_of(CompressedTable::BLOCK_ROWS);
+        let parts = RAYON.install(|| {
+            let positions = positions.par_chunks(part_rows);
+            positions
+                .map(|rows| GatherPart::new(rows, height))
+                .collect()
+        });
+        let sink: Arc<Mutex<(usize, Vec<GatherPart>)>> = Arc::new(Mutex::new((0, parts)));
+        let callback = {
+            let sink = sink.clone();
+            PlanCallback::new(move |df: DataFrame| {
+                let (offset, parts) = &mut *sink.lock().unwrap();
+                RAYON.install(|| {
+                    let parts = parts.par_iter_mut();
+                    parts.try_for_each(|part| part.push(&df, *offset))
+                })?;
+                *offset += df.height();
+                Ok(false)
+            })
+        };
+        // Larger frames than usual, as each part takes only some of the rows.
+        let batch_rows = 4 * CompressedTable::BLOCK_ROWS;
+        self.sink_batches(callback, true, NonZeroUsize::new(batch_rows))?
+            .collect_with_engine(Engine::Streaming)?;
+
+        let (n_rows, parts) = std::mem::take(&mut *sink.lock().unwrap());
+        assert_eq!(n_rows, height);
+        let is_single = parts.len() == 1;
+        let mut builder = CompressedTableBuilder::default();
+        for (part, positions) in parts.into_iter().zip(positions.chunks(part_rows)) {
+            let (df, rows) = part.finish(positions)?;
+            let bytes = df.estimated_size(false) as f64 * rows.len() as f64 / df.height() as f64;
+            if is_single && bytes < min_bytes as f64 {
+                // SAFETY: `finish` returns rows of `df`.
+                let df = unsafe { df.take_slice_unchecked(&rows) };
+                return Ok(Collected::Plain(df));
+            }
+            let n_threads = RAYON.current_num_threads();
+            for rows in rows.chunks(CompressedTable::BLOCK_ROWS * n_threads) {
+                let blocks: Vec<DataFrame> = RAYON.install(|| {
+                    rows.par_chunks(CompressedTable::BLOCK_ROWS)
+                        // SAFETY: as above.
+                        .map(|rows| unsafe { df.take_slice_unchecked_impl(rows, false) })
+                        .collect()
+                });
+                blocks.into_iter().for_each(|df| builder.push(df));
+            }
+        }
+        let table = builder.finish();
+        release_unused_memory();
+        Ok(Collected::Compressed(table))
     }
 
     fn has_source(&self, f: impl Fn(&DslPlan) -> bool) -> bool {
@@ -1287,6 +1373,66 @@ fn chunks_of_expr(
 
 fn chunk_lengths(column: &Column) -> Option<Arc<[usize]>> {
     Some(column.as_series()?.chunk_lengths().collect())
+}
+
+/// A part of the result of [`LazyFrame::gather_rows`].
+struct GatherPart {
+    /// Which rows of the input this part needs.
+    is_needed: Bitmap,
+    /// These rows, in the order of the input.
+    rows: Vec<CompressedFrame>,
+}
+
+impl GatherPart {
+    fn new(positions: &[IdxSize], height: usize) -> Self {
+        let mut is_needed = MutableBitmap::from_len_zeroed(height);
+        for position in positions {
+            is_needed.set(*position as usize, true);
+        }
+        Self {
+            is_needed: is_needed.freeze(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Takes the rows that this part needs from a part of the input that starts at `offset`.
+    fn push(&mut self, df: &DataFrame, offset: usize) -> PolarsResult<()> {
+        let is_needed = self.is_needed.clone().sliced(offset, df.height());
+        if is_needed.set_bits() > 0 {
+            let is_needed = BooleanChunked::from_bitmap(PlSmallStr::EMPTY, is_needed);
+            let rows = df.filter_seq(&is_needed)?;
+            self.rows.push(CompressedFrame::new(&rows));
+        }
+        Ok(())
+    }
+
+    /// Returns the rows that this part needs, and for each position, its row among these.
+    fn finish(self, positions: &[IdxSize]) -> PolarsResult<(DataFrame, Vec<IdxSize>)> {
+        let mut words = self.is_needed.fast_iter_u64();
+        let mut blocks: Vec<u64> = words.by_ref().collect();
+        blocks.extend(words.remainder().0);
+        // How many rows are needed before each block of 64 rows.
+        let mut n_before = Vec::with_capacity(blocks.len());
+        let mut n_rows = 0;
+        for block in &blocks {
+            n_before.push(n_rows);
+            n_rows += block.count_ones() as IdxSize;
+        }
+        // The number of the row among those that are needed.
+        let row = |position: &IdxSize| {
+            let block = *position as usize / 64;
+            let before = blocks[block] & ((1 << (position % 64)) - 1);
+            n_before[block] + before.count_ones() as IdxSize
+        };
+        let (rows, frames): (Vec<IdxSize>, Vec<DataFrame>) = RAYON.install(|| {
+            let frames = self.rows.into_par_iter().map(|df| df.decompress());
+            (positions.par_iter().map(row).collect(), frames.collect())
+        });
+        let mut df = accumulate_dataframes_vertical(frames)?;
+        df.rechunk_mut_par();
+        assert_eq!(df.height(), n_rows as usize);
+        Ok((df, rows))
+    }
 }
 
 /// Moves the values of a Series into chunks of these lengths, one chunk at a time.
@@ -1831,21 +1977,24 @@ fn collect_stored(
     }
 }
 
+fn can_compress(schema: &Schema) -> bool {
+    // Encoded rows (`BinaryOffset`) only leave the engine in tests.
+    let mut dtypes = schema.iter_values();
+    dtypes.all(|dtype| !dtype.contains_objects() && *dtype != DataType::BinaryOffset)
+}
+
 fn run_and_store(
     ldf: LazyFrame,
     schema: &Schema,
     can_stream: bool,
     min_compressed_bytes: usize,
 ) -> PolarsResult<Collected> {
-    // Encoded rows (`BinaryOffset`) only leave the engine in tests.
-    let has_objects = schema
-        .iter_values()
-        .any(|dtype| dtype.contains_objects() || *dtype == DataType::BinaryOffset);
-    if has_objects || !can_stream {
+    let can_compress = can_compress(schema);
+    if !can_compress || !can_stream {
         let df = ldf.collect()?;
         let is_small = df.estimated_size(false) < min_compressed_bytes;
         let rows = Collected::Plain(df);
-        return Ok(if has_objects || is_small {
+        return Ok(if !can_compress || is_small {
             rows
         } else {
             Collected::Compressed(rows.compress())
