@@ -626,6 +626,25 @@ def test_large_results_stay_compressed(
     assert_frame_equal(actual, expected)
 
 
+@pytest.mark.parametrize("n_rows", [0, 1, N])
+def test_kept_results_have_the_types_that_were_computed(
+    path: Path, df: pl.DataFrame, n_rows: int, plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+
+    def compute(df: pl.DataFrame) -> pl.DataFrame:
+        # Polars plans a column of integers, but computes floats.
+        weighted = pl.col("a").rolling_sum(3, weights=[0.25, 0.5, 0.25])
+        df = df.filter(pl.col("a") < n_rows).with_columns(x=weighted)
+        return df.with_columns(y=pl.col("x").shift(1), z=pl.col("c").reverse())
+
+    actual, expected = compute(pl.read_parquet(path)), compute(df)
+    assert is_deferred(actual)
+    assert actual.schema == expected.schema
+    assert_frame_equal(actual.select(pl.all()), expected)
+    assert_frame_equal(actual.unpivot(index="a"), expected.unpivot(index="a"))
+
+
 def test_results_that_are_cheap_to_compute_are_not_kept(
     path: Path, df: pl.DataFrame
 ) -> None:

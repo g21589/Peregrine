@@ -279,8 +279,8 @@ const MAX_CONCATENATED: usize = 4096;
 /// loop.
 const MAX_DEFERRED_NODES: usize = 32;
 
-/// Large results of expressions that need whole columns are computed one after another, until they
-/// take less than this many bytes together.
+/// Columns that are computed from whole columns are computed in groups that take up to this many
+/// bytes.
 const MAX_COMPUTED_TOGETHER: usize = 64 << 20;
 
 /// Plans that compute more are not run again for every operation on their result.
@@ -402,13 +402,24 @@ impl LazyFrame {
     /// Computes the given columns of a plan, see [`Deferral`], and replaces them by their contents.
     pub fn store_computed_columns(self, names: Vec<PlSmallStr>) -> PolarsResult<LazyFrame> {
         let mut height = known_height(&self.deferred_ir()?);
-        if height.is_none()
-            && let DslPlan::HStack { input, .. } | DslPlan::Select { input, .. } =
-                &self.logical_plan
-        {
-            height = Some(LazyFrame::from(input.as_ref().clone()).count_rows()?);
-        }
         let mut computed = Vec::new();
+        if let Some(mut input) = self.projection_input() {
+            if height.is_none() {
+                height = Some(input.clone().count_rows()?);
+            }
+            if height == Some(0) {
+                // Without rows, the streaming engine returns the types of the plan, which can
+                // differ from those that the in-memory engine computes.
+                let schema = input.collect_schema()?;
+                let columns: Vec<_> = names.into_iter().map(col).collect();
+                let empty = DataFrame::empty_with_schema(&schema).lazy();
+                let empty = self.with_projection_input(empty).select(columns);
+                computed.push(Collected::Plain(
+                    empty.with_optimizations(OptFlags::EAGER).collect()?,
+                ));
+                return self.with_computed_columns(computed);
+            }
+        }
         for names in self.columns_to_compute_together(names)? {
             let columns: Vec<_> = names.into_iter().map(col).collect();
             let rows = self.clone().select(columns).collect_compressed(None)?;
@@ -420,6 +431,25 @@ impl LazyFrame {
             computed.push(rows);
         }
         self.with_computed_columns(computed)
+    }
+
+    /// The input if the last operation computes columns.
+    fn projection_input(&self) -> Option<LazyFrame> {
+        match &self.logical_plan {
+            DslPlan::HStack { input, .. } | DslPlan::Select { input, .. } => {
+                Some(input.as_ref().clone().into())
+            },
+            _ => None,
+        }
+    }
+
+    /// Replaces the input of the operation that computes columns.
+    fn with_projection_input(&self, new: LazyFrame) -> LazyFrame {
+        let mut plan = self.logical_plan.clone();
+        if let DslPlan::HStack { input, .. } | DslPlan::Select { input, .. } = &mut plan {
+            *input = Arc::new(new.logical_plan);
+        }
+        plan.into()
     }
 
     fn count_rows(self) -> PolarsResult<usize> {
@@ -478,11 +508,9 @@ impl LazyFrame {
     /// stored result of that one. Then the other columns need not be computed at once. Returns
     /// `None` for all other plans.
     pub fn with_stored_input(&self) -> PolarsResult<Option<LazyFrame>> {
-        let (DslPlan::HStack { input, .. } | DslPlan::Select { input, .. }) = &self.logical_plan
-        else {
+        let Some(input) = self.projection_input() else {
             return Ok(None);
         };
-        let mut input = LazyFrame::from(input.as_ref().clone());
         let Some(deferral) = input.deferral()? else {
             return Ok(None);
         };
@@ -501,21 +529,13 @@ impl LazyFrame {
             input.into_derived(deferral.height)?
         } else {
             // Computing its columns one after another would take long.
-            let schema = input.collect_schema()?;
-            input.collect_compressed(None)?.into_lazy(schema)?
+            input.collect_compressed(None)?.into_lazy()?
         };
-        let mut plan = self.logical_plan.clone();
-        let (DslPlan::HStack { input: old, .. } | DslPlan::Select { input: old, .. }) = &mut plan
-        else {
-            unreachable!()
-        };
-        *old = Arc::new(input.logical_plan);
-        Ok(Some(LazyFrame::from(plan)))
+        Ok(Some(self.with_projection_input(input)))
     }
 
     /// Replaces the computed columns of a plan, see [`Deferral`], by their contents.
-    fn with_computed_columns(mut self, computed: Vec<Collected>) -> PolarsResult<LazyFrame> {
-        let schema = self.collect_schema()?;
+    fn with_computed_columns(self, computed: Vec<Collected>) -> PolarsResult<LazyFrame> {
         let plan = self.deferred_ir()?;
         let columns = stored_columns(plan.lp_top, &plan.lp_arena, &plan.expr_arena)
             .ok_or_else(|| polars_err!(InvalidOperation: "the plan does not keep its rows"))?;
@@ -572,13 +592,7 @@ impl LazyFrame {
             inputs.push(LazyFrame::from(source).select(from_source).logical_plan);
         }
         if let Some(table) = table {
-            let names = table.names().cloned();
-            let schema = names.map(|name| {
-                let dtype = schema.get(&name).unwrap().clone();
-                (name, dtype)
-            });
-            let scan = scan_table(table.clone(), Arc::new(schema.collect()))?;
-            inputs.push(scan.logical_plan);
+            inputs.push(scan_table(table)?.logical_plan);
         }
         if !in_memory.is_empty() {
             let df = DataFrame::new_infer_height(in_memory)?;
@@ -1332,8 +1346,9 @@ fn scan_derived(derived: Arc<dyn AnonymousScan>, schema: SchemaRef) -> PolarsRes
     LazyFrame::anonymous_scan(derived, args)
 }
 
-/// Returns a plan that reads a table with this schema.
-fn scan_table(table: CompressedTable, schema: SchemaRef) -> PolarsResult<LazyFrame> {
+/// Returns a plan that reads a table.
+fn scan_table(table: CompressedTable) -> PolarsResult<LazyFrame> {
+    let schema: SchemaRef = Arc::new(table.schema());
     let contents = DerivedColumns {
         height: Some(table.height()),
         table: Some(table),
@@ -1366,11 +1381,11 @@ impl Collected {
         }
     }
 
-    /// Returns a plan that reads these rows, which have the given schema.
-    pub fn into_lazy(self, schema: SchemaRef) -> PolarsResult<LazyFrame> {
+    /// Returns a plan that reads these rows.
+    pub fn into_lazy(self) -> PolarsResult<LazyFrame> {
         match self {
             Self::Plain(df) => Ok(df.lazy()),
-            Self::Compressed(table) => scan_table(table, schema),
+            Self::Compressed(table) => scan_table(table),
         }
     }
 
@@ -1386,7 +1401,8 @@ impl Collected {
         match self {
             Self::Plain(df) => {
                 let mut builder = CompressedTableBuilder::default();
-                for start in (0..df.height()).step_by(CompressedTable::BLOCK_ROWS) {
+                // The table gets its columns from the first block.
+                for start in (0..df.height().max(1)).step_by(CompressedTable::BLOCK_ROWS) {
                     builder.push(df.slice((start, CompressedTable::BLOCK_ROWS)));
                 }
                 builder.finish()
@@ -1429,7 +1445,10 @@ fn run_and_store(
     can_stream: bool,
     min_compressed_bytes: usize,
 ) -> PolarsResult<Collected> {
-    let has_objects = schema.iter_values().any(|dtype| dtype.contains_objects());
+    // Encoded rows (`BinaryOffset`) only leave the engine in tests.
+    let has_objects = schema
+        .iter_values()
+        .any(|dtype| dtype.contains_objects() || *dtype == DataType::BinaryOffset);
     if has_objects || !can_stream {
         let df = ldf.collect()?;
         let is_small = df.estimated_size(false) < min_compressed_bytes;

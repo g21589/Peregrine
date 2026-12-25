@@ -20,7 +20,7 @@ use rayon::prelude::*;
 pub struct CompressedTableBuilder {
     /// Frames that are not compressed yet.
     pending: Vec<DataFrame>,
-    names: Vec<PlSmallStr>,
+    schema: SchemaRef,
     columns: Vec<Vec<CompressedFrame>>,
     height: usize,
 }
@@ -44,7 +44,7 @@ impl CompressedTableBuilder {
             return;
         };
         if self.columns.is_empty() {
-            self.names = first.get_column_names_owned();
+            self.schema = first.schema().clone();
             self.columns.resize_with(first.width(), Vec::new);
         }
         let (n_columns, n_frames) = (first.width(), pending.len());
@@ -69,12 +69,26 @@ impl CompressedTableBuilder {
 
     pub fn finish(mut self) -> CompressedTable {
         self.compress();
-        let blocks = self.columns.into_iter().map(Arc::from);
+        let fields = self.schema.iter_names_and_dtypes();
+        let columns = fields.zip(self.columns).map(|((name, dtype), blocks)| {
+            let column = TableColumn {
+                dtype: dtype.clone(),
+                blocks: blocks.into(),
+            };
+            (name.clone(), column)
+        });
         CompressedTable {
-            columns: self.names.into_iter().zip(blocks).collect(),
+            columns: columns.collect(),
             height: self.height,
         }
     }
+}
+
+#[derive(Clone)]
+struct TableColumn {
+    /// The type of the contents, which can differ from the one that a plan promised.
+    dtype: DataType,
+    blocks: Arc<[CompressedFrame]>,
 }
 
 /// Columns that are kept compressed, in blocks that can be read one at a time.
@@ -82,8 +96,7 @@ impl CompressedTableBuilder {
 /// All columns have the same blocks, so columns can be added later.
 #[derive(Clone, Default)]
 pub struct CompressedTable {
-    /// The blocks of every column.
-    columns: PlIndexMap<PlSmallStr, Arc<[CompressedFrame]>>,
+    columns: PlIndexMap<PlSmallStr, TableColumn>,
     height: usize,
 }
 
@@ -105,12 +118,19 @@ impl CompressedTable {
 
     /// The number of bytes the columns take up in memory.
     pub fn size(&self) -> usize {
-        let blocks = self.columns.values().flat_map(|blocks| blocks.iter());
+        let blocks = self.columns.values().flat_map(|c| c.blocks.iter());
         blocks.map(|block| block.size()).sum()
     }
 
     pub fn names(&self) -> impl Iterator<Item = &PlSmallStr> {
         self.columns.keys()
+    }
+
+    pub fn schema(&self) -> Schema {
+        let columns = self.columns.iter();
+        columns
+            .map(|(name, column)| (name.clone(), column.dtype.clone()))
+            .collect()
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -119,7 +139,7 @@ impl CompressedTable {
 
     /// Whether a column can be flagged as sorted when it is read.
     pub fn may_be_flagged_as_sorted(&self, name: &str) -> bool {
-        let mut blocks = self.columns[name].iter();
+        let mut blocks = self.columns[name].blocks.iter();
         blocks.all(|block| block.is_flagged_as_sorted())
     }
 
@@ -155,8 +175,8 @@ impl CompressedTable {
         let columns = self
             .columns
             .iter()
-            .map(|(name, blocks)| {
-                let mut columns = blocks[block].decompress().into_columns();
+            .map(|(name, column)| {
+                let mut columns = column.blocks[block].decompress().into_columns();
                 // The column can have been renamed since.
                 columns.pop().unwrap().with_name(name.clone())
             })

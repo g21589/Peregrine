@@ -774,14 +774,13 @@ impl PyLazyFrame {
         py: Python<'_>,
         min_bytes: usize,
     ) -> PyResult<(Option<PyDataFrame>, Option<(Self, usize)>)> {
-        let mut ldf = self.ldf.read().clone();
+        let ldf = self.ldf.read().clone();
         py.enter_polars(|| {
-            let schema = ldf.collect_schema()?;
             PolarsResult::Ok(match ldf.collect_compressed(Some(min_bytes))? {
                 Collected::Plain(df) => (Some(df.into()), None),
                 Collected::Compressed(table) => {
                     let height = table.height();
-                    let scan = Collected::Compressed(table).into_lazy(schema)?;
+                    let scan = Collected::Compressed(table).into_lazy()?;
                     (None, Some((scan.into(), height)))
                 },
             })
