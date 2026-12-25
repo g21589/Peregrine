@@ -59,6 +59,8 @@ def write(table: pl.DataFrame, path: Path) -> None:
     tmp = path.with_suffix(".tmp")
     if path.suffix == ".csv":
         table.write_csv(tmp)
+    elif path.suffix == ".arrow":
+        table.write_ipc(tmp, compression="lz4")
     else:
         table.write_parquet(tmp)
     tmp.replace(path)
@@ -74,6 +76,7 @@ def main(rows: int, out: Path) -> None:
         write(part, parts / f"{i}.parquet")
     # Text takes twice the space.
     write(table.head(rows // 2), out / "fact.csv")
+    write(table, out / "fact.arrow")
 
 
 if __name__ == "__main__":

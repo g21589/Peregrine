@@ -88,6 +88,22 @@ fn post_opt_callback(
     })
 }
 
+/// A result in memory, or a plan that reads it and its height.
+#[cfg(feature = "streaming")]
+type PyCollected = (Option<PyDataFrame>, Option<(PyLazyFrame, usize)>);
+
+#[cfg(feature = "streaming")]
+fn collected(rows: Collected) -> PolarsResult<PyCollected> {
+    Ok(match rows {
+        Collected::Plain(df) => (Some(df.into()), None),
+        Collected::Compressed(table) => {
+            let height = table.height();
+            let scan = Collected::Compressed(table).into_lazy()?;
+            (None, Some((scan.into(), height)))
+        },
+    })
+}
+
 #[pymethods]
 #[allow(clippy::should_implement_trait)]
 impl PyLazyFrame {
@@ -777,21 +793,27 @@ impl PyLazyFrame {
     /// Runs this plan. Returns the result, or a plan that reads it and its height if it takes
     /// `min_bytes` or more and is kept compressed.
     #[cfg(feature = "streaming")]
-    fn collect_compressed(
+    fn collect_compressed(&self, py: Python<'_>, min_bytes: usize) -> PyResult<PyCollected> {
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.collect_compressed(Some(min_bytes)).and_then(collected))
+    }
+
+    /// Like `collect_compressed`, for the rows at some positions. See [`LazyFrame::gather_rows`].
+    #[cfg(feature = "streaming")]
+    fn gather_rows(
         &self,
         py: Python<'_>,
+        positions: PySeries,
+        height: usize,
         min_bytes: usize,
-    ) -> PyResult<(Option<PyDataFrame>, Option<(Self, usize)>)> {
+    ) -> PyResult<PyCollected> {
         let ldf = self.ldf.read().clone();
+        let positions = positions.series.into_inner();
         py.enter_polars(|| {
-            PolarsResult::Ok(match ldf.collect_compressed(Some(min_bytes))? {
-                Collected::Plain(df) => (Some(df.into()), None),
-                Collected::Compressed(table) => {
-                    let height = table.height();
-                    let scan = Collected::Compressed(table).into_lazy()?;
-                    (None, Some((scan.into(), height)))
-                },
-            })
+            let positions = positions.idx()?.rechunk();
+            let positions = positions.downcast_as_array().values();
+            ldf.gather_rows(positions, height, min_bytes)
+                .and_then(collected)
         })
     }
 

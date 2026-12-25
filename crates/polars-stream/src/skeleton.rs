@@ -223,10 +223,16 @@ impl StreamingQuery {
             num_pipelines,
         } = self;
 
+        let holds_only_groups = crate::physical_plan::holds_only_groups(&phys_sm);
         let query_start = Instant::now();
         // Callbacks in the query may need Rayon, so don't block a Rayon worker while it runs.
         let mut results = RAYON.block_on(|| {
-            crate::execute::execute_graph(&mut graph, metrics.clone(), num_pipelines)
+            crate::execute::execute_graph(
+                &mut graph,
+                metrics.clone(),
+                num_pipelines,
+                holds_only_groups,
+            )
         })?;
         let query_elapsed = query_start.elapsed();
 

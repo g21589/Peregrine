@@ -20,9 +20,9 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 - Filters, sorts, joins and simple column expressions run together with the first operation
   that uses their result. If a result is used again, the columns that are needed are kept,
   unless it takes hardly any time to compute them again.
-- `read_csv`, `read_ndjson` and `read_lines` read large files at once, so that errors are
-  raised at once. They compress the contents while they arrive. `read_parquet` does the same
-  with files that it cannot keep open, such as those in a cloud.
+- `read_csv`, `read_ipc`, `read_ndjson`, `read_lines` and `read_delta` read large files at once,
+  so that errors are raised at once. They compress the contents while they arrive.
+  `read_parquet` does the same with files that it cannot keep open, such as those in a cloud.
 - `pl.concat` and `vstack` join such DataFrames without reading them, and `.lazy()` continues
   from them.
 - Columns of a file that are read time and again stay in memory too, so many operations on
@@ -35,6 +35,10 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 - Going through the rows, with `iter_rows`, `iter_slices` or slices in a loop, decompresses some
   of them at a time. If a program takes rows from all over the place many times, the contents are
   read into memory.
+- `sample()` and `df[indices]` first put the rows that end up near each other together, and then
+  order a part of them at a time. The DataFrames that `partition_by` and `group_by` divide the
+  rows into are only decompressed while they are used.
+- A pivot first aggregates the rows of each cell, and then moves the few values into columns.
 - Values that need a whole column, such as a median or the number of unique values, are computed
   one column at a time. `describe()` does this too.
 - Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
@@ -58,7 +62,7 @@ file in place, the next operation that reads it raises an error.
 | `PEREGRINE_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. Files that take 4 MB or more are no longer read at once when a program has read this much from such files. |
 | `PEREGRINE_COMPRESS_MIN_MB` | Keep results that take less memory than this as they are. Default 16. |
 | `POLARS_PARTITIONED_GROUP_BY_MIN_BYTES` | Aggregations that need all values of a group split their rows into parts from this size on. Default 32 MB. |
-| `POLARS_OOC_MEMORY_BUDGET_MB` | Compress intermediate data when the process uses more memory than this. If not set, when a query uses 500 MB on top of what was in use before it. |
+| `POLARS_OOC_MEMORY_BUDGET_MB` | Compress intermediate data when the process uses more memory than this. If not set, when a query uses 500 MB on top of what was in use before it, or 300 MB if it only groups rows. |
 
 ## Using it
 

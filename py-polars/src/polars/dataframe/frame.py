@@ -10050,9 +10050,14 @@ class DataFrame:
         """  # noqa: W505
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        rows = self
+        cells = _deferred.pivot_cells(self, on, index, values, aggregate_function)
+        if cells is not None:
+            rows, on, index, values, aggregate_function = cells
+
         on_cols: Sequence[Any] | pl.Series | pl.DataFrame
         if on_columns is None:
-            cols = self.select(on).unique(maintain_order=True)
+            cols = rows.select(on).unique(maintain_order=True)
             if sort_columns:
                 cols = cols.sort(on)
             on_cols = cols
@@ -10060,7 +10065,7 @@ class DataFrame:
             on_cols = on_columns
 
         return (
-            self._lazy()
+            rows._lazy()
             .pivot(
                 on=on,
                 on_columns=on_cols,
@@ -10471,7 +10476,12 @@ class DataFrame:
             ]
 
         if as_dict:
-            if include_key:
+            # Zeros with another sign are in the same group, also inside of nested keys.
+            if groups is not None and not any(
+                dtype.is_float() or dtype.is_nested() for dtype in group_keys.dtypes
+            ):
+                names = group_keys[:, :-1].rows()
+            elif include_key:
                 names = [p.select(by_parsed).row(0) for p in partitions]
             else:
                 if not maintain_order:  # Group keys cannot be matched to partitions

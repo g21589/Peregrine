@@ -26,6 +26,10 @@ pub trait FileReaderBuilder: Debug + Send + Sync + 'static {
     /// Lets readers return wide rows in smaller morsels, see `split_to_morsels`.
     fn set_split_wide_rows(&self) {}
 
+    /// Lets readers copy a file into memory piece by piece, instead of mapping all of it. Mapped
+    /// pages count as memory of the process.
+    fn set_copy_files(&self) {}
+
     #[cfg(feature = "python")]
     fn downcast_as_external_python_reader(
         &self,

@@ -4,6 +4,7 @@ import importlib
 import importlib.util
 from typing import TYPE_CHECKING, Any
 
+from polars import _deferred
 from polars._utils.expired import RemovedParameter, removed_parameters
 from polars._utils.wrap import wrap_ldf
 from polars.io.cloud._utils import NoPickleOption
@@ -160,7 +161,7 @@ def read_delta(
     if columns is not None:
         lf = lf.select(columns)
 
-    return lf._collect_eager()
+    return _deferred.read(lf)
 
 
 @removed_parameters(

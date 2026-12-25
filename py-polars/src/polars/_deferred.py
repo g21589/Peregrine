@@ -24,12 +24,13 @@ from __future__ import annotations
 import os
 import sys
 from threading import RLock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 import polars._plr as plr
 import polars._reexport as pl
 from polars import functions as F
 from polars import selectors as cs
+from polars._utils.parse.expr import parse_list_into_selector
 from polars._utils.wrap import wrap_df, wrap_ldf, wrap_s
 from polars.datatypes import (
     Array,
@@ -45,12 +46,13 @@ from polars.datatypes import (
 )
 from polars.exceptions import PolarsError
 from polars.meta import get_index_type
+from polars.selectors import expand_selector
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
     from polars import DataFrame, DataType, Expr, LazyFrame, Schema, Series
-    from polars._plr import PyDataFrame
+    from polars._plr import PyDataFrame, PyLazyFrame
     from polars._typing import JoinStrategy, MaintainOrderJoin
 
 DEFAULT_MIN_MB = 64
@@ -77,6 +79,12 @@ MAX_GATHERS = 2
 
 # The most columns that `to_dummies` computes one value at a time.
 MAX_DUMMIES = 1000
+
+# A pivot computes its cells first if there are fewer than this for each row. It looks
+# at so many rows to find out.
+MAX_CELLS = 0.1
+MAX_SAMPLE_ROWS = 100_000
+PIVOT_FUNCTIONS = ("first", "last", "sum", "min", "max", "mean", "median", "len")
 
 # How often a column is read before it is kept in memory. Only loops do this often.
 MAX_COLUMN_READS = 16
@@ -135,6 +143,8 @@ class Deferred:
         self._n_gathers = 0
         # Some of the rows. All windows have the same number of rows, and are numbered.
         self._window: tuple[int, DataFrame] | None = None
+        # The part that was used last, by its offset and number of rows.
+        self._last_part: tuple[int, int, PyDataFrame] | None = None
         # How often each column was read, and the columns that are kept.
         self._n_reads: dict[str, int] = {}
         self._columns: dict[str, Series] = {}
@@ -313,7 +323,7 @@ class Deferred:
                 # Free the last one first.
                 self._window = None
                 window = run(self.plan().slice(number * n_rows, n_rows))
-                self._window = (number, window)
+                self._window = (number, window.rechunk())
             first = max(start - number * n_rows, 0)
             last = min(stop - number * n_rows, n_rows)
             parts[number] = self._window[1].slice(first, last - first)
@@ -323,14 +333,13 @@ class Deferred:
         return first_part.vstack(last_part).rechunk()
 
     def part(self, offset: int, length: int) -> DataFrame:
-        """Return a slice that is deferred if it is large."""
-        if (
-            self._contents is not None
-            or length * _row_width(self.schema) < MIN_PART_SIZE
-        ):
-            return self.slice(offset, length)
+        """Return a slice that does not take memory until it is used."""
         with self._lock:
             plan = self.reusable_plan()
+            if self._contents is not None:
+                return self.slice(offset, length)
+        if length * _row_width(self.schema) < MIN_PART_SIZE:
+            return frame(SmallPart(self, offset, length))
         return frame(Deferred(plan.slice(offset, length), length, None))
 
     def estimated_size(self) -> int:
@@ -407,6 +416,44 @@ class Deferred:
         return text
 
 
+class SmallPart(Deferred):
+    """
+    A small slice of a deferred DataFrame.
+
+    Every use takes it from the window of the whole DataFrame, so that many parts do not
+    take memory, and using one after another is fast.
+    """
+
+    def __init__(self, whole: Deferred, offset: int, length: int) -> None:
+        super().__init__(whole._plan, length, None)
+        self._whole = whole
+        self._offset = offset
+
+    @property
+    def schema(self) -> Schema:
+        return self._whole.schema
+
+    @property
+    def _contents(self) -> PyDataFrame:
+        whole, key = self._whole, (self._offset, self.height)
+        with whole._lock:
+            if (last := whole._last_part) is None or last[:2] != key:
+                last = whole._last_part = (*key, whole.slice(*key)._df)
+            return last[2]
+
+    @_contents.setter
+    def _contents(self, contents: None) -> None:
+        # There is nothing to keep.
+        pass
+
+    def column(self, name: str) -> Series:
+        return wrap_df(self._contents).get_column(name)
+
+    def rechunk(self) -> DataFrame:
+        # Slices of a window have one chunk.
+        return frame(self)
+
+
 def frame(deferred: Deferred) -> DataFrame:
     """Return a DataFrame with the given contents."""
     global _in_use
@@ -472,9 +519,13 @@ def run_and_keep(plan: LazyFrame) -> DataFrame:
 
 
 def _collect_compressed(plan: LazyFrame, min_bytes: float) -> DataFrame:
-    contents, compressed = plan._ldf.collect_compressed(
-        int(min(min_bytes, sys.maxsize))
-    )
+    return _collected(plan._ldf.collect_compressed(int(min(min_bytes, sys.maxsize))))
+
+
+def _collected(
+    result: tuple[PyDataFrame | None, tuple[PyLazyFrame, int] | None],
+) -> DataFrame:
+    contents, compressed = result
     if contents is not None:
         return wrap_df(contents)
     ldf, height = compressed
@@ -591,11 +642,15 @@ def gather(df: DataFrame, indices: Series) -> DataFrame | None:
     deferred._n_gathers += 1
     if deferred._n_gathers > MAX_GATHERS:
         return None
-    # Reads the rows once, in order.
-    wanted = indices.alias(ROW_INDEX).to_frame().lazy().with_row_index(POSITION)
-    rows = deferred.plan().with_row_index(ROW_INDEX)
-    rows = rows.join(wanted, on=ROW_INDEX, how="inner", maintain_order="none")
-    return run_and_keep(rows.sort(POSITION).select(df.columns))
+    if not df.columns:
+        return None
+    min_bytes = int(min(min_size(), sys.maxsize))
+    plan = deferred.reusable_plan()._ldf
+    try:
+        return _collected(plan.gather_rows(indices._s, df.height, min_bytes))
+    except PolarsError:
+        # The caller raises the usual error.
+        return None
 
 
 def sample(
@@ -668,6 +723,73 @@ def parts(df: DataFrame, lengths: Series) -> Iterator[DataFrame]:
         else:
             yield df._deferred.part(offset, length)
         offset += length
+
+
+def pivot_cells(
+    df: DataFrame,
+    on: Any,
+    index: Any,
+    values: Any,
+    aggregate_function: Any,
+) -> tuple[DataFrame, list[str], list[str], list[str], Literal["first", "sum"]] | None:
+    """
+    Aggregate the values of each cell of a pivot.
+
+    Polars computes every column of a pivot from all rows. Afterwards, there is at most
+    one row for each cell, so that few rows are left. Returns the remaining arguments of
+    the pivot too, or `None` if the caller has to pivot `df`.
+    """
+    if (
+        (deferred := df._deferred) is None
+        or deferred._contents is not None
+        or not (aggregate_function is None or isinstance(aggregate_function, str))
+        or aggregate_function not in (None, *PIVOT_FUNCTIONS)
+        or (index is None and values is None)
+    ):
+        return None
+    try:
+        on = _names(df, on)
+        index = None if index is None else _names(df, index)
+        values = None if values is None else _names(df, values)
+        if index is None:
+            index = [name for name in df.columns if name not in {*on, *values}]
+        if values is None:
+            values = [name for name in df.columns if name not in {*on, *index}]
+        keys = [*index, *on]
+        names = [*keys, *values]
+        if len(set(names)) < len(names) or not (on and index and values):
+            return None
+        # This takes longer if there are many cells. Their number follows from how often
+        # the first rows share one, if these are like the others.
+        n_rows = min(df.height, MAX_SAMPLE_ROWS)
+        n_cells = df.head(n_rows).select(keys).n_unique()
+        if n_cells * n_rows > (n_rows - n_cells) * df.height * MAX_CELLS:
+            return None
+        rows = deferred.plan().with_row_index(ROW_INDEX)
+        value, function = cs.by_name(values), aggregate_function or "first"
+        cells = run_and_keep(
+            rows.group_by(cs.by_name(keys, require_all=True))
+            .agg(
+                getattr(value, function)(),
+                F.col(ROW_INDEX).min(),
+                F.len().alias(POSITION),
+            )
+            .sort(ROW_INDEX)
+            .drop(ROW_INDEX)
+        )
+        if aggregate_function is None and cells[POSITION].max() > 1:
+            return None
+    except Exception:
+        # Pivoting the rows raises the usual error.
+        return None
+    # A cell without rows has no value, but a sum and a number of rows.
+    is_sum = aggregate_function in ("sum", "len")
+    return cells.select(names), on, index, values, "sum" if is_sum else "first"
+
+
+def _names(df: DataFrame, columns: Any) -> list[str]:
+    selector = parse_list_into_selector(columns)
+    return list(expand_selector(df, selector))
 
 
 def unpivot(

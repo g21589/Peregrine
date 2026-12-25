@@ -1026,6 +1026,7 @@ fn lower_ir_inner(
                             .is_some()
                             .then(|| file_info.schema.clone()),
                         first_metadata: first_metadata.clone(),
+                        file_read_context: std::sync::OnceLock::new(),
                         pipeline_budget: std::sync::OnceLock::new(),
                         shared_prefetch_wait_group_slot: Default::default(),
                         io_metrics: std::sync::OnceLock::new(),

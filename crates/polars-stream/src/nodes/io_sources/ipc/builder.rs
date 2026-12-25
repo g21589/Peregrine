@@ -10,6 +10,7 @@ use polars_error::PolarsResult;
 use polars_io::cloud::CloudOptions;
 use polars_io::cloud::concurrency_config::FetchConfig;
 use polars_io::ipc::IpcScanOptions;
+use polars_io::utils::byte_source::FileReadContext;
 use polars_plan::dsl::{ScanFieldSelection, ScanSource};
 #[cfg(feature = "ipc")]
 use polars_utils::pl_str::PlSmallStr;
@@ -34,6 +35,8 @@ pub struct IpcReaderBuilder {
     pub shared_prefetch_wait_group_slot: Arc<std::sync::Mutex<Option<WaitGroup>>>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
     pub task_metrics: std::sync::OnceLock<Arc<TaskMetricAggregator>>,
+    /// Set if files are not mapped into memory.
+    pub file_read_context: std::sync::OnceLock<FileReadContext>,
 }
 
 impl std::fmt::Debug for IpcReaderBuilder {
@@ -65,8 +68,11 @@ impl FileReaderBuilder for IpcReaderBuilder {
             self.task_metrics.set(task_metrics).ok().unwrap();
         }
 
+        // Reading ahead of the decoders does not take memory if files are mapped.
+        let copies_files = self.file_read_context.get().is_some();
         let pipeline_budget = PipelineBudget::new(
-            env_nonzero_usize("POLARS_RECORD_BATCH_PREFETCH_SIZE"),
+            env_nonzero_usize("POLARS_RECORD_BATCH_PREFETCH_SIZE")
+                .or(copies_files.then_some(execution_state.num_pipelines)),
             env_nonzero_usize("POLARS_RECORD_BATCH_PREFETCH_KBYTES_BUDGET"),
             execution_state.num_pipelines,
         );
@@ -80,6 +86,11 @@ impl FileReaderBuilder for IpcReaderBuilder {
 
     fn active_scan(&self) -> Option<ActiveScan> {
         self.pipeline_budget.get().map(PipelineBudget::active_scan)
+    }
+
+    fn set_copy_files(&self) {
+        self.file_read_context
+            .get_or_init(|| FileReadContext::from_config("IpcReaderBuilder"));
     }
 
     fn set_io_metrics(&self, io_metrics: Arc<IOMetrics>) {
@@ -108,6 +119,10 @@ impl FileReaderBuilder for IpcReaderBuilder {
         let byte_source_builder =
             if scan_source.is_cloud_url() || polars_config::config().force_async() {
                 DynByteSourceBuilder::ObjectStore(FetchConfig::random_access())
+            } else if let Some(read_context) = self.file_read_context.get()
+                && !scan_source.is_buffer()
+            {
+                DynByteSourceBuilder::FilePread(read_context.clone())
             } else {
                 DynByteSourceBuilder::Mmap
             };

@@ -18,7 +18,7 @@ const MIN_PARTITION_MEMORY_DIVISOR: u64 = 16;
 const DEFAULT_MAX_GRANT_FRACTION: f64 = 2.0 / 3.0;
 
 pub fn budget() -> u64 {
-    polars_config::config().ooc_memory_budget_bytes()
+    polars_ooc::memory_manager().query_budget()
 }
 
 fn env_var<T: FromStr>(name: &str) -> Option<T> {
