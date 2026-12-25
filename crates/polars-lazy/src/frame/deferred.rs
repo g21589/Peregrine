@@ -911,13 +911,20 @@ impl LazyFrame {
         };
         for (name, stored) in &columns {
             match stored {
-                Some(Stored::InFile(file_name)) => {
+                Some(Stored::InFile(files, file_name)) => {
                     from_source.push(col(file_name.clone()).alias(name.clone()));
-                    source = self
-                        .logical_plan
-                        .into_iter()
-                        .find(|p| is_pinned_file(p))
-                        .cloned();
+                    // A join reads other files too.
+                    let cache = files.file_cache();
+                    let mut plans = self.logical_plan.into_iter();
+                    let scan = plans.find(|p| {
+                        matches!(p, DslPlan::Scan { sources, .. } if cache.is_some_and(|cache| {
+                            (sources.file_cache()).is_some_and(|other| Arc::ptr_eq(cache, other))
+                        }))
+                    });
+                    polars_ensure!(
+                        scan.is_some(), InvalidOperation: "the plan does not read these files",
+                    );
+                    source = scan.cloned();
                 },
                 Some(Stored::InDerived(scan, derived_name)) => {
                     let derived: &DerivedFrame = scan.as_any().downcast_ref().unwrap();
@@ -1769,8 +1776,8 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
 
 #[derive(Clone)]
 enum Stored {
-    /// The name in the pinned files.
-    InFile(PlSmallStr),
+    /// The pinned files, and the name there.
+    InFile(ScanSources, PlSmallStr),
     /// The [`DerivedFrame`], and the name there.
     InDerived(Arc<dyn AnonymousScan>, PlSmallStr),
     InMemory(Column),
@@ -1785,6 +1792,7 @@ fn stored_columns(
 ) -> Option<PlIndexMap<PlSmallStr, Option<Stored>>> {
     match ir.get(node) {
         IR::Scan {
+            sources,
             file_info,
             scan_type,
             ..
@@ -1797,7 +1805,7 @@ fn stored_columns(
                     FileScanIR::Anonymous { function, .. } => {
                         Stored::InDerived(function.clone(), name.clone())
                     },
-                    _ => Stored::InFile(name.clone()),
+                    _ => Stored::InFile(sources.clone(), name.clone()),
                 };
                 (name, Some(stored))
             });

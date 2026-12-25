@@ -727,6 +727,65 @@ def test_join_order(
 
 
 @pytest.mark.parametrize(
+    "join",
+    [
+        lambda df, other: df.join(other, on="a", how="left"),
+        # Some rows appear twice.
+        lambda df, other: df.join(other, left_on="b", right_on="x", how="left"),
+        lambda df, other: other.join(df, on="a", how="left").with_columns(y="d"),
+        lambda df, other: df.join(other, on="a", how="left").join(
+            other, left_on="d", right_on="y", how="left"
+        ),
+        lambda df, other: df.update(other.rename({"y": "d"}), on="a"),
+        # Polars returns the rows of a full join in any order.
+        lambda df, other: df.update(other.rename({"y": "d"}), on="a", how="full").sort(
+            "a", "b"
+        ),
+        lambda df, other: df.update(other.rename({"y": "d"})),
+        lambda df, other: df.join_asof(other, on="a"),
+        lambda df, other: other.join_asof(df, on="a", strategy="nearest"),
+        lambda df, other: df.sort("d", "a", descending=[True, False])[::-1].join_asof(
+            other, left_on="d", right_on="y", strategy="forward"
+        ),
+        lambda df, other: df.filter(pl.col("b") > 2).join_asof(
+            other, on="a", by_left="b", by_right="x", coalesce=False
+        ),
+    ],
+)
+@pytest.mark.parametrize("n_deferred", [1, 2])
+def test_joins_that_keep_the_left_side(
+    path: Path,
+    tmp_path: Path,
+    df: pl.DataFrame,
+    join: Callable[[pl.DataFrame, pl.DataFrame], pl.DataFrame],
+    n_deferred: int,
+) -> None:
+    n = 3 * N
+    other = pl.DataFrame(
+        {"a": np.arange(n)[::3], "x": np.arange(n // 3) % 8, "y": np.arange(n // 3)}
+    )
+    other = other.with_columns(pl.col("y").cast(pl.Float64))
+    other.write_parquet(tmp_path / "other.parquet")
+    expected = join(df, other)
+
+    def read() -> tuple[pl.DataFrame, pl.DataFrame]:
+        right = pl.read_parquet(tmp_path / "other.parquet") if n_deferred > 1 else other
+        return pl.read_parquet(path), right
+
+    assert_frame_equal(join(*read()), expected)
+    # Now the result is used several times.
+    joined = join(*read())
+    for _ in range(3):
+        assert_frame_equal(joined.head(5), expected.head(5))
+        assert_frame_equal(joined.select(pl.last()), expected.select(pl.last()))
+        assert_frame_equal(
+            joined.with_columns(z=pl.col("a").rank()),
+            expected.with_columns(z=pl.col("a").rank()),
+        )
+    assert_frame_equal(joined, expected)
+
+
+@pytest.mark.parametrize(
     "maintain_order", [None, "left", "right", "left_right", "right_left"]
 )
 @pytest.mark.parametrize("how", ["inner", "left", "right"])
