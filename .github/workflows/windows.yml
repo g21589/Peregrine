@@ -1,81 +1,24 @@
-name: Windows
-
+name: Windows probe
 on:
-  workflow_dispatch:
-    inputs:
-      profile:
-        description: Cargo profile. `dist-release` gives the fastest code, and takes longest to build.
-        type: choice
-        options: [fast-release, dist-release]
-        default: fast-release
-      wheel-run:
-        description: Test the wheels of this earlier run (the number in its URL) instead of building.
-        type: string
-
+  push:
+    branches: [windows-unit]
 permissions:
   actions: read
   contents: read
-
 env:
-  CARGO_INCREMENTAL: 0
-  CARGO_NET_RETRY: 10
   PYTHONUTF8: 1
-
 defaults:
   run:
     shell: bash
-
 jobs:
-  build:
-    if: ${{ !inputs.wheel-run }}
-    runs-on: windows-latest
-    timeout-minutes: 330
-    env:
-      # The CPU features that Polars needs on x86-64, see its release-python.yml.
-      RUSTFLAGS: >-
-        -C target-feature=+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cmpxchg16b,+avx,+avx2,+fma,+bmi1,+bmi2,+lzcnt,+pclmulqdq,+movbe
-        -Z tune-cpu=skylake
-      CARGO_PROFILE_FAST_RELEASE_DEBUG: 'false'
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.11' # The oldest that is supported.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ inputs.profile || 'fast-release' }}
-          cache-on-failure: true
-      - run: python -m pip install maturin==1.17.0 build
-      - name: Build the wheels
-        run: |
-          maturin build --profile ${{ inputs.profile || 'fast-release' }} \
-            --manifest-path py-polars/runtime/polars-runtime-32/Cargo.toml \
-            --interpreter python --out dist
-          python -m build --wheel --outdir dist py-polars
-          ls -l dist
-      - name: Try them out
-        run: |
-          python -m pip install dist/*.whl
-          python -c 'import peregrine as pl; pl.show_versions(); print(pl.DataFrame({"a": [1, 2]}).sum())'
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wheels-windows-x64
-          path: dist/*.whl
-
   test:
-    needs: build
-    if: ${{ !cancelled() && needs.build.result != 'failure' }}
     runs-on: windows-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        suite: [deferred, upstream, bench]
+        delays: ['0 10 1000', '10 100 1000']
     steps:
-      - name: Enable long paths
-        shell: powershell
-        run: |
-          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name 'LongPathsEnabled' -Value 1
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
@@ -84,48 +27,15 @@ jobs:
         with:
           name: wheels-windows-x64
           path: dist
-          run-id: ${{ inputs.wheel-run || github.run_id }}
+          run-id: 51836844126
           github-token: ${{ github.token }}
-      - name: Install Polars and Peregrine
-        run: |
+      - run: |
           python -m pip install uv
-          requirements=(-r acceptance/requirements.txt)
-          if [[ ${{ matrix.suite }} != bench ]]; then
-            requirements=(-r py-polars/requirements-dev.txt)
-          fi
           uv venv baseline
-          uv pip install --python baseline "${requirements[@]}" polars==2.2.0
+          uv pip install --python baseline -r acceptance/requirements.txt polars==2.2.0
           uv venv candidate
-          uv pip install --python candidate "${requirements[@]}"
-          runtimes=(polars-runtime-32 polars-runtime-64 polars-nanook)
-          uv pip uninstall --python baseline polars-runtime-64
-          uv pip uninstall --python candidate polars "${runtimes[@]}"
+          uv pip install --python candidate -r acceptance/requirements.txt
+          uv pip uninstall --python candidate polars polars-runtime-32
           uv pip install --python candidate --no-deps dist/*.whl
-      - name: Tests of deferred DataFrames
-        if: matrix.suite == 'deferred'
-        run: |
-          mkdir empty # The sources in `py-polars` would shadow the installed package.
-          cp -r py-polars/tests empty/
-          cp py-polars/pyproject.toml empty/
-          cd empty
-          ../candidate/Scripts/python -m pytest -q -n auto tests/unit/test_deferred.py tests/unit/test_deferred_series.py
-      - name: Tests of Polars
-        if: matrix.suite == 'upstream'
-        run: |
-          baseline/Scripts/python -m acceptance upstream --candidate-python candidate/Scripts/python.exe
-      - name: Benchmark
-        if: matrix.suite == 'bench'
-        run: |
-          baseline/Scripts/python -m acceptance bench --candidate-python candidate/Scripts/python.exe \
-            --repeats 1 --out bench.json || true
-          baseline/Scripts/tpchgen-cli parquet -s 1 --output-dir tpch
-          baseline/Scripts/python -m acceptance bench --candidate-python candidate/Scripts/python.exe \
-            --repeats 1 --out tpch.json --tpch tpch || true
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: results-${{ matrix.suite }}
-          path: |
-            .acceptance/upstream/
-            *.json
-          if-no-files-found: ignore
+      - run: |
+          baseline/Scripts/python -m acceptance.delays ${{ matrix.delays }}
