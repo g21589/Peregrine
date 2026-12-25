@@ -6,6 +6,7 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import polars._reexport as pl
+from polars import _deferred_series
 from polars import functions as F
 from polars._utils.expired import removed_parameters
 from polars._utils.wrap import wrap_s
@@ -16,13 +17,28 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import ParamSpec
 
-    from polars import Series
+    from polars import Expr, Series
     from polars._plr import PySeries
     from polars._typing import PolarsDataType
 
     T = TypeVar("T")
     P = ParamSpec("P")
     SeriesMethod = Callable[..., Series]
+
+
+class SeriesNameSpace:
+    """Base of the namespaces of Series."""
+
+    def __init__(self, series: Series) -> None:
+        # Later changes of the Series do not matter.
+        if (deferred := series._deferred) is not None:
+            self._series = _deferred_series.series(deferred)
+        else:
+            self._series = wrap_s(series._s)
+
+    @property
+    def _s(self) -> PySeries:
+        return self._series._s
 
 
 def expr_dispatch(cls: type[T]) -> type[T]:
@@ -86,6 +102,9 @@ def _forward_getattr(
     original_getattr = getattr(cls, "__getattr__", None)
 
     def __getattr__(self: Any, name: str) -> Any:
+        if name == "_s" and original_getattr is not None:
+            # The values of a deferred Series.
+            return original_getattr(self, name)
         # note: a dummy Expr suffices; we only want the namespace's __getattr__
         expr: Any = pl.Expr()
         expr._pyexpr = None
@@ -143,12 +162,22 @@ def call_expr(func: SeriesMethod) -> SeriesMethod:
 
     @wraps(func)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Series:
-        s = wrap_s(self._s)
-        expr = F.col(s.name)
-        if (namespace := getattr(self, "_accessor", None)) is not None:
-            expr = getattr(expr, namespace)
-        f = getattr(expr, func.__name__)
-        return s.to_frame().select_seq(f(*args, **kwargs)).to_series()
+        namespace = getattr(self, "_accessor", None)
+
+        def apply(expr: Expr) -> Expr:
+            if namespace is not None:
+                expr = getattr(expr, namespace)
+            result: Expr = getattr(expr, func.__name__)(*args, **kwargs)
+            return result
+
+        series: Series = self if namespace is None else self._series
+        if (
+            series._deferred is not None
+            and (result := series._deferred.dispatch(apply)) is not None
+        ):
+            return result
+        s = wrap_s(series._values())
+        return s.to_frame().select_seq(apply(F.col(s.name))).to_series()
 
     # note: applying explicit '__signature__' helps IDEs (especially PyCharm)
     # with proper autocomplete, in addition to what @functools.wraps does

@@ -5,24 +5,20 @@ from typing import TYPE_CHECKING
 from polars import datatypes as dt
 from polars._utils.unstable import unstable
 from polars._utils.wrap import wrap_s
-from polars.series.utils import expr_dispatch
+from polars.series.utils import SeriesNameSpace, expr_dispatch
 
 if TYPE_CHECKING:
     from polars import Series
-    from polars._plr import PySeries
     from polars._typing import (
         PolarsDataType,
     )
 
 
 @expr_dispatch
-class ExtensionNameSpace:
+class ExtensionNameSpace(SeriesNameSpace):
     """Series.ext namespace."""
 
     _accessor = "ext"
-
-    def __init__(self, series: Series) -> None:
-        self._s: PySeries = series._s
 
     @unstable()
     def to(self, dtype: PolarsDataType) -> Series:

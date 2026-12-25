@@ -6,14 +6,13 @@ from polars._utils.expired import getattr_fallback, raise_for_removed_attributes
 from polars._utils.unstable import unstable
 from polars._utils.various import _NamespaceSuggestMixin
 from polars._utils.wrap import wrap_s
-from polars.series.utils import expr_dispatch
+from polars.series.utils import SeriesNameSpace, expr_dispatch
 
 if TYPE_CHECKING:
     import datetime as dt
     from collections.abc import Iterable
 
     from polars import Expr, Series
-    from polars._plr import PySeries
     from polars._typing import (
         Ambiguous,
         EpochTimeUnit,
@@ -26,13 +25,10 @@ if TYPE_CHECKING:
 
 
 @expr_dispatch
-class DateTimeNameSpace(_NamespaceSuggestMixin):
+class DateTimeNameSpace(SeriesNameSpace, _NamespaceSuggestMixin):
     """Series.dt namespace."""
 
     _accessor = "dt"
-
-    def __init__(self, series: Series) -> None:
-        self._s: PySeries = series._s
 
     def __getitem__(self, item: int) -> dt.date | dt.datetime | dt.timedelta:
         s = wrap_s(self._s)

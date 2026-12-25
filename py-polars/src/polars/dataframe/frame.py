@@ -29,7 +29,7 @@ from typing import (
 )
 
 import polars._reexport as pl
-from polars import _deferred
+from polars import _deferred, _deferred_series
 from polars import functions as F
 from polars._dependencies import (
     _ALTAIR_AVAILABLE,
@@ -2800,7 +2800,7 @@ class DataFrame:
             and isinstance(index, int)
             and -self.width <= index < self.width
         ):
-            return self._deferred.column(self.columns[index])
+            return _deferred_series.column(self._deferred, self.columns[index])
         return wrap_s(self._df.to_series(index))
 
     def to_init_repr(self, n: int = 1000) -> str:
@@ -5710,6 +5710,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        predicates = _deferred_series.bind_predicates(self._deferred, predicates)
         return (
             self._lazy()
             .filter(*predicates, **constraints)
@@ -7469,6 +7470,7 @@ class DataFrame:
                     f"    group_by({value!r})"
                 )
                 raise TypeError(msg)
+        by, named_by = _deferred_series.bind(self._deferred, by, named_by)
         return GroupBy(
             self, *by, **named_by, maintain_order=maintain_order, predicates=None
         )
@@ -9541,7 +9543,7 @@ class DataFrame:
             true
         ]]
         """
-        return [wrap_s(s) for s in self._df.get_columns()]
+        return list(self.iter_columns())
 
     @overload
     def get_column(self, name: str, *, default: Series | NoDefault = ...) -> Series: ...
@@ -9600,7 +9602,7 @@ class DataFrame:
         """
         try:
             if (deferred := self._deferred) is not None:
-                return deferred.column(name)
+                return _deferred_series.column(deferred, name)
             return wrap_s(self._df.get_column(name))
         except ColumnNotFoundError:
             if default is NO_DEFAULT:
@@ -10834,6 +10836,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        exprs, named_exprs = _deferred_series.bind(self._deferred, exprs, named_exprs)
         return (
             self._lazy()
             .select(*exprs, **named_exprs)
@@ -10865,6 +10868,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        exprs, named_exprs = _deferred_series.bind(self._deferred, exprs, named_exprs)
         return (
             self._lazy()
             .select_seq(*exprs, **named_exprs)
@@ -11000,6 +11004,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        exprs, named_exprs = _deferred_series.bind(self._deferred, exprs, named_exprs)
         return (
             self._lazy()
             .with_columns(*exprs, **named_exprs)
@@ -11040,6 +11045,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        exprs, named_exprs = _deferred_series.bind(self._deferred, exprs, named_exprs)
         return (
             self._lazy()
             .with_columns_seq(*exprs, **named_exprs)
@@ -12573,6 +12579,10 @@ class DataFrame:
         │ 10  ┆ 12  │
         └─────┴─────┘
         """
+        if (deferred := self._deferred) is not None:
+            for name in self.columns:
+                yield _deferred_series.column(deferred, name)
+            return
         for s in self._df.get_columns():
             yield wrap_s(s)
 

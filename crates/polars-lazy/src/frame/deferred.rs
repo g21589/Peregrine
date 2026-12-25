@@ -7,9 +7,15 @@
 //! [`DerivedFrame`].
 
 use std::any::Any;
+#[cfg(feature = "parquet")]
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "parquet")]
+use polars_arrow::array::Array;
+#[cfg(feature = "parquet")]
+use polars_arrow::compute::concatenate::concatenate;
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::prelude::*;
@@ -751,6 +757,20 @@ impl LazyFrame {
         scan_derived(Arc::new(derived), schema)
     }
 
+    /// Divides a column of the result of this plan into the same chunks as in Polars, if these are
+    /// known. Then sums of floats add up in the same order.
+    pub fn match_chunks(&self, s: Series) -> PolarsResult<Series> {
+        match self.chunks()?.get(s.name()) {
+            Some(lengths) => with_chunk_lengths(s, lengths),
+            None => Ok(s),
+        }
+    }
+
+    fn chunks(&self) -> PolarsResult<PlHashMap<PlSmallStr, Arc<[usize]>>> {
+        let plan = self.deferred_ir()?;
+        Ok(chunks(plan.lp_top, &plan.lp_arena, &plan.expr_arena))
+    }
+
     /// The size of all files and buffers that this plan reads, or `None` if it is not known, as
     /// for files that are not local.
     pub fn source_size(&self) -> PolarsResult<Option<u64>> {
@@ -1163,6 +1183,154 @@ fn stored_columns(
         },
         _ => None,
     }
+}
+
+/// The lengths of the chunks that the columns of a result have in Polars, as far as they are known:
+/// for columns of Parquet files and of DataFrames, and those that are computed from them row by row.
+fn chunks(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> PlHashMap<PlSmallStr, Arc<[usize]>> {
+    match ir.get(node) {
+        IR::Scan {
+            file_info,
+            scan_type,
+            ..
+        } => match scan_type.as_ref() {
+            #[cfg(feature = "parquet")]
+            FileScanIR::Parquet {
+                metadata_per_source,
+                ..
+            } => {
+                let files = metadata_per_source.resolved_metadata().iter();
+                let row_groups = files.flat_map(|file| &file.row_groups);
+                let lengths = row_groups.map(|row_group| row_group.num_rows());
+                let lengths: Arc<[usize]> = lengths.filter(|n| *n > 0).collect();
+                let names = file_info.schema.iter_names_cloned();
+                names.map(|name| (name, lengths.clone())).collect()
+            },
+            FileScanIR::Anonymous { options, function } => {
+                derived(options, function).map_or_else(Default::default, DerivedFrame::chunks)
+            },
+            _ => Default::default(),
+        },
+        IR::DataFrameScan { df, .. } => (df.columns().iter())
+            .filter_map(|c| Some((c.name().clone(), chunk_lengths(c)?)))
+            .collect(),
+        IR::SimpleProjection { input, columns } => {
+            let mut output = chunks(*input, ir, exprs);
+            output.retain(|name, _| columns.contains(name));
+            output
+        },
+        IR::Select { input, expr, .. } => {
+            let input = chunks(*input, ir, exprs);
+            let lengths = |e: &ExprIR| chunks_of_expr(e.node(), &input, exprs);
+            (expr.iter())
+                .filter_map(|e| Some((e.output_name().clone(), lengths(e)?)))
+                .collect()
+        },
+        IR::HStack {
+            input, exprs: new, ..
+        } => {
+            let mut output = chunks(*input, ir, exprs);
+            let lengths = |e: &ExprIR| chunks_of_expr(e.node(), &output, exprs);
+            let new: Vec<_> = (new.iter())
+                .map(|e| (e.output_name().clone(), lengths(e)))
+                .collect();
+            for (name, lengths) in new {
+                match lengths {
+                    Some(lengths) => output.insert(name, lengths),
+                    None => output.remove(&name),
+                };
+            }
+            output
+        },
+        IR::HConcat { inputs, .. } => (inputs.iter())
+            .flat_map(|input| chunks(*input, ir, exprs))
+            .collect(),
+        IR::Slice { input, slice } => {
+            let mut output = chunks(*input, ir, exprs);
+            for lengths in output.values_mut() {
+                let height = lengths.iter().sum();
+                let kept = slice.clone().resolve(height);
+                let mut first = 0;
+                let sliced = lengths.iter().map(|n| {
+                    let rows = first.max(kept.start)..(first + n).min(kept.end);
+                    first += n;
+                    rows.len()
+                });
+                *lengths = sliced.filter(|n| *n > 0).collect();
+            }
+            output
+        },
+        _ => Default::default(),
+    }
+}
+
+/// See [`chunks`], for a column that is computed from others.
+fn chunks_of_expr(
+    expr: Node,
+    input: &PlHashMap<PlSmallStr, Arc<[usize]>>,
+    exprs: &Arena<AExpr>,
+) -> Option<Arc<[usize]>> {
+    if !is_elementwise_rec(expr, exprs) {
+        return None;
+    }
+    let mut output: Option<&Arc<[usize]>> = None;
+    for name in aexpr_to_leaf_names_iter(expr, exprs) {
+        let lengths = input.get(name)?;
+        match output {
+            Some(output) if output == lengths || lengths.len() == 1 => {},
+            Some(output) if output.len() > 1 => return None,
+            _ => output = Some(lengths),
+        }
+    }
+    output.cloned()
+}
+
+fn chunk_lengths(column: &Column) -> Option<Arc<[usize]>> {
+    Some(column.as_series()?.chunk_lengths().collect())
+}
+
+/// Moves the values of a Series into chunks of these lengths, one chunk at a time.
+#[cfg(feature = "parquet")]
+fn with_chunk_lengths(mut s: Series, lengths: &[usize]) -> PolarsResult<Series> {
+    if s.is_empty()
+        || lengths.iter().sum::<usize>() != s.len()
+        || s.chunk_lengths().eq(lengths.iter().copied())
+    {
+        return Ok(s);
+    }
+    let (name, dtype, is_sorted) = (s.name().clone(), s.dtype().clone(), s.is_sorted_flag());
+    // SAFETY: the Series is not used again.
+    let chunks = std::mem::take(unsafe { s.chunks_mut() });
+    drop(s);
+
+    let mut chunks = VecDeque::from(chunks);
+    let mut output = Vec::with_capacity(lengths.len());
+    for &length in lengths {
+        let mut parts = Vec::new();
+        let mut missing = length;
+        while missing > 0 {
+            let mut chunk = chunks.pop_front().unwrap();
+            if chunk.len() > missing {
+                chunks.push_front(chunk.sliced(missing, chunk.len() - missing));
+                chunk = chunk.sliced(0, missing);
+            }
+            missing -= chunk.len();
+            if !chunk.is_empty() {
+                parts.push(chunk);
+            }
+        }
+        output.push(match <[_; 1]>::try_from(parts) {
+            Ok([part]) => part,
+            Err(parts) => {
+                let parts: Vec<&dyn Array> = parts.iter().map(|part| &**part).collect();
+                concatenate(&parts)?
+            },
+        });
+    }
+    // SAFETY: the chunks have the same type as before.
+    let mut s = unsafe { Series::from_chunks_and_dtype_unchecked(name, output, &dtype) };
+    s.set_sorted_flag(is_sorted);
+    Ok(s)
 }
 
 /// The height of a plan whose last operation can add columns that cannot be deferred.
@@ -1635,12 +1803,32 @@ fn collect_stored(
     can_stream: bool,
     min_compressed_bytes: usize,
 ) -> PolarsResult<Collected> {
-    let rows = run_and_store(ldf, schema, can_stream, min_compressed_bytes)?;
-    if matches!(rows, Collected::Compressed(_)) {
-        // The next operation adds to the memory that is in use now.
-        release_unused_memory();
+    let chunks = ldf.chunks()?;
+    match run_and_store(ldf, schema, can_stream, min_compressed_bytes)? {
+        Collected::Compressed(mut table) => {
+            // The next operation adds to the memory that is in use now.
+            release_unused_memory();
+            for (name, lengths) in chunks {
+                if table.contains(&name) && lengths.iter().sum::<usize>() == table.height() {
+                    table.set_chunk_lengths(&name, lengths);
+                }
+            }
+            Ok(Collected::Compressed(table))
+        },
+        Collected::Plain(df) => {
+            let height = df.height();
+            let columns = df.into_columns().into_iter();
+            let columns = columns.map(|c| match chunks.get(c.name()) {
+                Some(lengths) => {
+                    let s = with_chunk_lengths(c.take_materialized_series(), lengths)?;
+                    Ok(s.into_column())
+                },
+                None => Ok(c),
+            });
+            let columns = columns.collect::<PolarsResult<_>>()?;
+            Ok(Collected::Plain(DataFrame::new(height, columns)?))
+        },
     }
-    Ok(rows)
 }
 
 fn run_and_store(
@@ -1756,6 +1944,27 @@ impl DerivedFrame {
             schema,
             contents: Mutex::new(contents),
         }
+    }
+
+    /// See [`chunks`].
+    fn chunks(&self) -> PlHashMap<PlSmallStr, Arc<[usize]>> {
+        let mut output = PlHashMap::new();
+        let contents = self.contents.lock().unwrap();
+        for name in self.schema.iter_names() {
+            let lengths = match &contents.table {
+                Some(table) => table.chunk_lengths(name).cloned(),
+                None => contents.columns.get(name).and_then(chunk_lengths),
+            };
+            output.extend(lengths.map(|lengths| (name.clone(), lengths)));
+        }
+        let is_complete = self.schema.iter_names().all(|name| contents.contains(name));
+        drop(contents);
+        if !is_complete && let Ok(computed) = LazyFrame::from(self.plan.clone()).chunks() {
+            for (name, lengths) in computed {
+                output.entry(name).or_insert(lengths);
+            }
+        }
+        output
     }
 
     fn select(&self, schema: &Schema) -> PolarsResult<Collected> {

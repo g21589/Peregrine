@@ -2,25 +2,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from polars.series.utils import expr_dispatch
+from polars.series.utils import SeriesNameSpace, expr_dispatch
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from polars import Series
-    from polars._plr import PySeries
     from polars._typing import IntoExpr, IntoExprColumn
     from polars.expr.expr import Expr
 
 
 @expr_dispatch
-class ArrayNameSpace:
+class ArrayNameSpace(SeriesNameSpace):
     """Namespace for array related methods."""
 
     _accessor = "arr"
-
-    def __init__(self, series: Series) -> None:
-        self._s: PySeries = series._s
 
     def min(self) -> Series:
         """

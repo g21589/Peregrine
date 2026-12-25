@@ -4,13 +4,12 @@ from typing import TYPE_CHECKING, Any
 
 from polars._utils.unstable import unstable
 from polars._utils.various import _NamespaceSuggestMixin
-from polars.series.utils import expr_dispatch
+from polars.series.utils import SeriesNameSpace, expr_dispatch
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
     from polars import Expr, Series
-    from polars._plr import PySeries
     from polars._typing import (
         IntoExpr,
         IntoExprColumn,
@@ -19,13 +18,10 @@ if TYPE_CHECKING:
 
 
 @expr_dispatch
-class ListNameSpace(_NamespaceSuggestMixin):
+class ListNameSpace(SeriesNameSpace, _NamespaceSuggestMixin):
     """Namespace for list related methods."""
 
     _accessor = "list"
-
-    def __init__(self, series: Series) -> None:
-        self._s: PySeries = series._s
 
     def all(self, *, ignore_nulls: bool = True) -> Series:
         """

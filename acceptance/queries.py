@@ -325,6 +325,35 @@ def chunks(pl, data):
     return pl.DataFrame(rows, schema=["i", "row", "qty"], orient="row")
 
 
+@query()
+def series_filter(pl, data):
+    """Select rows with `df["column"]`, as in pandas."""
+    df = _fact(pl, data)
+    cheap = df.filter((df["price"] < 20) & (df["qty"] >= 10))
+    few = df.filter(df["category"].is_in(["category_1", "category_2"]) | df["price"].is_null())
+    return pl.concat([cheap.select("id", "category"), few.select("id", "category")])
+
+
+@query(float_sum=True)
+def series_values(pl, data):
+    """Compute with columns on their own."""
+    df = _fact(pl, data)
+    total = (df["price"] * df["qty"]).fill_null(0)
+    score = (df["price"] - df["price"].mean()) / df["price"].std()
+    categories = df["category"].str.to_uppercase().value_counts(sort=True, name="n")
+    values = {
+        "revenue": total.sum(),
+        "largest": total.max(),
+        "median": df["price"].median(),
+        "high scores": (score > 2).sum(),
+        "users": df["user"].n_unique(),
+        "in March": (df["ts"].dt.month() == 3).sum(),
+        "changes": (df["key_low"] != df["key_low"].shift(1)).sum(),
+        "most": categories["n"][0],
+    }
+    return pl.DataFrame({"name": list(values), "value": [float(v) for v in values.values()]})
+
+
 @query(eager=False, float_sum=True)
 def lazy_filter_sum(pl, data):
     lf = pl.scan_parquet(data / "fact.parquet")
