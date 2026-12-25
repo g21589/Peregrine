@@ -88,4 +88,5 @@ for n in (1, 2):
         try: op(p, new); r = "ok"
         except (OSError, subprocess.CalledProcessError) as e: r = f"{type(e).__name__} {getattr(e, 'winerror', '')}"
         t = time.perf_counter() - t
+        time.sleep(0.2)
         print(f"{name:22} granted {[(x.granted, x.error) for x in pins]} {r:20} {t:.3f} s, gave up {[x.saved is not None for x in pins]}, kept {all(x.contents() == old for x in pins)}", flush=True)
