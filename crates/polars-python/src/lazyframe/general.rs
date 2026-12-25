@@ -763,6 +763,20 @@ impl PyLazyFrame {
         Ok(ldf.map(Into::into))
     }
 
+    /// See [`LazyFrame::with_computed_scalars`].
+    #[cfg(feature = "streaming")]
+    fn with_computed_scalars(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_computed_scalars())?;
+        Ok(ldf.map(Into::into))
+    }
+
+    /// See [`LazyFrame::with_distinct_rows`].
+    #[cfg(feature = "streaming")]
+    fn with_distinct_rows(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_distinct_rows())?;
+        Ok(ldf.map(Into::into))
+    }
+
     /// See [`LazyFrame::height_if_cheap`].
     #[cfg(feature = "streaming")]
     fn height_if_cheap(&self, py: Python<'_>) -> PyResult<Option<usize>> {

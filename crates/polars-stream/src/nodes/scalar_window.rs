@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -62,9 +63,10 @@ pub struct ScalarWindowParams {
 /// columns that the windows read. These morsels are reduced after the last one has arrived, per
 /// hash partition.
 ///
-/// The columns can be spilled until they are output. The partition keys stay in memory until the
-/// reduction is done, the group of every row until its morsel is output, and the groups and their
-/// reduced values until all morsels are output.
+/// The columns can be spilled until they are output. So can the partition keys if there is a memory
+/// budget; else they stay in memory until the reduction is done, to hash them only once. The group
+/// of every row stays in memory until its morsel is output, and the groups and their reduced values
+/// until all morsels are output.
 pub struct ScalarWindowNode {
     params: Arc<ScalarWindowParams>,
     /// If there is a memory budget, a block of the partitioned reduction loads at most this many
@@ -180,7 +182,7 @@ struct LocalBuilder {
     local: LocalReduction,
     /// The morsels that arrived after there were too many groups.
     input: PartitionedMorsels,
-    /// The hashed keys of `input.morsels[i]`.
+    /// The hashed keys of `input.morsels[i]`, unless the morsels have the columns of the keys.
     hash_keys: Vec<HashKeys>,
     sketch_per_p: Vec<CardinalitySketch>,
 }
@@ -188,8 +190,8 @@ struct LocalBuilder {
 /// The input morsels of one pipeline, with their rows split into hash partitions.
 struct PartitionedMorsels {
     pub morsels: Vec<(MorselSeq, SpillFrame)>,
-    record_bytes: bool,
-    /// The estimated size of each morsel, only if `record_bytes`.
+    has_budget: bool,
+    /// The estimated size of each morsel, only if there is a memory budget.
     pub morsel_bytes: Vec<usize>,
     // The rows of morsels[i] in partition p are
     // idxs_per_p[p][offsets_per_p[i * num_partitions + p]..offsets_per_p[(i + 1) * num_partitions + p]].
@@ -198,10 +200,10 @@ struct PartitionedMorsels {
 }
 
 impl PartitionedMorsels {
-    pub fn new(num_partitions: usize, record_bytes: bool) -> Self {
+    pub fn new(num_partitions: usize, has_budget: bool) -> Self {
         Self {
             morsels: Vec::new(),
-            record_bytes,
+            has_budget,
             morsel_bytes: Vec::new(),
             idxs_per_p: vec![Vec::new(); num_partitions],
             offsets_per_p: vec![0; num_partitions],
@@ -215,7 +217,7 @@ impl PartitionedMorsels {
     }
 
     /// Splits the rows of `morsel` into partitions on the hash of its keys and keeps it as a
-    /// spillable frame. Returns the hashed keys.
+    /// spillable frame. Returns the hashed keys if that does not have their columns.
     #[allow(clippy::too_many_arguments)]
     pub async fn push<C: ParameterFreeSpillContext>(
         &mut self,
@@ -225,7 +227,7 @@ impl PartitionedMorsels {
         random_state: &PlRandomState,
         sketches: &mut [CardinalitySketch],
         spill_ctx: &C,
-    ) -> PolarsResult<HashKeys> {
+    ) -> PolarsResult<Option<HashKeys>> {
         morsel.take_consume_token();
         let seq = morsel.seq();
         let mut df = morsel.into_df().await;
@@ -238,10 +240,15 @@ impl PartitionedMorsels {
         drop(keys);
 
         // There is at least one column that a window reads, so the frame has the height.
-        let df = df.select(params.input_columns.iter().cloned())?;
-        if self.record_bytes {
+        let mut columns: PlIndexSet<_> = params.input_columns.iter().cloned().collect();
+        if self.has_budget {
+            columns.extend(params.read_schema.iter_names_cloned());
+        }
+        let df = df.select(columns)?;
+        if self.has_budget {
             self.morsel_bytes.push(df.estimated_size(false));
         }
+        let hash_keys = (!self.has_budget).then_some(hash_keys);
         let sf = SpillFrame::new(df, spill_ctx).await;
         self.morsels.push((seq, sf));
         Ok(hash_keys)
@@ -405,7 +412,7 @@ impl ComputeNode for ScalarWindowNode {
                                     spill_ctx,
                                 )
                                 .await?;
-                            builder.hash_keys.push(hash_keys);
+                            builder.hash_keys.extend(hash_keys);
                         }
                         Ok(())
                     }));
@@ -840,14 +847,26 @@ fn reduce_partitions(
             let inputs = block
                 .par_iter()
                 .map(|(b, i)| {
-                    window_inputs(params, &builders[*b].input.morsels[*i].1.get_blocking())
+                    let builder = &builders[*b];
+                    let df = builder.input.morsels[*i].1.get_blocking();
+                    let hash_keys = match builder.hash_keys.get(*i) {
+                        Some(hash_keys) => Cow::Borrowed(hash_keys),
+                        None => {
+                            let mut keys = df.select(params.key_encoder.schema().iter_names())?;
+                            rechunk_read_columns(&mut keys, &params.read_schema);
+                            let random_state = random_state.clone();
+                            let encoder = &params.key_encoder;
+                            Cow::Owned(encoder.hash_keys(&keys, random_state, true))
+                        },
+                    };
+                    Ok((window_inputs(params, &df)?, hash_keys))
                 })
                 .collect::<PolarsResult<Vec<_>>>()?;
             partitions
                 .par_iter_mut()
                 .enumerate()
                 .try_for_each(|(p, partition)| {
-                    for ((b, i), inputs) in block.iter().zip(&inputs) {
+                    for ((b, i), (inputs, hash_keys)) in block.iter().zip(&inputs) {
                         let builder = &builders[*b];
                         let rows =
                             &builder.input.idxs_per_p[p][builder.input.partition_range(*i, p)];
@@ -858,7 +877,7 @@ fn reduce_partitions(
                         unsafe {
                             partition.reducer.update(
                                 inputs,
-                                &builder.hash_keys[*i],
+                                hash_keys,
                                 rows,
                                 builder.input.morsels[*i].0,
                                 &mut partition.group_ids[*b],

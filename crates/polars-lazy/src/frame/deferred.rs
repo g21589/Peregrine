@@ -35,6 +35,7 @@ use polars_stream::compressed_table::{
 use polars_utils::arena::{Arena, Node};
 use polars_utils::regex_cache::compile_regex;
 #[cfg(feature = "parquet")]
+use polars_utils::slice_enum::Slice;
 use polars_utils::source_file::{FileCache, SourceFile};
 use polars_utils::unitvec;
 use rayon::prelude::*;
@@ -676,6 +677,160 @@ impl LazyFrame {
         Ok(Some(self.with_projection_input(input)))
     }
 
+    /// If the last operation uses aggregates of whole columns, as in `col("x") > col("x").mean()`,
+    /// computes these and returns the operation with their values. Returns `None` for all other
+    /// plans.
+    ///
+    /// What remains can often be computed row by row. Otherwise, the engine would hold all rows
+    /// until it has the aggregates.
+    pub fn with_computed_scalars(&self) -> PolarsResult<Option<LazyFrame>> {
+        let Some(mut operation) = self.last_operation()? else {
+            return Ok(None);
+        };
+        let mut scalars = Vec::new();
+        for e in &operation.exprs {
+            // An aggregate on its own is returned as it is.
+            let is_whole = |node: &Node| *node == e.node();
+            let first = scalars.len();
+            find_scalars(e.node(), &operation.schema, &operation.arena, &mut scalars);
+            if scalars.last().is_some_and(is_whole) {
+                scalars.truncate(first);
+            }
+        }
+        if scalars.is_empty() {
+            return Ok(None);
+        }
+        let values = (scalars.iter().enumerate())
+            .map(|(i, node)| node_to_expr(*node, &operation.arena).alias(i.to_string()));
+        let values = (operation.input.clone())
+            .select(values.collect::<Vec<_>>())
+            .collect_compressed(Some(usize::MAX))?;
+        let Collected::Plain(values) = values else {
+            unreachable!()
+        };
+        for (node, value) in scalars.into_iter().zip(values.columns()) {
+            let value = Scalar::new(value.dtype().clone(), value.get(0)?.into_static());
+            let value = AExpr::Literal(LiteralValue::Scalar(value));
+            operation.arena.replace(node, value);
+        }
+        Ok(Some(self.with_operation(operation)))
+    }
+
+    /// If the last operation uses functions such as `is_duplicated()`, computes them and returns
+    /// the operation with their values. Returns `None` for all other plans.
+    ///
+    /// The engine would hold all values, see [`LazyFrame::distinct_rows`].
+    pub fn with_distinct_rows(&self) -> PolarsResult<Option<LazyFrame>> {
+        let Some(mut operation) = self.last_operation()? else {
+            return Ok(None);
+        };
+        let mut functions = Vec::new();
+        for e in &operation.exprs {
+            find_distinct(
+                e.node(),
+                &operation.schema,
+                &operation.arena,
+                &mut functions,
+            );
+        }
+        if functions.is_empty() {
+            return Ok(None);
+        }
+
+        let mut input = operation.input;
+        let Some(deferral) = input.deferral()? else {
+            return Ok(None);
+        };
+        if !deferral.can_defer {
+            return Ok(None);
+        }
+        let height = match deferral.height {
+            Some(height) => height,
+            None => input.clone().count_rows()?,
+        };
+        if deferral.computed_columns.is_none_or(|c| !c.is_empty()) {
+            input = input.into_derived(Some(height))?;
+        }
+        let mut masks = Vec::new();
+        let mut names = Vec::new();
+        for function in functions {
+            let keys = (function.keys.iter().enumerate())
+                .map(|(i, key)| node_to_expr(*key, &operation.arena).alias(i.to_string()));
+            let keys = input.clone().select(keys.collect::<Vec<_>>());
+            let key_names = (0..function.keys.len()).map(|i| i.to_string().into());
+            let Some(rows) = keys.distinct_rows(key_names.collect(), function.keep, height)? else {
+                return Ok(None);
+            };
+            let mask = match rows.mask {
+                Some(mask) => mask.bool()?.clone(),
+                None => BooleanChunked::full(PlSmallStr::EMPTY, true, height),
+            };
+            let mask = if function.is_negated { !&mask } else { mask };
+            let name = super::distinct_rows::unique_column_name();
+            masks.push(lit(mask.into_series()).alias(name.clone()));
+            names.push(name.clone());
+            operation.arena.replace(function.node, AExpr::Column(name));
+        }
+        operation.input = input.with_columns(masks).store_computed_columns(names)?;
+        let mut new = self.with_operation(operation);
+        if !matches!(self.logical_plan, DslPlan::Select { .. }) {
+            let schema = self.clone().collect_schema()?;
+            new = new.select(schema.iter_names_cloned().map(col).collect::<Vec<_>>());
+        }
+        Ok(Some(new))
+    }
+
+    /// The last operation if it evaluates expressions on all rows.
+    fn last_operation(&self) -> PolarsResult<Option<Operation>> {
+        use DslPlan::{Filter, HStack, Select};
+
+        let (Filter { input, .. } | HStack { input, .. } | Select { input, .. }) =
+            &self.logical_plan
+        else {
+            return Ok(None);
+        };
+        // Predicates that are pushed down can be split.
+        let flags = deferred_opt_flags(false).difference(OptFlags::PREDICATE_PUSHDOWN);
+        let plan = self.clone().with_optimizations(flags).to_alp()?;
+        let operation = plan.lp_arena.get(plan.lp_top);
+        let Some(input_node) = operation.inputs().next() else {
+            return Ok(None);
+        };
+        Ok(Some(Operation {
+            input: input.as_ref().clone().into(),
+            schema: (plan.lp_arena.get(input_node).schema(&plan.lp_arena)).into_owned(),
+            exprs: operation.exprs().cloned().collect(),
+            arena: plan.expr_arena,
+        }))
+    }
+
+    /// Replaces the input and the expressions of the last operation.
+    fn with_operation(&self, new: Operation) -> LazyFrame {
+        let exprs = new.exprs.iter();
+        let mut exprs: Vec<_> = exprs
+            .map(|e| node_to_expr(e.node(), &new.arena).alias(e.output_name().clone()))
+            .collect();
+        let mut plan = self.logical_plan.clone();
+        let input = match &mut plan {
+            DslPlan::Filter { input, predicate } => {
+                *predicate = exprs.pop().unwrap();
+                input
+            },
+            DslPlan::HStack {
+                input, exprs: old, ..
+            }
+            | DslPlan::Select {
+                input, expr: old, ..
+            } => {
+                *old = exprs;
+                input
+            },
+            _ => unreachable!(),
+        };
+        *input = Arc::new(new.input.logical_plan);
+        plan.into()
+    }
+
     /// Replaces the computed columns of a plan, see [`Deferral`], by their contents.
     fn with_computed_columns(self, computed: Vec<Collected>) -> PolarsResult<LazyFrame> {
         let plan = self.deferred_ir()?;
@@ -771,6 +926,10 @@ impl LazyFrame {
                     max_height = max_height.max(height);
                 },
                 IR::SimpleProjection { .. } | IR::HConcat { .. } => {},
+                IR::Slice {
+                    slice: Slice::Positive { .. } | Slice::PositiveUnbounded { .. },
+                    ..
+                } => {},
                 IR::Select { .. } | IR::HStack { .. } | IR::Filter { .. } => {
                     let schema = ir.get(ir.get(node).inputs().next().unwrap()).schema(ir);
                     for e in input.exprs() {
@@ -980,6 +1139,125 @@ impl LazyFrame {
         self.clone()
             .with_optimizations(deferred_opt_flags(false))
             .to_alp()
+    }
+}
+
+/// An operation that evaluates expressions on the rows of its input.
+struct Operation {
+    input: LazyFrame,
+    /// The schema of the input.
+    schema: SchemaRef,
+    exprs: Vec<ExprIR>,
+    arena: Arena<AExpr>,
+}
+
+/// Whether the inputs of an expression are evaluated on the same rows as the expression itself.
+fn has_inputs_of_same_rows(ae: &AExpr) -> bool {
+    !matches!(
+        ae,
+        // These evaluate some of their inputs for each group or list.
+        AExpr::Over { .. }
+            | AExpr::Rolling { .. }
+            | AExpr::Eval { .. }
+            | AExpr::StructEval { .. }
+            // A user function gets its inputs as they are.
+            | AExpr::AnonymousFunction { .. }
+            | AExpr::AnonymousAgg { .. }
+    )
+}
+
+/// Finds the innermost aggregates of whole columns in an expression. Returns whether there are any.
+fn find_scalars(
+    node: Node,
+    schema: &Schema,
+    exprs: &Arena<AExpr>,
+    scalars: &mut Vec<Node>,
+) -> bool {
+    let ae = exprs.get(node);
+    if !has_inputs_of_same_rows(ae) || matches!(ae, AExpr::Literal(_) | AExpr::Column(_)) {
+        return false;
+    }
+    let mut inputs = unitvec![];
+    ae.children_rev(&mut inputs);
+    let mut has_scalars = false;
+    for input in inputs {
+        has_scalars |= find_scalars(input, schema, exprs, scalars);
+    }
+    let is_scalar = !has_scalars
+        && is_scalar_ae(node, exprs)
+        && (matches!(ae, AExpr::Len) || aexpr_to_leaf_names_iter(node, exprs).next().is_some())
+        && (ae.to_dtype(&ToFieldContext::new(exprs, schema))).is_ok_and(|dtype| is_plain(&dtype));
+    if is_scalar {
+        scalars.push(node);
+    }
+    has_scalars || is_scalar
+}
+
+/// A function that tells for each row whether others have the same keys.
+struct DistinctFunction {
+    node: Node,
+    keys: Vec<Node>,
+    /// The function is true for the rows that `unique` keeps, or for all others.
+    keep: UniqueKeepStrategy,
+    is_negated: bool,
+}
+
+/// Finds functions such as `is_duplicated()` of columns in an expression.
+fn find_distinct(
+    node: Node,
+    schema: &Schema,
+    exprs: &Arena<AExpr>,
+    functions: &mut Vec<DistinctFunction>,
+) {
+    use UniqueKeepStrategy as Keep;
+
+    let ae = exprs.get(node);
+    if let AExpr::Function {
+        input,
+        function: IRFunctionExpr::Boolean(function),
+        ..
+    } = ae
+    {
+        let kept = match function {
+            #[cfg(feature = "is_first_distinct")]
+            IRBooleanFunction::IsFirstDistinct => Some((Keep::First, false)),
+            #[cfg(feature = "is_last_distinct")]
+            IRBooleanFunction::IsLastDistinct => Some((Keep::Last, false)),
+            #[cfg(feature = "is_unique")]
+            IRBooleanFunction::IsUnique => Some((Keep::None, false)),
+            #[cfg(feature = "is_unique")]
+            IRBooleanFunction::IsDuplicated => Some((Keep::None, true)),
+            _ => None,
+        };
+        if let Some((keep, is_negated)) = kept {
+            let keys = match exprs.get(input[0].node()) {
+                #[cfg(feature = "dtype-struct")]
+                AExpr::Function {
+                    input,
+                    function: IRFunctionExpr::AsStruct,
+                    ..
+                } => input.iter().map(ExprIR::node).collect(),
+                _ => vec![input[0].node()],
+            };
+            let has_column = |key: &Node| aexpr_to_leaf_names_iter(*key, exprs).next().is_some();
+            if keys.iter().all(|key| is_simple(*key, schema, exprs)) && keys.iter().any(has_column)
+            {
+                functions.push(DistinctFunction {
+                    node,
+                    keys,
+                    keep,
+                    is_negated,
+                });
+            }
+            return;
+        }
+    }
+    if has_inputs_of_same_rows(ae) {
+        let mut inputs = unitvec![];
+        ae.children_rev(&mut inputs);
+        for input in inputs {
+            find_distinct(input, schema, exprs, functions);
+        }
     }
 }
 
@@ -1623,6 +1901,10 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
             Some(height)
         },
         IR::SimpleProjection { input, .. } => deferred_height(*input, ir, exprs),
+        IR::Slice { input, slice } => {
+            let height = deferred_height(*input, ir, exprs)?;
+            Some(height.map(|height| slice.resolve(height).len()))
+        },
         IR::HConcat { inputs, .. } if stored_columns(node, ir, exprs).is_some() => {
             // The height of the first can be unknown.
             deferred_height(*inputs.last()?, ir, exprs)

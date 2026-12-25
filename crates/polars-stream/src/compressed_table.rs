@@ -4,8 +4,10 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 
+use polars_arrow::array::builder::ShareStrategy;
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
+use polars_core::series::builder::SeriesBuilder;
 use polars_core::utils::accumulate_dataframes_vertical;
 pub use polars_ooc::{CompressedFrame, release_unused_memory};
 use polars_plan::dsl::{FileScanIR, ScanSources};
@@ -196,8 +198,10 @@ impl CompressedTable {
         let df = unsafe { DataFrame::new_unchecked(last - first, columns) };
         if end - start == df.height() {
             df
-        } else {
+        } else if end - start > df.height() / 2 {
             df.slice((start - first, end - start))
+        } else {
+            copy_rows(&df, start - first, end - start)
         }
     }
 
@@ -220,6 +224,24 @@ impl CompressedTable {
         }
         accumulate_dataframes_vertical(blocks)
     }
+}
+
+/// Copies some rows. A slice would keep all rows in memory.
+fn copy_rows(df: &DataFrame, start: usize, len: usize) -> DataFrame {
+    let copy = |c: &Column| {
+        let Column::Series(s) = c else {
+            return c.slice((start, len));
+        };
+        let mut builder = SeriesBuilder::new(s.dtype().clone());
+        builder.reserve(len);
+        builder.subslice_extend(s, start, len, ShareStrategy::Never);
+        let mut rows = builder.freeze(s.name().clone());
+        rows.set_sorted_flag(s.is_sorted_flag());
+        rows.into_column()
+    };
+    let columns = df.columns().iter().map(copy).collect();
+    // SAFETY: the copies have the names of the columns, and the same height.
+    unsafe { DataFrame::new_unchecked(len, columns) }
 }
 
 impl std::fmt::Debug for CompressedTable {

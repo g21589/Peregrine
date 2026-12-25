@@ -5405,6 +5405,8 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        if (df := _deferred.reverse(self)) is not None:
+            return df
         return (
             self._lazy().reverse()._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -6679,6 +6681,9 @@ class DataFrame:
         False
         """
         require_same_type(self, other)
+        is_equal = _deferred.equals(self, other, null_equal=null_equal)
+        if is_equal is not None:
+            return is_equal
         return self._df.equals(other._df, null_equal=null_equal)
 
     def slice(self, offset: int, length: int | None = None) -> DataFrame:
@@ -10567,6 +10572,8 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        if fill_value is None and (df := _deferred.shift(self, n)) is not None:
+            return df
         return (
             self._lazy()
             .shift(n, fill_value=fill_value)

@@ -289,6 +289,11 @@ def concat(
             and (df := _deferred.concat(elems, rechunk=rechunk)) is not None
         ):
             return df
+        if (
+            how == "horizontal"
+            and (df := _deferred.concat_horizontal(elems)) is not None
+        ):
+            return df
 
         if how == "vertical":
             out = wrap_df(plr.concat_df(elems))

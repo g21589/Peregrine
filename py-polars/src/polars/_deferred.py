@@ -47,7 +47,7 @@ from polars.datatypes import (
     Struct,
     UInt8,
 )
-from polars.exceptions import PolarsError
+from polars.exceptions import ComputeError, PolarsError
 from polars.meta import get_index_type
 from polars.selectors import expand_selector
 
@@ -81,6 +81,9 @@ MAX_SLICE_ROWS = 10_000
 WINDOW_SIZE = 32 * 1024 * 1024
 # Windows that are not next to the last one, before all contents are kept.
 MAX_JUMPS = 32
+
+# The engine holds this many rows at a time to reverse them.
+REVERSED_ROWS = 500_000
 
 # How often rows are gathered from anywhere in the contents before these are kept.
 MAX_GATHERS = 2
@@ -128,7 +131,7 @@ class Deferred:
         height: int | None,
         computed_columns: list[str] | None,
         *,
-        inputs: list[LazyFrame] | None = None,
+        inputs: list[tuple[LazyFrame, int | None]] | None = None,
         rechunk: bool = False,
     ) -> None:
         self._plan = plan
@@ -136,7 +139,7 @@ class Deferred:
         # The columns to compute if the others can stay where they are, in a file or in
         # memory. `None` if the rows are not the same as there.
         self._computed_columns = computed_columns
-        # The plans that `plan` concatenates.
+        # The plans that `plan` concatenates, with their heights if these are known.
         self._inputs = inputs
         # Whether the columns have a single chunk once they are read.
         self._rechunk = rechunk
@@ -213,9 +216,11 @@ class Deferred:
         to be read too, so most of them have to be kept.
         """
         if self._is_cheap is None:
-            source_height = self._plan._ldf.height_if_cheap()
-            self._is_cheap = (
-                source_height is not None and 2 * self.height >= source_height
+            self._is_cheap = all(
+                height is not None
+                and (source_height := plan._ldf.height_if_cheap()) is not None
+                and 2 * height >= source_height
+                for plan, height in self._inputs or [(self._plan, self.height)]
             )
         return self._is_cheap
 
@@ -223,6 +228,7 @@ class Deferred:
         """Let the columns of the result be computed once, when they are needed."""
         self._plan = wrap_ldf(self._plan._ldf.into_derived(self._height))
         self._computed_columns = []
+        self._inputs = None
 
     def plan(self) -> LazyFrame:
         """
@@ -246,11 +252,15 @@ class Deferred:
             self._is_used = True
             return self._plan
 
-    def concat_inputs(self) -> list[LazyFrame]:
-        """Return plans whose rows one after another are the contents, like `plan`."""
+    def concat_inputs(self) -> list[tuple[LazyFrame, int | None]]:
+        """
+        Return plans whose rows one after another are the contents, like `plan`.
+
+        Also returns the height of each plan, if it is known.
+        """
         with self._lock:
             if self._inputs is None or self._is_used or self._contents is not None:
-                return [self.plan()]
+                return [(self.plan(), self._height)]
             self._is_used = True
             return self._inputs
 
@@ -298,10 +308,42 @@ class Deferred:
                 ):
                     plan = self.plan()
         n_rows = self.height if length is None else length
-        plan = plan.slice(offset, length)
+        if -self.height <= offset < 0:
+            offset += self.height
+        part = self._slice_inputs(offset, n_rows) if plan is self._plan else None
+        plan = plan.slice(offset, length) if part is None else part
         if n_rows * _row_width(self.schema) < min_size():
             return run(plan)
+        if (
+            part is None
+            and self._contents is None
+            and 0 <= offset < self.height <= 2 * n_rows
+        ):
+            # Storing these rows would take about as much memory as this DataFrame.
+            return frame(Deferred(plan, min(n_rows, self.height - offset), None))
         return run_and_keep(plan)
+
+    def _slice_inputs(self, offset: int, length: int) -> LazyFrame | None:
+        """Return a plan that reads only the concatenated inputs with these rows."""
+        if self._inputs is None or self._contents is not None:
+            return None
+        start = offset + self.height if offset < 0 else offset
+        end = min(start + length, self.height)
+        start = max(start, 0)
+        parts = []
+        first = 0
+        for plan, height in self._inputs:
+            if height is None:
+                return None
+            last = first + height
+            if start < last and first < end:
+                n_before = max(start - first, 0)
+                n_rows = min(end, last) - first - n_before
+                parts.append(plan if n_rows == height else plan.slice(n_before, n_rows))
+            first = last
+        if not parts:
+            return None
+        return parts[0] if len(parts) == 1 else _concat_plans(parts)
 
     def _slice_window(self, offset: int, length: int | None) -> DataFrame | None:
         """Return a small slice if the program has taken many of them."""
@@ -390,7 +432,10 @@ class Deferred:
         # `F.col` takes some names for patterns.
         column_of = cs.by_name(name)
         plan = self.plan_for([name]).select(column_of)
-        column = match_chunks(_collect_in_memory(plan), plan)
+        is_stored = self._contents is not None or (
+            self._computed_columns is not None and name not in self._computed_columns
+        )
+        column = match_chunks((_collect_in_memory if is_stored else run)(plan), plan)
         return column.rechunk() if self._rechunk else column
 
     def tail(self, n: int) -> DataFrame:
@@ -406,8 +451,13 @@ class Deferred:
         n = n_rows // 2 + 1
         if n_rows < 0 or self.height <= 2 * n or self._contents is not None:
             return None
-        if self._computed_columns is None and self._size() < min_size():
-            return None
+        if self._computed_columns is None:
+            if self._size() < min_size():
+                return None
+            with self._lock:
+                if self._computed_columns is None and not self.is_cheap():
+                    # Finding the last rows takes as long as computing all.
+                    self._derive()
         return self.slice(0, n).vstack(self.tail(n))
 
     def as_str(self) -> str:
@@ -574,6 +624,16 @@ def collect(plan: LazyFrame) -> DataFrame | None:
     if (deferral := plan._ldf.deferral()) is None:
         return None
     height, can_defer, computed_columns = deferral
+    if not can_defer:
+        try:
+            simpler = (
+                plan._ldf.with_computed_scalars() or plan._ldf.with_distinct_rows()
+            )
+            if simpler is not None:
+                return collect(wrap_ldf(simpler))
+        except PolarsError:
+            # Running the plan as it is raises the usual error.
+            pass
     if not can_defer and computed_columns is None:
         if (with_stored_input := plan._ldf.with_stored_input()) is not None:
             plan = wrap_ldf(with_stored_input)
@@ -617,13 +677,13 @@ def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | No
     schema = dfs[0].schema
     if any(df.schema != schema for df in dfs[1:]):
         return None
-    inputs: list[LazyFrame] = []
+    inputs: list[tuple[LazyFrame, int | None]] = []
     for df in dfs:
         if (deferred := df._deferred) is not None:
             inputs += deferred.concat_inputs()
         else:
-            inputs.append(wrap_ldf(df._df.lazy()))
-    plan = _concat_plans(inputs)
+            inputs.append((wrap_ldf(df._df.lazy()), df.height))
+    plan = _concat_plans([plan for plan, _ in inputs])
     if (deferral := plan._ldf.deferral()) is None:
         # All contents have been read by now.
         return None
@@ -640,6 +700,104 @@ def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | No
             rechunk=rechunk,
         )
     )
+
+
+def concat_horizontal(dfs: Sequence[DataFrame]) -> DataFrame | None:
+    """
+    Return the columns of the DataFrames next to each other, deferred if possible.
+
+    Returns `None` if the caller has to do this: there is no deferred DataFrame, or this
+    fails.
+    """
+    if not _in_use or all(df._deferred is None for df in dfs):
+        return None
+    names = [name for df in dfs for name in df.columns]
+    if len(set(names)) < len(names) or len({df.height for df in dfs}) > 1:
+        return None
+    plans = [
+        wrap_ldf(df._df.lazy())
+        if df._deferred is None
+        else df._deferred.reusable_plan()
+        for df in dfs
+        if df.columns
+    ]
+    return collect(
+        wrap_ldf(plr.concat_lf_horizontal(plans, parallel=True, strict=True))
+    )
+
+
+def shift(df: DataFrame, n: int) -> DataFrame | None:
+    """
+    Shift the rows of a deferred DataFrame.
+
+    Returns `None` if the caller has to do this.
+    """
+    if (
+        (deferred := df._deferred) is None
+        or deferred._contents is not None
+        or not isinstance(n, int)
+        or not 0 < abs(n) < df.height
+    ):
+        return None
+    nulls = df.clear(abs(n))
+    if n > 0:
+        return concat([nulls, df.slice(0, df.height - n)], rechunk=True)
+    return concat([df.slice(-n), nulls], rechunk=True)
+
+
+def reverse(df: DataFrame) -> DataFrame | None:
+    """
+    Reverse the rows of a deferred DataFrame.
+
+    Returns `None` if the caller has to do this.
+    """
+    if (deferred := df._deferred) is None or deferred._contents is not None:
+        return None
+    if not df.columns or df.is_empty():
+        return None
+    plan = deferred.reusable_plan()
+    # The engine reverses all rows that it gets at once.
+    ends = range(df.height, 0, -REVERSED_ROWS)
+    parts = [
+        plan.slice(max(end - REVERSED_ROWS, 0), min(REVERSED_ROWS, end)).reverse()
+        for end in ends
+    ]
+    return run_and_keep(_concat_plans(parts))
+
+
+def equals(df: DataFrame, other: DataFrame, *, null_equal: bool) -> bool | None:
+    """
+    Compare two DataFrames, of which one is deferred, without reading them as a whole.
+
+    Returns `None` if the caller has to do this.
+    """
+    if all(
+        d._deferred is None or d._deferred._contents is not None for d in (df, other)
+    ):
+        return None
+    if df.columns != other.columns or df.height != other.height:
+        return False
+    if not df.columns or df.is_empty():
+        return True
+    if df.schema != other.schema or any(
+        dtype.is_nested() or dtype == Object for dtype in df.dtypes
+    ):
+        # Reads one column at a time.
+        return all(
+            df.get_column(name).equals(other.get_column(name), null_equal=null_equal)
+            for name in df.columns
+        )
+    plans = []
+    for i, d in enumerate((df, other)):
+        plan = d.lazy() if d._deferred is None else d._deferred.reusable_plan()
+        names = {name: f"{j}_{i}" for j, name in enumerate(d.columns)}
+        plans.append(plan.rename(names))
+    pairs = [(F.col(f"{j}_0"), F.col(f"{j}_1")) for j in range(df.width)]
+    are_equal = [
+        a.eq_missing(b) if null_equal else (a == b).fill_null(False) for a, b in pairs
+    ]
+    rows = F.concat(plans, how="horizontal")
+    return run(rows.select(F.all_horizontal(are_equal).all())).item()
 
 
 def can_add(df: DataFrame, columns: Sequence[Series]) -> bool:
@@ -745,6 +903,53 @@ def sort_by_group(
         )
     rows = rows.sort(POSITION, maintain_order=True).select(df.columns)
     return run_and_keep(rows), groups.drop(POSITION)
+
+
+def map_groups(
+    df: DataFrame, by: Sequence[str], function: Callable[[DataFrame], DataFrame]
+) -> DataFrame | None:
+    """
+    Apply a function to each group of a deferred DataFrame, and concatenate the results.
+
+    Returns `None` if the caller has to do this.
+    """
+    if any(name == "*" or name.startswith("^") for name in by):
+        # `F.col` takes these for patterns.
+        return None
+    if (groups := sort_by_group(df, [F.col(name) for name in by])) is None:
+        return None
+    rows, keys = groups
+    if keys.is_empty():
+        return None
+    results: list[DataFrame] = []
+    small: list[DataFrame] = []
+    size = 0
+    for part in parts(rows, keys.to_series(-1)):
+        try:
+            result = function(part)
+        except Exception as exc:
+            msg = f"UDF failed: {exc}"
+            raise ComputeError(msg) from None
+        if not isinstance(result, pl.DataFrame):
+            msg = f"failed to extract DataFrame from UDF return value: {result!r}"
+            raise ComputeError(msg)
+        small.append(result)
+        size += result.estimated_size()
+        if size >= min_size():
+            results.append(run_and_keep(wrap_ldf(_stack_groups(small)._df.lazy())))
+            small, size = [], 0
+    if small:
+        results.append(_stack_groups(small))
+    if any(result.schema != results[0].schema for result in results):
+        _stack_groups([result.clear() for result in results])
+    return F.concat(results)
+
+
+def _stack_groups(dfs: list[DataFrame]) -> DataFrame:
+    """Concatenate results of `GroupBy.map_groups`, with the same errors as there."""
+    groups = pl.DataFrame({"": range(len(dfs))})
+    next_df = iter(dfs).__next__
+    return wrap_df(groups._df.group_by_map_groups([""], lambda _: next_df(), True))
 
 
 def parts(df: DataFrame, lengths: Series) -> Iterator[DataFrame]:
