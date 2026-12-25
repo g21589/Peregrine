@@ -2170,12 +2170,14 @@ impl GatherPart {
     }
 }
 
-/// Moves the values of a Series into chunks of these lengths, one chunk at a time.
+/// Moves the values of a Series into chunks of these lengths, one chunk at a time. Leaves out empty
+/// chunks.
 #[cfg(feature = "parquet")]
 fn with_chunk_lengths(mut s: Series, lengths: &[usize]) -> PolarsResult<Series> {
+    let not_empty = lengths.iter().copied().filter(|n| *n > 0);
     if s.is_empty()
         || lengths.iter().sum::<usize>() != s.len()
-        || s.chunk_lengths().eq(lengths.iter().copied())
+        || s.chunk_lengths().eq(not_empty.clone())
     {
         return Ok(s);
     }
@@ -2186,7 +2188,7 @@ fn with_chunk_lengths(mut s: Series, lengths: &[usize]) -> PolarsResult<Series> 
 
     let mut chunks = VecDeque::from(chunks);
     let mut output = Vec::with_capacity(lengths.len());
-    for &length in lengths {
+    for length in not_empty {
         let mut parts = Vec::new();
         let mut missing = length;
         while missing > 0 {
