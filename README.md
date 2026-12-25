@@ -9,12 +9,18 @@ achieve.
 
 ## How it saves memory
 
-`pl.read_parquet` of a large local file does not decode the file. The DataFrame it returns
+`pl.read_parquet` of large local files does not decode the files. The DataFrame it returns
 reads the columns and rows that an operation needs when that operation runs, on the
 streaming engine that Polars uses for lazy queries.
 
+This covers a single file, a list of files, a glob pattern, and a directory with columns in
+its names (`year=2020/`). All files need the same columns. It keeps the files open, at most
+half as many as the system lets a process open (`ulimit -n`); more than that are read at once.
+
 - Filters, sorts, joins and simple column expressions run together with the first operation
   that uses their result. If a result is used again, the columns that are needed are kept.
+- `pl.concat` and `vstack` join such DataFrames without reading them, and `.lazy()` continues
+  from them.
 - Columns of a file that are read time and again stay in memory too, so many operations on
   the same DataFrame do not become slow. All that is kept is compressed, unless it is small.
 - Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
@@ -35,7 +41,7 @@ file in place, the next operation that reads it raises an error.
 
 | Environment variable | |
 |---|---|
-| `PEREGRINE_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. |
+| `PEREGRINE_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. Files that take 4 MB or more are no longer read at once when a program has read this much from such files. |
 | `PEREGRINE_COMPRESS_MIN_MB` | Keep results that take less memory than this as they are. Default 16. |
 | `POLARS_PARTITIONED_GROUP_BY_MIN_BYTES` | Aggregations that need all values of a group split their rows into parts from this size on. Default 32 MB. |
 | `POLARS_OOC_MEMORY_BUDGET_MB` | Compress intermediate data when the process uses more memory than this. If not set, when a query uses 500 MB on top of what was in use before it. |
@@ -64,7 +70,10 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
 - Where Polars leaves the row order open, it can differ if a DataFrame was not read into
   memory. This affects rows with equal keys in `top_k` and `bottom_k`, and joins on two
   columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on
-  it.
+  it. A descending sort can order equal keys differently after `pl.concat` of several filtered
+  DataFrames that each have one row or none left.
+- The streaming engine of Polars does not notice when `rolling` gets unsorted data from
+  `pl.concat`, and gives a result. Peregrine raises the error that the other engine raises.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
 - The installed distribution is `peregrine-df`, so `importlib.metadata.version("polars")`
   fails. `polars.__version__` gives the Polars version that Peregrine is based on.

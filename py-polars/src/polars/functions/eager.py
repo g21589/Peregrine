@@ -7,6 +7,7 @@ from itertools import chain
 from typing import TYPE_CHECKING, get_args
 
 import polars._reexport as pl
+from polars import _deferred
 from polars import functions as F
 from polars._typing import ConcatMethod
 from polars._utils.deprecation import issue_deprecation_warning
@@ -281,6 +282,13 @@ def concat(
 
     if is_non_empty_sequence_of(elems, pl.DataFrame):
         how = _normalize_horizontal_concat("concat", how, strict=strict)
+
+        # These all give the same result if the schemas are the same.
+        if (
+            how in ("vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed")
+            and (df := _deferred.concat(elems, rechunk=rechunk)) is not None
+        ):
+            return df
 
         if how == "vertical":
             out = wrap_df(plr.concat_df(elems))

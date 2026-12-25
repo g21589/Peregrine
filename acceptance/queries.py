@@ -147,6 +147,32 @@ def by_day(pl, data):
     return df.group_by_dynamic("ts", every="1d").agg(pl.col("qty").sum(), pl.col("price").max())
 
 
+@query()
+def files_filter(pl, data):
+    """A table in several files."""
+    df = pl.read_parquet(data / "fact_parts" / "*.parquet")
+    return df.filter(pl.col("qty") < 5)
+
+
+@query()
+def files_concat(pl, data):
+    """Several files that are read and changed in a loop."""
+    dfs = []
+    for file in sorted((data / "fact_parts").glob("*.parquet")):
+        df = pl.read_parquet(file).filter(pl.col("qty") < 50)
+        dfs.append(df.with_columns(part=pl.lit(file.stem)))
+    df = pl.concat(dfs)
+    return df.group_by("part", "category").agg(pl.len(), pl.max("price")).sort("part", "category")
+
+
+@query()
+def lazy_from_eager(pl, data):
+    """A lazy query on a table that is derived from the one that is read."""
+    df = _fact(pl, data).filter(pl.col("qty") < 50)
+    by_user = df.lazy().group_by("key_low").agg(pl.col("price").max(), pl.col("ts").min())
+    return by_user.sort("key_low").collect()
+
+
 @query(ordered=False, float_sum=True)
 def session(pl, data):
     """Many operations on a table that is read once, as in a report or a notebook."""

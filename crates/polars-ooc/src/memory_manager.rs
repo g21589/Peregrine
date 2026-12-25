@@ -45,6 +45,8 @@ pub struct MemoryManager {
     /// The number of running queries, and the memory in use when the first of them began.
     queries: Mutex<usize>,
     usage_before_queries: AtomicU64,
+    /// The memory held by results of running queries.
+    results: AtomicU64,
 }
 
 impl MemoryManager {
@@ -67,6 +69,7 @@ impl MemoryManager {
             activity: AtomicU64::new(0),
             queries: Mutex::new(0),
             usage_before_queries: AtomicU64::new(0),
+            results: AtomicU64::new(0),
         }
     }
 
@@ -96,6 +99,7 @@ impl MemoryManager {
         let limit = (config.ooc_memory_budget_fraction() * total_memory() as f64) as u64;
         bytes
             .saturating_add(self.usage_before_queries.load(Ordering::Relaxed))
+            .saturating_add(self.results.load(Ordering::Relaxed))
             .min(limit)
     }
 
@@ -565,6 +569,29 @@ impl Drop for QueryGuard {
         if *queries == 0 {
             mm.usage_before_queries.store(0, Ordering::Relaxed);
         }
+    }
+}
+
+/// Counts the memory of a query's result while it is collected. The result ends up in memory as
+/// a whole, so spilling parts of it would only take time. It does not count towards the default
+/// budget, or everything else would be spilled once the result alone exceeds the budget.
+#[derive(Debug, Default)]
+pub struct ResultMemory {
+    bytes: AtomicU64,
+}
+
+impl ResultMemory {
+    pub fn add(&self, bytes: u64) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        memory_manager().results.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ResultMemory {
+    fn drop(&mut self) {
+        memory_manager()
+            .results
+            .fetch_sub(*self.bytes.get_mut(), Ordering::Relaxed);
     }
 }
 

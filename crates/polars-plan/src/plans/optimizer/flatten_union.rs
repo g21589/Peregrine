@@ -96,13 +96,25 @@ fn mergeable_scan(mut node: Node, lp_arena: &Arena<IR>) -> Option<Node> {
         match lp_arena.get(node) {
             // Hive columns come from each scan's own paths.
             Scan {
-                sources: ScanSources::Paths(_) | ScanSources::Buffers(_),
+                sources,
                 scan_type,
                 hive_parts: None,
                 unified_scan_args,
                 ..
             } => {
-                return (scan_type.supports_concat_sources()
+                let supports_concat = match sources {
+                    ScanSources::Paths(_) | ScanSources::Buffers(_) => true,
+                    // Once pinned files have been read, the engine can have their columns in
+                    // memory. A merged scan would not use these.
+                    ScanSources::Files(_) => {
+                        sources.is_pinned()
+                            && sources
+                                .file_cache()
+                                .is_some_and(|cache| cache.get().is_none())
+                    },
+                };
+                return (supports_concat
+                    && scan_type.supports_concat_sources()
                     && !unified_scan_args.has_per_scan_state())
                 .then_some(node);
             },

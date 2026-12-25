@@ -317,19 +317,6 @@ pub(crate) enum PythonScanSourceInput {
     File(SourceFile),
 }
 
-/// A file that scans can read later, with the contents it has now.
-#[pyclass(frozen)]
-pub struct PyPinnedFile(SourceFile);
-
-#[pymethods]
-impl PyPinnedFile {
-    #[new]
-    fn new(path: PathBuf) -> PyResult<Self> {
-        let path = resolve_homedir(&path);
-        Ok(Self(SourceFile::open_pinned(&path).map_err(to_py_err)?))
-    }
-}
-
 pub(crate) fn try_get_pyfile(
     py: Python<'_>,
     py_f: Bound<'_, PyAny>,
@@ -454,11 +441,6 @@ pub(crate) fn get_python_scan_source_input(
             let ss = unsafe { SharedStorage::from_slice_with_owner(slice, owner) };
             let buffer = Buffer::from_storage(ss);
             return Ok(PythonScanSourceInput::Buffer(buffer));
-        }
-
-        if let Ok(file) = py_f.cast::<PyPinnedFile>() {
-            let file = file.get().0.try_clone()?;
-            return Ok(PythonScanSourceInput::File(file));
         }
 
         if let Ok(s) = py_f.extract::<Cow<str>>() {

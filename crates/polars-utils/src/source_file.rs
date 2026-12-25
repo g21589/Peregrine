@@ -13,40 +13,56 @@ use std::fs::{File, Metadata};
 use std::io;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::SystemTime;
 
-use polars_error::{PolarsResult, polars_bail};
+use polars_error::{PolarsResult, polars_bail, polars_ensure};
 
 use crate::io::_limit_path_len_io_err;
 
-/// A file to scan, which can be pinned to its contents at the time of opening.
-#[derive(Debug)]
+/// A file to scan, which can be pinned to its contents at the time of opening. Clones share the
+/// open file.
+#[derive(Debug, Clone)]
 pub struct SourceFile {
-    file: File,
+    file: Arc<File>,
     pin: Option<Arc<Pin>>,
 }
 
-/// Shared by all handles to the same pinned file.
-pub struct Pin {
+#[derive(Debug)]
+struct Pin {
     id: FileId,
     len: u64,
     modified: SystemTime,
-    /// Lets the engine keep data with the file, such as decoded columns.
-    pub cache: Mutex<Option<Box<dyn Any + Send>>>,
+    cache: Arc<FileCache>,
 }
 
-impl std::fmt::Debug for Pin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Pin").field("id", &self.id).finish()
-    }
-}
+/// Lets the engine keep data with files that were pinned together, such as decoded columns.
+pub type FileCache = OnceLock<Box<dyn Any + Send + Sync>>;
 
 static PINS: Mutex<Vec<Weak<Pin>>> = Mutex::new(Vec::new());
 
+/// Pinned files stay open. This leaves room for the files that the program opens itself.
+fn max_pinned_files() -> usize {
+    const MAX_PINNED_FILES: usize = 4096;
+
+    #[cfg(unix)]
+    {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        // SAFETY: `limit` is valid for writes, and initialized if the call succeeds.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } == 0 {
+            let limit = unsafe { limit.assume_init() }.rlim_cur;
+            return MAX_PINNED_FILES.min(usize::try_from(limit / 2).unwrap_or(usize::MAX));
+        }
+    }
+    MAX_PINNED_FILES
+}
+
 impl From<File> for SourceFile {
     fn from(file: File) -> Self {
-        Self { file, pin: None }
+        Self {
+            file: Arc::new(file),
+            pin: None,
+        }
     }
 }
 
@@ -59,37 +75,46 @@ impl Deref for SourceFile {
 }
 
 impl SourceFile {
-    pub fn open_pinned(path: &Path) -> PolarsResult<Self> {
-        let with_path = |err| _limit_path_len_io_err(path, err);
-        let file = File::open(path).map_err(with_path)?;
-        let metadata = file.metadata().map_err(with_path)?;
-        let pin = Arc::new(Pin {
-            id: FileId::of_file(&file, &metadata).map_err(with_path)?,
-            len: metadata.len(),
-            modified: metadata.modified().map_err(with_path)?,
-            cache: Mutex::new(None),
-        });
-
+    /// Opens files that are read as one table. Fails if too many files would be open.
+    pub fn open_pinned<P: AsRef<Path>>(paths: &[P]) -> PolarsResult<Vec<Self>> {
         let mut pins = PINS.lock().unwrap();
         pins.retain(|pin| pin.strong_count() > 0);
-        pins.push(Arc::downgrade(&pin));
-        drop(pins);
+        let max_files = max_pinned_files();
+        polars_ensure!(
+            pins.len() + paths.len() <= max_files,
+            ComputeError: "cannot keep more than {max_files} files open"
+        );
 
-        Ok(Self {
-            file,
-            pin: Some(pin),
-        })
+        let cache = Arc::new(FileCache::new());
+        let open = |path: &Path| {
+            let file = File::open(path)?;
+            let metadata = file.metadata()?;
+            let pin = Arc::new(Pin {
+                id: FileId::of_file(&file, &metadata)?,
+                len: metadata.len(),
+                modified: metadata.modified()?,
+                cache: cache.clone(),
+            });
+            io::Result::Ok(Self {
+                file: Arc::new(file),
+                pin: Some(pin),
+            })
+        };
+        let files = paths
+            .iter()
+            .map(|path| open(path.as_ref()).map_err(|e| _limit_path_len_io_err(path.as_ref(), e)))
+            .collect::<PolarsResult<Vec<_>>>()?;
+        pins.extend(files.iter().flat_map(|file| &file.pin).map(Arc::downgrade));
+        Ok(files)
     }
 
-    pub fn try_clone(&self) -> io::Result<Self> {
-        Ok(Self {
-            file: self.file.try_clone()?,
-            pin: self.pin.clone(),
-        })
+    pub fn is_pinned(&self) -> bool {
+        self.pin.is_some()
     }
 
-    pub fn pin(&self) -> Option<&Arc<Pin>> {
-        self.pin.as_ref()
+    /// The cache of the files that were pinned together with this one.
+    pub fn cache(&self) -> Option<&Arc<FileCache>> {
+        self.pin.as_ref().map(|pin| &pin.cache)
     }
 
     /// Fails if this file is pinned and was written to. Call this after reading, so that the
@@ -201,6 +226,10 @@ mod tests {
         out
     }
 
+    fn pin(path: &Path) -> SourceFile {
+        SourceFile::open_pinned(&[path]).unwrap().pop().unwrap()
+    }
+
     fn temp_path(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("peregrine-pin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -211,7 +240,7 @@ mod tests {
     fn own_writes_keep_the_pinned_contents() {
         let path = temp_path("own");
         std::fs::write(&path, "old").unwrap();
-        let pinned = SourceFile::open_pinned(&path).unwrap();
+        let pinned = pin(&path);
 
         create_file(&path).unwrap().write_all(b"new").unwrap();
 
@@ -224,17 +253,33 @@ mod tests {
     fn deleted_file_stays_readable() {
         let path = temp_path("deleted");
         std::fs::write(&path, "old").unwrap();
-        let pinned = SourceFile::open_pinned(&path).unwrap();
+        let pinned = pin(&path);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(read(&pinned), "old");
-        pinned.try_clone().unwrap().check_unchanged().unwrap();
+        pinned.clone().check_unchanged().unwrap();
+    }
+
+    #[test]
+    fn number_of_pinned_files_is_limited() {
+        let path = temp_path("many");
+        std::fs::write(&path, "old").unwrap();
+        assert!(SourceFile::open_pinned(&vec![&path; max_pinned_files() + 1]).is_err());
+        let files = SourceFile::open_pinned(&[&path, &path]).unwrap();
+        assert!(Arc::ptr_eq(
+            files[0].cache().unwrap(),
+            files[1].cache().unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            files[0].cache().unwrap(),
+            pin(&path).cache().unwrap()
+        ));
     }
 
     #[test]
     fn foreign_write_is_detected() {
         let path = temp_path("foreign");
         std::fs::write(&path, "old").unwrap();
-        let pinned = SourceFile::open_pinned(&path).unwrap();
+        let pinned = pin(&path);
         std::fs::write(&path, "newer").unwrap();
         assert!(pinned.check_unchanged().is_err());
         // A file that is not pinned is not checked.
@@ -253,7 +298,7 @@ mod tests {
         std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640)).unwrap();
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        let pinned = SourceFile::open_pinned(&link).unwrap();
+        let pinned = pin(&link);
 
         create_file(&link).unwrap().write_all(b"new").unwrap();
 

@@ -9081,6 +9081,12 @@ class DataFrame:
         └─────┴─────┴─────┘
         """
         require_same_type(self, other)
+        if (df := _deferred.concat([self, other])) is not None:
+            if in_place:
+                self._replace_contents(df)
+                return self
+            return df
+
         if in_place:
             self._df.vstack_mut(other._df)
             return self
@@ -11777,6 +11783,8 @@ class DataFrame:
         This will make sure all subsequent operations have optimal and predictable
         performance.
         """
+        if (deferred := self._deferred) is not None:
+            return deferred.rechunk()
         return self._from_pydf(self._df.rechunk())
 
     def null_count(self) -> DataFrame:

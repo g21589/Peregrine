@@ -390,7 +390,12 @@ pub(super) async fn parquet_file_info(
         estimated_size: usize,
     }
 
-    let mode = polars_config::config().resolve_metadata_level();
+    let mode = if sources.is_pinned() {
+        // A deferred DataFrame needs to know its height.
+        polars_config::ResolveMode::Full
+    } else {
+        polars_config::config().resolve_metadata_level()
+    };
     let resolved = if n_sources == 1 {
         // Only file 0, so its count is exact and there is nothing to join.
         let (reader_schema, first_num_rows, first_metadata) = first_fut.await?;

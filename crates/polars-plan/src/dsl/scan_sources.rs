@@ -16,7 +16,7 @@ use polars_io::{
 use polars_utils::mmap::MMapSemaphore;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
-use polars_utils::source_file::SourceFile;
+use polars_utils::source_file::{FileCache, SourceFile};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -56,7 +56,7 @@ impl Serialize for ScanSources {
         match self {
             Self::Paths(paths) => s.serialize_newtype_variant(NAME, 0, "Paths", paths.as_slice()),
             // A deferred DataFrame is serialized with its data, as any DataFrame is.
-            Self::Files(files) if files.iter().all(|file| file.pin().is_some()) => {
+            Self::Files(files) if self.is_pinned() => {
                 let contents: PolarsResult<Vec<_>> = files
                     .iter()
                     .map(|file| {
@@ -275,6 +275,24 @@ impl ScanSources {
         matches!(self, Self::Paths(_))
     }
 
+    /// Whether these are open files that keep their contents.
+    pub fn is_pinned(&self) -> bool {
+        match self {
+            Self::Files(files) => !files.is_empty() && files.iter().all(|file| file.is_pinned()),
+            Self::Paths(_) | Self::Buffers(_) => false,
+        }
+    }
+
+    /// The cache of all files, if these were pinned together.
+    pub fn file_cache(&self) -> Option<&Arc<FileCache>> {
+        let Self::Files(files) = self else {
+            return None;
+        };
+        let cache = files.first()?.cache()?;
+        let is_shared = |file: &SourceFile| file.cache().is_some_and(|c| Arc::ptr_eq(c, cache));
+        files.iter().all(is_shared).then_some(cache)
+    }
+
     /// Try cast the scan sources to [`ScanSources::Paths`]
     pub fn as_paths(&self) -> Option<&[PlRefPath]> {
         match self {
@@ -385,8 +403,8 @@ impl ScanSources {
         })
     }
 
-    /// The sources of `parts` one after another. Returns `None` if the parts are not all
-    /// `::Paths` or all `::Buffers`.
+    /// The sources of `parts` one after another. Returns `None` if the parts are not all of the
+    /// same kind.
     pub(crate) fn concat(parts: &[&Self]) -> Option<Self> {
         Some(match parts.first()? {
             Self::Paths(_) => {
@@ -406,7 +424,16 @@ impl ScanSources {
                 }
                 Self::Buffers(out.into())
             },
-            Self::Files(_) => return None,
+            Self::Files(_) => {
+                let mut out = Vec::with_capacity(parts.iter().map(|s| s.len()).sum());
+                for s in parts {
+                    let Self::Files(files) = s else {
+                        return None;
+                    };
+                    out.extend(files.iter().cloned());
+                }
+                Self::Files(out.into())
+            },
         })
     }
 }
@@ -425,13 +452,7 @@ impl ScanSourceRef<'_> {
     pub fn into_owned(&self) -> PolarsResult<ScanSource> {
         Ok(match self {
             ScanSourceRef::Path(path) => ScanSource::Path((*path).clone()),
-            ScanSourceRef::File(file) => {
-                if let Ok(file) = file.try_clone() {
-                    ScanSource::File(Arc::new(file))
-                } else {
-                    ScanSource::Buffer(self.to_memslice()?)
-                }
-            },
+            ScanSourceRef::File(file) => ScanSource::File(Arc::new((*file).clone())),
             ScanSourceRef::Buffer(buffer) => ScanSource::Buffer((*buffer).clone()),
         })
     }
@@ -556,7 +577,7 @@ impl ScanSourceRef<'_> {
             Self::File(file) => match builder {
                 DynByteSourceBuilder::FilePread(read_context) => {
                     Ok(FileByteSource::try_new_from_std(
-                        file.try_clone()?,
+                        (*file).clone(),
                         read_context.clone(),
                         io_metrics,
                     )?

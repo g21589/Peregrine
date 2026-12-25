@@ -24,7 +24,8 @@ use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
 use polars_stream::adds_floats;
 use polars_stream::compressed_table::{CompressedScan, CompressedTable, CompressedTableBuilder};
 use polars_utils::arena::{Arena, Node};
-use polars_utils::source_file::Pin;
+#[cfg(feature = "parquet")]
+use polars_utils::source_file::{FileCache, SourceFile};
 use polars_utils::unitvec;
 
 use crate::prelude::*;
@@ -46,16 +47,6 @@ fn deferred_opt_flags(sees_input_order: bool) -> OptFlags {
 
 pub(super) fn is_deferred(flags: OptFlags) -> bool {
     flags.contains(deferred_opt_flags(true))
-}
-
-fn pin(sources: &ScanSources) -> Option<&Arc<Pin>> {
-    match sources {
-        ScanSources::Files(files) => match files.as_ref() {
-            [file] => file.pin(),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// Tells the optimizer that sorts keep rows with equal keys in their order.
@@ -117,6 +108,15 @@ fn may_be_flagged_as_sorted(
                 .iter()
                 .any(|input| ir.get(*input).schema(ir).contains(name) && in_input(*input, name));
         },
+        IR::Union { inputs, .. } => {
+            return inputs.iter().any(|input| {
+                // Single rows count as sorted. This does not know if a part of unknown height has
+                // more rows, but a single longer part is enough for a result without a flag.
+                in_input(*input, name)
+                    || deferred_height(*input, ir, exprs)
+                        .is_none_or(|height| height.is_some_and(|height| height <= 1))
+            });
+        },
         IR::Join {
             input_left,
             input_right,
@@ -149,14 +149,24 @@ fn may_be_flagged_as_sorted(
                 IsSorted::Not => false,
             });
         },
-        // Files are read without flags.
-        #[cfg(feature = "parquet")]
-        IR::Scan { scan_type, .. } if matches!(**scan_type, FileScanIR::Parquet { .. }) => {
-            return false;
-        },
+        // These have one value per file.
+        IR::Scan {
+            hive_parts: Some(hive_parts),
+            ..
+        } if hive_parts.schema().contains(name) => return true,
         IR::Scan { scan_type, .. } => {
-            let FileScanIR::Anonymous { options, function } = scan_type.as_ref() else {
-                return true;
+            let (options, function) = match scan_type.as_ref() {
+                FileScanIR::Anonymous { options, function } => (options, function),
+                // Files are read without flags, but single rows count as sorted.
+                #[cfg(feature = "parquet")]
+                FileScanIR::Parquet {
+                    metadata_per_source,
+                    ..
+                } => {
+                    let mut files = metadata_per_source.resolved_metadata().iter();
+                    return files.all(|file| file.row_groups.iter().all(|rg| rg.num_rows() <= 1));
+                },
+                _ => return true,
             };
             let Some(derived) = derived(options, function) else {
                 return true;
@@ -241,7 +251,7 @@ fn sorts_are_stable(node: &IR, plan: &IRPlan) -> bool {
 }
 
 fn is_pinned_file(plan: &DslPlan) -> bool {
-    matches!(plan, DslPlan::Scan { sources, .. } if pin(sources).is_some())
+    matches!(plan, DslPlan::Scan { sources, .. } if sources.is_pinned())
 }
 
 fn is_derived_frame(plan: &DslPlan) -> bool {
@@ -253,6 +263,9 @@ fn is_derived_frame(plan: &DslPlan) -> bool {
         FileScanDsl::Anonymous { options, function, .. } if derived(options, function).is_some()
     )
 }
+
+/// The most plans that a deferred concatenation has.
+const MAX_CONCATENATED: usize = 4096;
 
 /// Longer plans are run, so that they do not grow without bounds when a DataFrame is changed in a
 /// loop.
@@ -267,28 +280,96 @@ pub struct Deferral {
     /// Set if the result has the rows of the file. Lists the columns that are neither in the
     /// file nor in memory.
     pub computed_columns: Option<Vec<PlSmallStr>>,
-    /// Whether the plan only reads files, so that it can become a part of any query.
-    pub reads_only_files: bool,
+}
+
+#[cfg(feature = "parquet")]
+impl LazyFrame {
+    /// Opens the local files that this scan reads. Returns the scan of the open files, which keep
+    /// their contents, and their total size.
+    ///
+    /// Returns `None` if the result would not be the same, or if the files have less than
+    /// `min_bytes` bytes.
+    pub fn pin_files(&self, min_bytes: u64) -> PolarsResult<Option<(LazyFrame, u64)>> {
+        let DslPlan::Scan {
+            sources: ScanSources::Paths(paths),
+            unified_scan_args,
+            scan_type,
+            ..
+        } = &self.logical_plan
+        else {
+            return Ok(None);
+        };
+        if paths.iter().any(|path| path.has_scheme()) {
+            return Ok(None);
+        }
+        let plan = self.deferred_ir()?;
+        let IR::Scan {
+            sources: ScanSources::Paths(paths),
+            hive_parts,
+            ..
+        } = plan.lp_arena.get(plan.lp_top)
+        else {
+            return Ok(None);
+        };
+        // Open files have no paths, so this passes the columns in their names.
+        let mut args = unified_scan_args.clone();
+        args.hive_partitions = hive_parts
+            .as_ref()
+            .map(|parts| HivePartitions(Arc::new(parts.df().clone())));
+        args.hive_options.enabled = Some(false);
+        args.hive_options.schema = None;
+
+        let mut bytes = 0;
+        for path in paths.iter() {
+            let metadata = std::fs::metadata(path.as_std_path())?;
+            if !metadata.is_file() {
+                return Ok(None);
+            }
+            bytes += metadata.len();
+        }
+        if bytes < min_bytes {
+            return Ok(None);
+        }
+        let paths: Vec<_> = paths.iter().map(|path| path.as_std_path()).collect();
+        let scan = LazyFrame::from(DslPlan::Scan {
+            sources: ScanSources::Files(SourceFile::open_pinned(&paths)?.into()),
+            unified_scan_args: args,
+            scan_type: scan_type.clone(),
+            cached_ir: Default::default(),
+        });
+
+        let plan = scan.deferred_ir()?;
+        let IR::Scan { scan_type, .. } = plan.lp_arena.get(plan.lp_top) else {
+            return Ok(None);
+        };
+        let FileScanIR::Parquet {
+            metadata_per_source,
+            ..
+        } = scan_type.as_ref()
+        else {
+            return Ok(None);
+        };
+        // Reading files with other columns can fail.
+        Ok((metadata_per_source.have_same_schema()?).then_some((scan, bytes)))
+    }
 }
 
 impl LazyFrame {
     /// Returns `None` if this plan does not read a deferred DataFrame. Fails if an eager
     /// operation with this plan fails before it runs.
     pub fn deferral(&self) -> PolarsResult<Option<Deferral>> {
-        let reads_only_files = !self.has_source(is_derived_frame);
-        if reads_only_files && !self.has_source(is_pinned_file) {
+        if !self.has_source(|plan| is_pinned_file(plan) || is_derived_frame(plan)) {
             return Ok(None);
         }
         let plan = self.deferred_ir()?;
         let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
-        let n_nodes = ir.iter(plan.lp_top).count();
+        let n_nodes = plan_length(plan.lp_top, ir);
         if n_nodes > 2 * MAX_DEFERRED_NODES {
             // Also bounds the recursion below.
             return Ok(Some(Deferral {
                 height: None,
                 can_defer: false,
                 computed_columns: None,
-                reads_only_files,
             }));
         }
         let height = deferred_height(plan.lp_top, ir, exprs);
@@ -300,7 +381,6 @@ impl LazyFrame {
                 let computed = columns.into_iter().filter(|c| c.1.is_none());
                 computed.map(|c| c.0).collect()
             }),
-            reads_only_files,
         }))
     }
 
@@ -375,6 +455,32 @@ impl LazyFrame {
             .with_optimizations(deferred_opt_flags(false))
             .to_alp()
     }
+}
+
+/// The number of nodes of a plan. Of the inputs of a concatenation, which do not depend on each
+/// other, only the longest counts.
+fn plan_length(top: Node, ir: &Arena<IR>) -> usize {
+    let mut length = 0;
+    // The nodes to visit, and the inputs of concatenations with their number of nodes.
+    let mut stack = vec![top];
+    while let Some(node) = stack.pop() {
+        length += 1;
+        // Bounds the recursion.
+        if length > 2 * MAX_DEFERRED_NODES {
+            break;
+        }
+        match ir.get(node) {
+            IR::Union { inputs, .. } if inputs.len() > MAX_CONCATENATED => return usize::MAX,
+            IR::Union { inputs, .. } => {
+                length += (inputs.iter())
+                    .map(|input| plan_length(*input, ir))
+                    .max()
+                    .unwrap_or(0);
+            },
+            node => stack.extend(node.inputs()),
+        }
+    }
+    length
 }
 
 /// Whether an aggregation gives the same result however it splits up its rows.
@@ -601,12 +707,19 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
             FileScanIR::Parquet {
                 metadata_per_source,
                 ..
-            } if pin(sources).is_some() => metadata_per_source
-                .first_metadata()
-                .map(|metadata| Some(metadata.num_rows)),
+            } if sources.is_pinned() => metadata_per_source.num_rows().map(Some),
             _ => None,
         },
         IR::DataFrameScan { df, .. } => Some(Some(df.height())),
+        IR::Union { inputs, options } if options.maintain_order && options.slice.is_none() => {
+            let mut height = Some(0);
+            for input in inputs {
+                height = height
+                    .zip(deferred_height(*input, ir, exprs)?)
+                    .map(|(a, b)| a + b);
+            }
+            Some(height)
+        },
         IR::SimpleProjection { input, .. } => deferred_height(*input, ir, exprs),
         IR::HConcat { inputs, .. } if stored_columns(node, ir, exprs).is_some() => {
             // The height of the file or derived DataFrame can be unknown.
@@ -804,10 +917,11 @@ enum StoredRows {
 }
 
 impl StoredRows {
-    fn read(self, schema: &Schema) -> PolarsResult<DataFrame> {
+    /// Returns the first `n_rows` rows.
+    fn read(self, n_rows: usize, schema: &Schema) -> PolarsResult<DataFrame> {
         match self {
-            Self::Plain(df) => Ok(df),
-            Self::Compressed(table) => table.read(0..table.height(), schema),
+            Self::Plain(df) => Ok(df.head(Some(n_rows))),
+            Self::Compressed(table) => table.read(0..n_rows.min(table.height()), schema),
         }
     }
 
@@ -970,7 +1084,13 @@ impl AnonymousScan for DerivedFrame {
 
     fn scan(&self, args: AnonymousScanArgs) -> PolarsResult<DataFrame> {
         let schema = args.output_schema.as_ref().unwrap_or(&self.schema);
-        self.select(schema)?.read(schema)
+        let n_rows = args.n_rows.unwrap_or(usize::MAX);
+        self.select(schema)?.read(n_rows, schema)
+    }
+
+    fn contents(&self) -> Option<PolarsResult<DataFrame>> {
+        let rows = self.select(&self.schema);
+        Some(rows.and_then(|rows| rows.read(usize::MAX, &self.schema)))
     }
 
     fn allows_projection_pushdown(&self) -> bool {
@@ -978,7 +1098,7 @@ impl AnonymousScan for DerivedFrame {
     }
 }
 
-/// The columns of a pinned file that are kept in memory.
+/// The columns of pinned files that are kept in memory.
 ///
 /// Reading a column for every operation would be slow. Without deferral, every column is decoded
 /// once. So columns are read from the file until that much was decoded, and kept from then on.
@@ -1011,7 +1131,7 @@ pub(super) fn use_stored_columns(plan: &mut IRPlan) -> PolarsResult<()> {
                 maintain_order,
                 ..
             } = plan.lp_arena.get_mut(node)
-            && pin(sources).is_some()
+            && sources.is_pinned()
         {
             // The rows of a DataFrame are always read in order. Otherwise the last digits would
             // differ from one run to the next.
@@ -1034,8 +1154,8 @@ pub(super) fn use_stored_columns(plan: &mut IRPlan) -> PolarsResult<()> {
             },
             #[cfg(feature = "parquet")]
             FileScanIR::Parquet { .. } => {
-                if let Some(pin) = pin(sources).cloned() {
-                    use_cached_columns(node, &pin, plan)?;
+                if let Some(cache) = sources.file_cache().cloned() {
+                    use_cached_columns(node, &cache, plan)?;
                 }
             },
             _ => {},
@@ -1118,7 +1238,7 @@ fn replace_scan(node: Node, rows: StoredRows, schema: SchemaRef, plan: &mut IRPl
 }
 
 #[cfg(feature = "parquet")]
-fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<()> {
+fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> PolarsResult<()> {
     let IR::Scan {
         file_info,
         predicate,
@@ -1137,7 +1257,7 @@ fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<
     else {
         unreachable!()
     };
-    let Some(metadata) = metadata_per_source.first_metadata() else {
+    let Some(num_rows) = metadata_per_source.num_rows() else {
         return Ok(());
     };
     // The cache holds whole columns.
@@ -1154,10 +1274,11 @@ fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<
         return Ok(());
     }
 
-    let mut cache = pin.cache.lock().unwrap();
-    let cache = cache
-        .get_or_insert_with(|| Box::new(ColumnCache::default()))
-        .downcast_mut::<ColumnCache>()
+    let mut cache = cache
+        .get_or_init(|| Box::new(Mutex::new(ColumnCache::default())))
+        .downcast_ref::<Mutex<ColumnCache>>()
+        .unwrap()
+        .lock()
         .unwrap();
     let is_stored = |name: &PlSmallStr| cache.columns.as_ref().is_some_and(|c| c.contains(name));
     let missing: Vec<PlSmallStr> = needed
@@ -1167,13 +1288,14 @@ fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<
         .collect();
     if !missing.is_empty() {
         let rows = match &unified_scan_args.pre_slice {
-            Some(slice) => slice.resolve(metadata.num_rows),
-            None => 0..metadata.num_rows,
+            Some(slice) => slice.resolve(num_rows),
+            None => 0..num_rows,
         };
         let mut bytes_total = 0;
         let mut bytes_needed = 0;
         let mut first_row = 0;
-        for row_group in &metadata.row_groups {
+        let metadata = metadata_per_source.resolved_metadata().iter();
+        for row_group in metadata.flat_map(|metadata| &metadata.row_groups) {
             let last_row = first_row + row_group.num_rows();
             let is_read = first_row < rows.end && rows.start < last_row;
             first_row = last_row;
@@ -1216,6 +1338,7 @@ fn read_columns(
         output_schema,
         unified_scan_args,
         maintain_order,
+        hive_parts,
         ..
     } = &mut ir
     else {
@@ -1225,7 +1348,10 @@ fn read_columns(
     *predicate_file_skip_applied = None;
     *maintain_order = true;
     *output_schema = Some(Arc::new(file_info.schema.try_project(&names)?));
-    unified_scan_args.projection = Some(names.into());
+    let is_in_file = |name: &PlSmallStr| {
+        !(hive_parts.as_ref()).is_some_and(|parts| parts.schema().contains(name))
+    };
+    unified_scan_args.projection = Some(names.into_iter().filter(is_in_file).collect());
     unified_scan_args.pre_slice = None;
 
     let builder = Arc::new(Mutex::new(CompressedTableBuilder::default()));
