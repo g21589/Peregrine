@@ -1,0 +1,5 @@
+.acceptance/
+__pycache__/
+*.pyc
+/target/
+.venv/
