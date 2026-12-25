@@ -1157,7 +1157,6 @@ def test_program_replaces_or_moves_the_file(
     assert_frame_equal(deferred, df)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows does not allow this write")
 def test_file_is_changed_by_another_program(path: Path) -> None:
     df = pl.read_parquet(path)
     content = path.read_bytes()
