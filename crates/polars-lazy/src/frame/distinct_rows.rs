@@ -301,6 +301,8 @@ impl AtomicBitmap {
 
 #[cfg(test)]
 mod tests {
+    use std::hash::BuildHasher;
+
     use super::*;
 
     #[test]
