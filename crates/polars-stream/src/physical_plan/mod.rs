@@ -319,7 +319,8 @@ pub enum PhysNodeKind {
     },
 
     /// Evaluates window expressions that share one partitioning and appends them to the input
-    /// columns. Without `maintain_order` the rows are output in an unspecified order.
+    /// columns that are in the output schema. Without `maintain_order` the rows are output in an
+    /// unspecified order.
     Window {
         input: PhysStream,
         partition_by: Vec<PlSmallStr>,
@@ -1154,8 +1155,8 @@ fn fuse_drops(
     }
 }
 
-/// Drops the columns of scalar windows that the next node, a selection, does not use. The windows
-/// then need not keep them.
+/// Drops the columns of windows that the next node, a selection, does not use. The windows then
+/// need not keep them.
 fn drop_unused_window_columns(
     roots: Vec<PhysNodeKey>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
@@ -1182,8 +1183,15 @@ fn drop_unused_window_columns(
             _ => return,
         };
         let input = &mut phys_sm[input];
-        if used.is_empty() || !matches!(input.kind(), PhysNodeKind::Window { scalar: true, .. }) {
+        let PhysNodeKind::Window { exprs, scalar, .. } = input.kind() else {
             return;
+        };
+        if used.is_empty() {
+            return;
+        }
+        if !scalar {
+            // The windows themselves are computed in any case.
+            used.extend(exprs.iter().map(|e| e.output_name().clone()));
         }
         let schema = input.output_schema_mut(0);
         if used.len() < schema.len() {
@@ -1221,12 +1229,13 @@ fn split_wide_rows(
     }
 }
 
-/// Whether the groups of group-bys are all that a plan holds in memory, apart from its result.
+/// Whether the groups of group-bys and the rows of windows are all that a plan holds in memory,
+/// apart from its result.
 pub fn holds_only_groups(phys_sm: &DenseSlotMap<PhysNodeKey, PhysNode>) -> bool {
     let mut has_groups = false;
     for node in phys_sm.values() {
         match node.kind() {
-            PhysNodeKind::GroupBy { .. } => has_groups = true,
+            PhysNodeKind::GroupBy { .. } | PhysNodeKind::Window { .. } => has_groups = true,
             PhysNodeKind::InMemorySource { .. }
             | PhysNodeKind::CompressedSource { .. }
             | PhysNodeKind::MultiScan { .. }

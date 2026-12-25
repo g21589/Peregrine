@@ -217,6 +217,19 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.filter(pl.col("a") >= pl.col("a").max(), pl.col("b") > 1),
     lambda df: df.filter(pl.col("a").max() > 3),
     lambda df: df.filter(pl.col("a") > pl.col("a").mean().over("b")),
+    lambda df: df.filter(pl.col("a") == pl.col("a").max().over("c")).head(3),
+    lambda df: df.filter(pl.col("a").shift(1).over("b") > 9, pl.col("d") < 3),
+    lambda df: df.filter(pl.col("d").rank("dense").over("b") == 2, d=1.0),
+    lambda df: df.filter(pl.col("d").rank("ordinal") <= 20).sort("a"),
+    lambda df: df.filter(pl.len().over("c") > 2).join(df, on="a", how="semi"),
+    lambda df: df.filter(pl.col("a") % 3 == 0).filter(
+        pl.col("d").cum_max().over("c") == pl.col("d")
+    ),
+    lambda df: (
+        df.group_by("b", maintain_order=True)
+        .agg("d")
+        .filter(pl.col("b") == pl.col("b").sort())
+    ),
     lambda df: df.filter(pl.col("a") > pl.col("a").max() / 2 - pl.len() / 7),
     lambda df: df.select(pl.col("a").approx_quantile(pl.col("d").mean() / 1000)),
     # Polars does not always add up the parts of `std` in the same order.
@@ -411,6 +424,13 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
         df.select("a", x="d"), on="a", tolerance=3
     ),
     lambda df: df.with_columns(x=pl.col("a").cum_sum().over("b")),
+    lambda df: df.with_columns(x=pl.col("a").cum_sum().over("c"), b="a"),
+    lambda df: df.with_columns(
+        x=pl.col("a").shift(1).over("c", order_by="d"), y=pl.col("d").rank().over("b")
+    ),
+    lambda df: df.select("c", x=pl.col("c").shift(1).over("b"), y=pl.col("a").diff()),
+    lambda df: df.select(pl.col("a").rank().over("c") + pl.col("a"), "d"),
+    lambda df: df.select(pl.col("d").rolling_mean(2).over("b", "c")).sum(),
     # User functions get whole columns.
     lambda df: df.select(pl.col("a").map_batches(lambda s: s.head(1))),
     lambda df: df.with_columns(pl.col("a").map_batches(lambda s: s.head(1))),

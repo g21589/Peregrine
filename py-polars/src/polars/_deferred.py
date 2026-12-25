@@ -627,7 +627,9 @@ def collect(plan: LazyFrame) -> DataFrame | None:
     if not can_defer:
         try:
             simpler = (
-                plan._ldf.with_computed_scalars() or plan._ldf.with_distinct_rows()
+                plan._ldf.with_computed_scalars()
+                or plan._ldf.with_distinct_rows()
+                or plan._ldf.with_computed_predicate()
             )
             if simpler is not None:
                 return collect(wrap_ldf(simpler))

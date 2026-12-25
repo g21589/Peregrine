@@ -44,7 +44,15 @@ pub struct WindowParams {
     read_schema: Arc<Schema>,
     /// Encodes the partition keys.
     key_encoder: KeyEncoder,
+    /// The input columns that are read or output, if there are others.
+    needed_columns: Option<Vec<PlSmallStr>>,
+    /// The input columns that are output.
+    kept_columns: Vec<PlSmallStr>,
+    /// Whether the windows read all needed columns.
     reads_all_columns: bool,
+    /// Whether the windows read columns that are not output.
+    drops_read_columns: bool,
+    /// The kept input columns, followed by the window columns.
     output_schema: Arc<Schema>,
     /// Evaluate the rows of a partition in input order.
     ordered_eval: bool,
@@ -63,7 +71,17 @@ impl WindowParams {
         ordered_eval: bool,
         maintain_order: bool,
     ) -> Self {
-        let reads_all_columns = read_schema.len() == input_schema.len();
+        let (mut needed_columns, mut kept_columns) = (Vec::new(), Vec::new());
+        for name in input_schema.iter_names() {
+            let is_kept = output_schema.contains(name);
+            if is_kept || read_schema.contains(name) {
+                needed_columns.push(name.clone());
+            }
+            if is_kept {
+                kept_columns.push(name.clone());
+            }
+        }
+        let reads_all_columns = read_schema.len() == needed_columns.len();
         let output = if maintain_order {
             WindowOutput::OrderedMorsels
         } else if !ordered_eval {
@@ -81,6 +99,9 @@ impl WindowParams {
             partition_by,
             order_by,
             exprs,
+            drops_read_columns: needed_columns.len() > kept_columns.len(),
+            needed_columns: (needed_columns.len() < input_schema.len()).then_some(needed_columns),
+            kept_columns,
             read_schema: Arc::new(read_schema),
             reads_all_columns,
             output_schema,
@@ -96,6 +117,35 @@ impl WindowParams {
             WindowOutput::Partitions => true,
             WindowOutput::SinkPartitions => self.reads_all_columns,
             WindowOutput::OrderedMorsels | WindowOutput::UnorderedMorsels => false,
+        }
+    }
+
+    /// Whether the read columns of a morsel are stored apart from those that are output. They are
+    /// then needed only until the partitions are evaluated.
+    fn stores_read_columns_apart(&self) -> bool {
+        match self.output {
+            WindowOutput::Partitions | WindowOutput::SinkPartitions => false,
+            WindowOutput::OrderedMorsels | WindowOutput::UnorderedMorsels => {
+                (self.kept_columns.iter()).all(|name| !self.read_schema.contains(name))
+            },
+        }
+    }
+
+    fn drop_unneeded_columns(&self, df: DataFrame) -> DataFrame {
+        match &self.needed_columns {
+            // SAFETY: the names are unique.
+            Some(names) => unsafe { df.select_unchecked(names) }.unwrap(),
+            None => df,
+        }
+    }
+
+    /// Drops the columns that are read but not output, once the window columns are appended.
+    fn drop_read_columns(&self, df: DataFrame) -> DataFrame {
+        if self.drops_read_columns && df.width() > self.output_schema.len() {
+            // SAFETY: the names are unique.
+            unsafe { df.select_unchecked(self.output_schema.iter_names()) }.unwrap()
+        } else {
+            df
         }
     }
 }
@@ -132,10 +182,14 @@ enum WindowState {
 
 struct StoredMorsel {
     seq: MorselSeq,
+    height: usize,
+    /// All needed columns, or the read ones if these are stored apart.
     sf: SpillFrame,
+    /// The other columns if the read ones are stored apart, unless there are none.
+    kept: Option<SpillFrame>,
     /// The estimated size of the read columns.
     read_bytes: usize,
-    /// The estimated size of the morsel.
+    /// The estimated size of all stored columns.
     bytes: usize,
 }
 
@@ -274,10 +328,11 @@ impl ComputeNode for WindowNode {
                                     partitions.insert(m.sf.into_df().await, params).await?;
                                 }
                                 morsel.take_consume_token();
-                                partitions.insert(morsel.into_df().await, params).await?;
+                                let df = params.drop_unneeded_columns(morsel.into_df().await);
+                                partitions.insert(df, params).await?;
                                 continue;
                             }
-                            let m = store_morsel(morsel, &params.read_schema, spill_ctx).await;
+                            let m = store_morsel(morsel, params, spill_ctx).await;
                             if let Some(partitions) = partitions {
                                 partitions.add_whole_bytes(m.bytes);
                             }
@@ -297,13 +352,18 @@ impl ComputeNode for WindowNode {
     }
 }
 
-/// Keeps `morsel` as a spillable frame, with its read columns in one chunk each.
+/// Keeps the needed columns of `morsel` as spillable frames, with the read ones in one chunk each.
 async fn store_morsel(
     mut morsel: Morsel,
-    read_schema: &Schema,
+    params: &WindowParams,
     spill_ctx: &LeastRecentSpillContext,
 ) -> StoredMorsel {
     morsel.take_consume_token();
+    let height = morsel.height();
+    if params.needed_columns.is_some() {
+        morsel = morsel.map(|df| params.drop_unneeded_columns(df)).await;
+    }
+    let mut kept = None;
     let (read_bytes, bytes) = {
         let mut df = morsel.df_mut().await;
         // SAFETY: the lengths and names of the columns do not change.
@@ -311,7 +371,7 @@ async fn store_morsel(
         let mut read_bytes = 0;
         for c in columns
             .iter_mut()
-            .filter(|c| read_schema.contains(c.name()))
+            .filter(|c| params.read_schema.contains(c.name()))
         {
             // Reading rows by index needs single-chunk columns.
             if c.n_chunks() > 1 {
@@ -319,15 +379,33 @@ async fn store_morsel(
             }
             read_bytes += c.estimated_size(false);
         }
-        (read_bytes, df.estimated_size(false))
+        let bytes = df.estimated_size(false);
+        if params.stores_read_columns_apart() {
+            // SAFETY: the names are unique.
+            unsafe {
+                if !params.kept_columns.is_empty() {
+                    kept = Some(df.select_unchecked(&params.kept_columns).unwrap());
+                }
+                *df = df
+                    .select_unchecked(params.read_schema.iter_names())
+                    .unwrap();
+            }
+        }
+        (read_bytes, bytes)
     };
     let seq = morsel.seq();
     let sf = morsel.into_sf();
     spill_ctx.register_no_spill_check(&sf);
+    let kept = kept.map(SpillFrame::new_unregistered);
+    if let Some(kept) = &kept {
+        spill_ctx.register_no_spill_check(kept);
+    }
     memory_manager().spill().await;
     StoredMorsel {
         seq,
+        height,
         sf,
+        kept,
         read_bytes,
         bytes,
     }

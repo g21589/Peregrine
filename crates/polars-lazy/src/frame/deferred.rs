@@ -795,6 +795,52 @@ impl LazyFrame {
         Ok(Some(new))
     }
 
+    /// If the last operation is a filter that compares rows with others, as in
+    /// `col("x") == col("x").max().over("y")`, finds the rows to keep and returns a filter that
+    /// reads these. Returns `None` for all other plans.
+    ///
+    /// The engine would hold all columns until it knows which rows to keep.
+    pub fn with_computed_predicate(&self) -> PolarsResult<Option<LazyFrame>> {
+        if !matches!(self.logical_plan, DslPlan::Filter { .. }) {
+            return Ok(None);
+        }
+        let Some(operation) = self.last_operation()? else {
+            return Ok(None);
+        };
+        let [predicate] = operation.exprs.as_slice() else {
+            return Ok(None);
+        };
+        if is_elementwise_rec(predicate.node(), &operation.arena)
+            || !is_length_preserving_ae(predicate.node(), &operation.arena)
+        {
+            return Ok(None);
+        }
+        let Some(predicate) = to_valid_expr(predicate.node(), &operation.arena) else {
+            return Ok(None);
+        };
+
+        let mut input = operation.input;
+        let Some(Deferral {
+            height,
+            can_defer: true,
+            computed_columns,
+        }) = input.deferral()?
+        else {
+            return Ok(None);
+        };
+        let columns: Vec<_> = input.collect_schema()?.iter_names_cloned().collect();
+        if computed_columns.is_none_or(|c| !c.is_empty()) {
+            input = input.into_derived(height)?;
+        }
+        let name = super::distinct_rows::unique_column_name();
+        let input = (input.with_column(predicate.alias(name.clone())))
+            .store_computed_columns(vec![name.clone()])?;
+        let rows = input.filter(col(name));
+        Ok(Some(
+            rows.select(columns.into_iter().map(col).collect::<Vec<_>>()),
+        ))
+    }
+
     /// The last operation if it evaluates expressions on all rows.
     fn last_operation(&self) -> PolarsResult<Option<Operation>> {
         use DslPlan::{Filter, HStack, Select};

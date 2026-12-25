@@ -18,7 +18,7 @@ use polars_utils::hashing::HashPartitioner;
 use polars_utils::pl_str::PlSmallStr;
 use rayon::prelude::*;
 
-use super::flush::{FlushState, OutputRange, OutputUnit};
+use super::flush::{FlushState, KeptMorsel, OutputRange, OutputUnit};
 use super::sink_partitions::SinkPartitions;
 use super::tuning::{RowSizes, WindowTuning};
 use super::{StoredMorsel, WindowParams};
@@ -35,7 +35,7 @@ const VARIABLE_WIDTH_BYTES: usize = 16;
 
 /// Partitions the input, evaluates the windows of every partition and returns the output.
 pub(super) fn evaluate(
-    params: &WindowParams,
+    params: &Arc<WindowParams>,
     tuning: &WindowTuning,
     num_pipelines: usize,
     morsels: Vec<Vec<StoredMorsel>>,
@@ -49,11 +49,12 @@ pub(super) fn evaluate(
     let mut num_rows = 0usize;
     for m in &morsels {
         first_rows.push(num_rows as IdxSize);
-        num_rows += m.sf.height();
+        num_rows += m.height;
     }
     let partition_ctx = MostRecentSpillContext::new("window-partitions".into(), None);
     if num_rows == 0 {
         return Ok(FlushState::new(
+            params.clone(),
             Vec::new(),
             tuning.output_ahead_bytes(),
             (morsel_ctx, partition_ctx),
@@ -61,6 +62,12 @@ pub(super) fn evaluate(
     }
 
     let keep_morsels = !params.evaluates_whole_rows();
+    let reads_are_apart = params.stores_read_columns_apart();
+    if reads_are_apart {
+        for m in &mut morsels {
+            m.bytes -= m.read_bytes;
+        }
+    }
     let read_bytes: usize = morsels.iter().map(|m| m.read_bytes).sum();
     let row_id_bytes = if keep_morsels {
         size_of::<IdxSize>()
@@ -84,22 +91,30 @@ pub(super) fn evaluate(
         batch_bytes: tuning.batch_bytes(),
         spill_ctx: &partition_ctx,
     };
-    let inputs = if keep_morsels {
-        morsels
-            .iter()
-            .zip(&first_rows)
-            .map(|(m, first_row)| ShuffleInput::Kept {
-                sf: &m.sf,
-                first_row: *first_row,
-                bytes: m.bytes,
-            })
-            .collect()
-    } else {
-        morsels
-            .drain(..)
-            .map(|m| ShuffleInput::Taken {
+    let kept_bytes: Vec<_> = morsels.iter().map(|m| m.bytes).collect();
+    let (mut kept, mut taken) = (Vec::new(), Vec::new());
+    for (m, first_row) in morsels.into_iter().zip(&first_rows) {
+        let sf = if keep_morsels && !reads_are_apart {
+            Some(m.sf)
+        } else {
+            taken.push(ShuffleInput::Taken {
                 sf: m.sf,
-                bytes: m.bytes,
+                first_row: keep_morsels.then_some(*first_row),
+                bytes: m.read_bytes,
+            });
+            m.kept
+        };
+        let height = m.height;
+        kept.push(KeptMorsel { height, sf });
+    }
+    let inputs = if !taken.is_empty() {
+        taken
+    } else {
+        (kept.iter().zip(&first_rows).zip(&kept_bytes))
+            .map(|((m, first_row), bytes)| ShuffleInput::Kept {
+                sf: m.sf.as_ref().unwrap(),
+                first_row: *first_row,
+                bytes: *bytes,
             })
             .collect()
     };
@@ -115,17 +130,17 @@ pub(super) fn evaluate(
         );
     }
 
-    let mut morsels = morsels.into_iter();
+    let mut kept = kept.into_iter();
     let mut start = 0;
     let mut ranges: Vec<_> = range_ends
         .into_iter()
         .map(|end| {
-            let range_morsels: Vec<_> = morsels.by_ref().take(end - start).collect();
+            let morsels: Vec<_> = kept.by_ref().take(end - start).collect();
             let range = OutputRange {
                 first_row: first_rows[start],
-                num_rows: range_morsels.iter().map(|m| m.sf.height()).sum(),
-                bytes: range_morsels.iter().map(|m| m.bytes).sum(),
-                morsels: range_morsels.into_iter().map(|m| m.sf).collect(),
+                num_rows: morsels.iter().map(|m| m.height).sum(),
+                bytes: kept_bytes[start..end].iter().sum(),
+                morsels,
                 window_frames: Vec::new(),
             };
             start = end;
@@ -180,6 +195,7 @@ pub(super) fn evaluate(
         outputs = ranges.into_iter().map(OutputUnit::Range).collect();
     }
     Ok(FlushState::new(
+        params.clone(),
         outputs,
         tuning.output_ahead_bytes(),
         (morsel_ctx, partition_ctx),
@@ -203,7 +219,7 @@ pub(super) fn evaluate_sink_partitions(
     );
     let num_rows: usize = partitions.iter().flatten().map(|sf| sf.height()).sum();
     if num_rows == 0 {
-        return Ok(FlushState::new(Vec::new(), 0, spill_ctxs));
+        return Ok(FlushState::new(params.clone(), Vec::new(), 0, spill_ctxs));
     }
     let row_sizes = RowSizes {
         read: bytes / num_rows,
@@ -260,6 +276,7 @@ pub(super) fn evaluate_sink_partitions(
         push_unit(frames, rows);
     }
     Ok(FlushState::new(
+        params.clone(),
         units,
         tuning.max_partition_bytes(),
         spill_ctxs,
@@ -301,7 +318,7 @@ fn range_ends(
     tuning: &WindowTuning,
     num_pipelines: usize,
 ) -> Vec<usize> {
-    let out_bytes = |m: &StoredMorsel| m.bytes + m.sf.height() * window_bytes_per_row;
+    let out_bytes = |m: &StoredMorsel| m.bytes + m.height * window_bytes_per_row;
     let total_bytes = morsels.iter().map(out_bytes).sum();
     let range_bytes = tuning.range_bytes(num_pipelines, total_bytes);
     let mut ends = Vec::new();
@@ -371,8 +388,13 @@ enum ShuffleInput<'a> {
         first_row: IdxSize,
         bytes: usize,
     },
-    /// An input morsel that is not needed again: its read columns are split.
-    Taken { sf: SpillFrame, bytes: usize },
+    /// An input morsel whose read columns are not needed again: these are split, with the input
+    /// row of each row if there is a `first_row`.
+    Taken {
+        sf: SpillFrame,
+        first_row: Option<IdxSize>,
+        bytes: usize,
+    },
     /// A frame of a partition, split whole.
     Partition { sf: SpillFrame, bytes: usize },
 }
@@ -390,7 +412,7 @@ impl ShuffleInput<'_> {
 /// A frame loaded to be split.
 struct LoadedFrame {
     df: DataFrame,
-    /// For a kept morsel, the input row of its first row.
+    /// For an input morsel, the input row of its first row, unless whole rows are evaluated.
     first_row: Option<IdxSize>,
     /// `None`: all rows, in partition 0.
     split: Option<SplitRows>,
@@ -532,11 +554,11 @@ impl Shuffle<'_> {
                 let df = unsafe { DataFrame::new_unchecked(df.height(), read_columns(&df)?) };
                 (df, Some(first_row))
             },
-            ShuffleInput::Taken { sf, .. } => {
+            ShuffleInput::Taken { sf, first_row, .. } => {
                 let df = sf.into_df_blocking();
                 // SAFETY: the columns have the same height and unique names.
                 let df = unsafe { DataFrame::new_unchecked(df.height(), read_columns(&df)?) };
-                (df, None)
+                (df, first_row)
             },
             ShuffleInput::Partition { sf, .. } => {
                 let mut df = sf.into_df_blocking();
@@ -585,7 +607,7 @@ fn evaluate_stored_partition(
         // SAFETY: the window columns have the height of `df` and new names.
         unsafe { df.hstack_mut_unchecked(&windows) };
         return Ok(EvaluatedPartition {
-            df,
+            df: params.drop_read_columns(df),
             rows_per_range: None,
             window_bytes,
         });
@@ -670,7 +692,7 @@ fn evaluate_whole_rows(
         } = evaluate_partition(params, df, random_state, state)?;
         // SAFETY: the window columns have the height of `df` and new names.
         unsafe { df.hstack_mut_unchecked(&windows) };
-        return Ok(df);
+        return Ok(params.drop_read_columns(df));
     }
 
     let mut read = df.select(params.read_schema.iter_names_cloned())?;
@@ -702,7 +724,7 @@ fn evaluate_whole_rows(
     };
     // SAFETY: the window columns have the height of `df` and new names.
     unsafe { df.hstack_mut_unchecked(&windows) };
-    Ok(df)
+    Ok(params.drop_read_columns(df))
 }
 
 fn columns_size(columns: &[Column]) -> usize {

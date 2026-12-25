@@ -777,6 +777,13 @@ impl PyLazyFrame {
         Ok(ldf.map(Into::into))
     }
 
+    /// See [`LazyFrame::with_computed_predicate`].
+    #[cfg(feature = "streaming")]
+    fn with_computed_predicate(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_computed_predicate())?;
+        Ok(ldf.map(Into::into))
+    }
+
     /// See [`LazyFrame::height_if_cheap`].
     #[cfg(feature = "streaming")]
     fn height_if_cheap(&self, py: Python<'_>) -> PyResult<Option<usize>> {
