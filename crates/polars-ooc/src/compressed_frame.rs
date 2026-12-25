@@ -3,6 +3,7 @@ use polars_arrow::array::{Array, BinaryViewArray, BooleanArray, PrimitiveArray, 
 use polars_arrow::bitmap::Bitmap;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, CompatLevel, DataType, IdxSize, PlSmallStr, Series};
+use polars_core::series::IsSorted;
 use polars_core::series::builder::SeriesBuilder;
 use polars_io::ipc::{IpcCompression, IpcStreamReader, IpcStreamWriter};
 use polars_io::{SerReader, SerWriter};
@@ -24,6 +25,7 @@ pub struct CompressedFrame {
 struct CompressedColumn {
     name: PlSmallStr,
     dtype: DataType,
+    sorted: IsSorted,
     values: Values,
 }
 
@@ -215,6 +217,7 @@ impl CompressedColumn {
         Self {
             name: column.name().clone(),
             dtype: column.dtype().clone(),
+            sorted: column.is_sorted_flag(),
             values: Values::new(column, indexable),
         }
     }
@@ -274,7 +277,9 @@ impl CompressedColumn {
             Values::Binary(values) => unsafe { self.binary_array(values.decompress()) },
         };
         // SAFETY: the array has the physical type of the column.
-        unsafe { self.to_column(array) }
+        let mut column = unsafe { self.to_column(array) };
+        column.set_sorted_flag(self.sorted);
+        column
     }
 
     /// # Safety

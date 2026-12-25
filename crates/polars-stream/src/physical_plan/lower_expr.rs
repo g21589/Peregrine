@@ -3154,7 +3154,9 @@ pub(crate) fn build_sort_stream_with_ctx(
 
     // The sort node cannot tell from the encoded keys whether the in-memory engine is stable.
     let has_nulls = vec![true; dtypes.len()];
-    sort_options.maintain_order = is_arg_sort_stable(&dtypes, &has_nulls, &sort_options);
+    if dtypes.len() > 1 {
+        sort_options.maintain_order = is_arg_sort_stable(&dtypes, &has_nulls, &sort_options);
+    }
 
     // Keys that are not plain columns the node can sort on get a temporary column.
     let mut keys = Vec::with_capacity(by_column.len());

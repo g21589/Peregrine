@@ -9,7 +9,7 @@ use polars_core::prelude::{
 use polars_core::schema::Schema;
 use polars_core::series::IsSorted;
 use polars_defs::time::duration::ensure_duration_matches_dtype;
-use polars_defs::time::group_by::{DynamicGroupOptionsIR, Label};
+use polars_defs::time::group_by::{ClosedWindow, DynamicGroupOptionsIR, Label};
 use polars_error::{PolarsError, PolarsResult, polars_ensure};
 use polars_expr::state::ExecutionState;
 use polars_ops::series::SeriesMethods;
@@ -51,6 +51,8 @@ pub struct DynamicGroupBy {
     include_boundaries: bool,
     space: IndexSpace,
     windower: GroupByDynamicWindower,
+    /// Whether a row can be in more than one window. Decides how floats are summed.
+    overlapping: bool,
     aggs: Arc<[(PlSmallStr, StreamExpr)]>,
     seq_offset: Arc<RelaxedCell<u64>>,
 }
@@ -86,6 +88,10 @@ impl DynamicGroupBy {
         let buf_df = DataFrame::empty_with_arc_schema(schema.clone());
         let buf_index_column = Column::new_empty(index_column.clone(), &space.window_dtype());
 
+        let overlapping = match closed_window {
+            ClosedWindow::Both => period >= every,
+            _ => period > every,
+        };
         let windower = GroupByDynamicWindower::new(
             period,
             offset,
@@ -116,6 +122,7 @@ impl DynamicGroupBy {
             include_boundaries,
             space,
             windower,
+            overlapping,
             aggs,
             seq_offset: Arc::default(),
         })
@@ -126,6 +133,7 @@ impl DynamicGroupBy {
         windows: Vec<[IdxSize; 2]>,
         lower_bound: Vec<i64>,
         upper_bound: Vec<i64>,
+        overlapping: bool,
         aggs: &[(PlSmallStr, StreamExpr)],
         state: &ExecutionState,
         mut df: DataFrame,
@@ -140,7 +148,7 @@ impl DynamicGroupBy {
         let height = windows.len();
         // Window ends are not necessarily non-decreasing (month clamping, DST).
         let monotonic = slice_groups_are_monotonic(&windows);
-        let groups = GroupsType::new_slice(windows, true, monotonic).into_sliceable();
+        let groups = GroupsType::new_slice(windows, overlapping, monotonic).into_sliceable();
 
         // @NOTE:
         // Rechunk so we can use specialized rolling/dynamic kernels.
@@ -331,6 +339,7 @@ impl ComputeNode for DynamicGroupBy {
                         windows,
                         lower_bound,
                         upper_bound,
+                        self.overlapping,
                         &self.aggs,
                         &state.in_memory_exec_state,
                         df,
@@ -372,6 +381,7 @@ impl ComputeNode for DynamicGroupBy {
         // These evaluate the aggregations.
         join_handles.extend(rxs.into_iter().zip(send).map(|(mut rx, mut tx)| {
             let wg = WaitGroup::default();
+            let overlapping = self.overlapping;
             let aggs = self.aggs.clone();
             let state = state.in_memory_exec_state.split();
 
@@ -390,6 +400,7 @@ impl ComputeNode for DynamicGroupBy {
                                 windows,
                                 lower_bound,
                                 upper_bound,
+                                overlapping,
                                 &aggs,
                                 &state,
                                 df,

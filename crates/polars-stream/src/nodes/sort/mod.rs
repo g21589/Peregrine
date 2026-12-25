@@ -19,7 +19,7 @@ use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::chunked_array::ops::sort::options::SortMultipleOptions;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::Column;
+use polars_core::prelude::{Column, Series};
 use polars_core::runtime::RAYON;
 use polars_core::schema::Schema;
 use polars_core::series::IsSorted;
@@ -74,6 +74,11 @@ struct Block {
     seq: MorselSeq,
     data: BlockData,
     key_ranges: Vec<PartRange>,
+    /// The first and the last value of the first key, which tell with their sorted flag whether
+    /// the whole key is flagged as sorted.
+    key_ends: Series,
+    /// The nulls in the first key.
+    key_nulls: usize,
 }
 
 #[derive(Default)]
@@ -138,6 +143,17 @@ fn key_parts(block: &BlockData, keys: &[SortKey]) -> (Vec<KeyPart>, Vec<usize>) 
         key_of_part.resize(parts.len(), i);
     }
     (parts, key_of_part)
+}
+
+/// The first and the last value of a column that is not empty, and its number of nulls.
+fn ends_and_nulls(column: &Column) -> (Series, usize) {
+    let series = column.as_materialized_series();
+    let mut ends = series.slice(Slice::head(1));
+    if series.len() > 1 {
+        ends.append(&series.slice((-1i64, 1usize))).unwrap();
+        ends.set_sorted_flag(series.is_sorted_flag());
+    }
+    (ends, series.null_count())
 }
 
 impl SortNode {
@@ -252,7 +268,45 @@ impl SortNode {
         sort_rows(&blocks, &ranges, tie_order)
     }
 
+    /// If the only key is flagged as sorted the other way, the in-memory engine reverses its
+    /// values, and with them the order of rows with equal keys. Returns the rows in this order.
+    fn reversed_rows(&self, blocks: &[Block]) -> Option<Vec<IdxSize>> {
+        let [key] = self.keys.as_slice() else {
+            return None;
+        };
+        if self.sort_options.maintain_order {
+            return None;
+        }
+        let mut ends = blocks[0].key_ends.clone();
+        for block in &blocks[1..] {
+            ends.append(&block.key_ends).unwrap();
+        }
+        let reverse = if key.descending {
+            IsSorted::Ascending
+        } else {
+            IsSorted::Descending
+        };
+        let height: usize = blocks.iter().map(|block| block.data.height()).sum();
+        let num_nulls: usize = blocks.iter().map(|block| block.key_nulls).sum();
+        if ends.is_sorted_flag() != reverse || num_nulls == height {
+            return None;
+        }
+        let (nulls, values) = if ends.get(0).unwrap().is_null() {
+            (0..num_nulls, num_nulls..height)
+        } else {
+            (height - num_nulls..height, 0..height - num_nulls)
+        };
+        let nulls = nulls.map(|row| row as IdxSize);
+        let values = values.rev().map(|row| row as IdxSize);
+        Some(if key.nulls_last {
+            values.chain(nulls).collect()
+        } else {
+            nulls.chain(values).collect()
+        })
+    }
+
     fn sort_blocks(&self, blocks: Vec<Block>, num_pipelines: usize) -> SortedChunks {
+        let reversed_rows = self.reversed_rows(&blocks);
         let mut key_ranges = blocks[0].key_ranges.clone();
         for block in &blocks[1..] {
             for (range, other) in key_ranges.iter_mut().zip(&block.key_ranges) {
@@ -262,7 +316,7 @@ impl SortNode {
         let blocks: Vec<_> = blocks.into_iter().map(|block| block.data).collect();
 
         let start = std::time::Instant::now();
-        let mut rows = self.sorted_rows(&blocks, &key_ranges);
+        let mut rows = reversed_rows.unwrap_or_else(|| self.sorted_rows(&blocks, &key_ranges));
         let sort_seconds = start.elapsed().as_secs_f64();
 
         let range = self.output_range(rows.len());
@@ -419,6 +473,7 @@ impl ComputeNode for SortNode {
                             let data = BlockData::Raw(df);
                             let (parts, _) = key_parts(&data, keys);
                             let key_ranges = parts.iter().map(PartRange::of).collect();
+                            let (key_ends, key_nulls) = ends_and_nulls(&data.column(&keys[0].name));
                             let data = match data {
                                 BlockData::Raw(df) if total > threshold => {
                                     BlockData::Compressed(CompressedFrame::new_indexable(&df))
@@ -429,6 +484,8 @@ impl ComputeNode for SortNode {
                                 seq,
                                 data,
                                 key_ranges,
+                                key_ends,
+                                key_nulls,
                             });
                         }
                         buffer.blocks.lock().append(&mut blocks);

@@ -867,6 +867,9 @@ pub fn arg_sort(columns: &[Column], sort_options: SortMultipleOptions) -> Polars
 /// Whether [`arg_sort`] keeps rows with equal values in order. Otherwise, it sorts them with
 /// Rayon's unstable sort. Without a limit in the options only, which must be expanded.
 ///
+/// A single column that is flagged as sorted the other way is the exception: unless the options
+/// maintain the order, it is reversed.
+///
 /// `has_nulls` can be `true` if it is not known, but the result can then be `false` for a sort
 /// that keeps the order.
 pub fn is_arg_sort_stable(

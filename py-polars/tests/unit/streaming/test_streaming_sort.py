@@ -529,6 +529,39 @@ def test_sort_ties_match_in_memory(
     )
 
 
+@pytest.mark.parametrize("key", ["int", "bool", "float", "string", "nulls"])
+@pytest.mark.parametrize("input_descending", [False, True])
+@pytest.mark.parametrize("input_nulls_last", [False, True])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("nulls_last", [False, True])
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_sort_ties_of_sorted_input_match_in_memory(
+    sort_mode: str,
+    key: str,
+    input_descending: bool,
+    input_nulls_last: bool,
+    descending: bool,
+    nulls_last: bool,
+    maintain_order: bool,
+) -> None:
+    # The in-memory engine reverses an input that is flagged as sorted the other way.
+    df = _tied_frame().sort(
+        key, descending=input_descending, nulls_last=input_nulls_last
+    )
+    assert df[key].flags["SORTED_DESC" if input_descending else "SORTED_ASC"]
+    lf = df.lazy().filter(pl.col("idx") % 7 != 3)
+    assert_sort_matches_in_memory(
+        lf.sort(
+            key,
+            descending=descending,
+            nulls_last=nulls_last,
+            maintain_order=maintain_order,
+        ),
+        [key],
+        exact=True,
+    )
+
+
 def test_sort_stability_with_duplicate_keys(sort_mode: str) -> None:
     keys = pl.Series("k", [i % 5 for i in range(N_ROWS)], dtype=pl.Int32)
     lf = _payload(keys).lazy()

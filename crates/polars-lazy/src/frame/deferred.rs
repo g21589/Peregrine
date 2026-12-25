@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::prelude::*;
+use polars_core::series::IsSorted;
+#[cfg(feature = "dynamic_group_by")]
+use polars_defs::time::group_by::ClosedWindow;
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::prelude::*;
@@ -85,6 +88,108 @@ pub(super) fn engine_for(ldf: &LazyFrame) -> PolarsResult<Option<(Engine, OptFla
     Ok(Some((engine, deferred_opt_flags(sees_input_order))))
 }
 
+/// Whether a column can carry the flag that it is sorted, either way if `descending` is `None`.
+/// The in-memory engine reverses such a column to sort it the other way, and with it the order of
+/// rows with equal keys.
+fn may_be_flagged_as_sorted(
+    node: Node,
+    name: &PlSmallStr,
+    descending: Option<bool>,
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+    seen: &mut PlHashSet<(Node, PlSmallStr, Option<bool>)>,
+) -> bool {
+    if !seen.insert((node, name.clone(), descending)) {
+        // One flag is enough, so the first visit gave no other answer.
+        return false;
+    }
+    let mut in_input =
+        |input: Node, name| may_be_flagged_as_sorted(input, name, descending, ir, exprs, seen);
+    let computed = match ir.get(node) {
+        IR::Filter { input, .. } | IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
+            return in_input(*input, name);
+        },
+        IR::HConcat { inputs, .. } => {
+            return inputs
+                .iter()
+                .any(|input| ir.get(*input).schema(ir).contains(name) && in_input(*input, name));
+        },
+        IR::Join {
+            input_left,
+            input_right,
+            ..
+        } => {
+            let mut inputs = [*input_left, *input_right]
+                .into_iter()
+                .filter(|input| ir.get(*input).schema(ir).contains(name))
+                .peekable();
+            // Neither input has a column that is renamed.
+            return inputs.peek().is_none() || inputs.any(|input| in_input(input, name));
+        },
+        IR::Sort {
+            input,
+            by_column,
+            sort_options,
+            ..
+        } => {
+            return if by_column[0].output_name() == name {
+                descending.is_none_or(|descending| descending == sort_options.descending[0])
+            } else {
+                // A sort that has nothing to do keeps the flags.
+                in_input(*input, name)
+            };
+        },
+        IR::DataFrameScan { df, .. } => {
+            return df.column(name).map_or(true, |c| match c.is_sorted_flag() {
+                IsSorted::Ascending => descending != Some(true),
+                IsSorted::Descending => descending != Some(false),
+                IsSorted::Not => false,
+            });
+        },
+        // Files are read without flags.
+        #[cfg(feature = "parquet")]
+        IR::Scan { scan_type, .. } if matches!(**scan_type, FileScanIR::Parquet { .. }) => {
+            return false;
+        },
+        IR::Scan { scan_type, .. } => {
+            let FileScanIR::Anonymous { options, function } = scan_type.as_ref() else {
+                return true;
+            };
+            let Some(derived) = derived(options, function) else {
+                return true;
+            };
+            let Ok(plan) = LazyFrame::from(derived.plan.clone()).deferred_ir() else {
+                return true;
+            };
+            let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+            let seen = &mut Default::default();
+            return may_be_flagged_as_sorted(plan.lp_top, name, descending, ir, exprs, seen);
+        },
+        IR::Select { input, expr, .. } => expr
+            .iter()
+            .find(|e| e.output_name() == name)
+            .map(|e| (*input, e)),
+        IR::HStack {
+            input, exprs: new, ..
+        } => match new.iter().find(|e| e.output_name() == name) {
+            Some(e) => Some((*input, e)),
+            None => return in_input(*input, name),
+        },
+        _ => None,
+    };
+    let Some((input, expr)) = computed else {
+        return true;
+    };
+    if let AExpr::Column(name) = exprs.get(expr.node()) {
+        return in_input(input, name);
+    }
+    let mut leaves = aexpr_to_leaf_names_iter(expr.node(), exprs).peekable();
+    // Literals are flagged.
+    leaves.peek().is_none()
+        || !is_simple(expr.node(), &ir.get(input).schema(ir), exprs)
+        || leaves.any(|name| may_be_flagged_as_sorted(input, name, None, ir, exprs, seen))
+}
+
 /// Whether it is known that all sorts of this node keep rows with equal keys in their order.
 fn sorts_are_stable(node: &IR, plan: &IRPlan) -> bool {
     match node {
@@ -100,6 +205,23 @@ fn sorts_are_stable(node: &IR, plan: &IRPlan) -> bool {
                 .map(|by| by.dtype(&schema, &plan.expr_arena).ok().cloned())
                 .collect();
             let has_nulls = vec![true; by_column.len()];
+            if let ([by], false) = (by_column.as_slice(), sort_options.maintain_order) {
+                let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+                let reverse = Some(!sort_options.descending[0]);
+                let AExpr::Column(name) = exprs.get(by.node()) else {
+                    return false;
+                };
+                if may_be_flagged_as_sorted(
+                    *input,
+                    name,
+                    reverse,
+                    ir,
+                    exprs,
+                    &mut Default::default(),
+                ) {
+                    return false;
+                }
+            }
             dtypes.is_some_and(|dtypes| is_arg_sort_stable(&dtypes, &has_nulls, sort_options))
         },
         _ => {
@@ -323,7 +445,13 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
             ..
         } if options.rolling.is_some() || options.dynamic.is_some() => {
             let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
-            let is_overlapping = options.dynamic.as_ref().is_none_or(|o| o.period > o.every);
+            let is_overlapping = options
+                .dynamic
+                .as_ref()
+                .is_none_or(|o| match o.closed_window {
+                    ClosedWindow::Both => o.period >= o.every,
+                    _ => o.period > o.every,
+                });
             keys.is_empty()
                 && (!is_overlapping || aggs.iter().all(|agg| never_rounds(agg, &schema, exprs)))
         },
