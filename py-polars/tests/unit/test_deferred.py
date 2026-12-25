@@ -139,6 +139,12 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.with_columns(x=pl.col("a").sum()),
     lambda df: df.with_columns(x=pl.col("a").sum().over("b")),
     lambda df: df.with_columns(pl.Series("x", range(N))),
+    lambda df: df.with_columns(x=pl.Series(range(N)).sort(descending=True)),
+    lambda df: df.with_columns(pl.Series("x", range(N)), y=pl.col("a") + 1),
+    lambda df: df.with_columns(pl.Series("x", ["p", None, "q", "p"] * (N // 4))),
+    lambda df: df.select(
+        "a", x=pl.Series(range(N)).cast(pl.String).cast(pl.Categorical)
+    ),
     lambda df: df.with_columns(x=pl.col("a").map_elements(str, return_dtype=pl.String)),
     lambda df: df.cast({"a": pl.Float64}),
     lambda df: df.fill_null("x"),
@@ -188,6 +194,72 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.join(df.select("a", x="d"), on="a", how="left"),
     lambda df: df.join(df, how="cross", on=None).height,
     lambda df: df.head(30).join(df.head(20), how="cross"),
+    # Operations that take rows, columns or groups out of a DataFrame.
+    lambda df: df[[3, 1, 1, -1]],
+    lambda df: df[pl.Series([3, None, 1])],
+    lambda df: df[[3, N]],
+    lambda df: df.gather([7, 2]),
+    lambda df: df.sample(fraction=0.3, seed=2, shuffle=True),
+    lambda df: df.sample(fraction=2.5, seed=3, with_replacement=True),
+    lambda df: df.sample(2 * N, seed=1),
+    lambda df: [df.row(i) for i in (0, -1, 5)],
+    lambda df: df.row(3, named=True),
+    lambda df: df.row(5 * N),
+    lambda df: [df.item(2, "c"), df.item(-1, 0)],
+    lambda df: df.item(1, "x"),
+    lambda df: df.item(5 * N, "a"),
+    lambda df: list(df.iter_slices(150)),
+    lambda df: list(df.iter_rows(buffer_size=40)),
+    lambda df: [df["a"][i] for i in range(20)],
+    lambda df: df.clone().insert_column(1, pl.Series("x", range(df.height))),
+    lambda df: df.clone().insert_column(-1, pl.Series("x", range(df.height))),
+    lambda df: df.clone().insert_column(0, pl.Series("a", range(df.height))),
+    lambda df: df.clone().insert_column(0, pl.Series("x", [1, 2])),
+    lambda df: df.clone().replace_column(1, pl.Series("new", range(df.height))),
+    lambda df: df.clone().replace_column(0, pl.Series("x", [1, 2])),
+    lambda df: df.hstack([pl.Series("x", range(df.height))] * 2),
+    lambda df: df.hstack(df.select(x="a", y="c")),
+    lambda df: df.clone().hstack([pl.Series("x", range(df.height))], in_place=True),
+    lambda df: [(new := df.clone()).drop_in_place("b"), new],
+    lambda df: df.clone().drop_in_place("x"),
+    lambda df: df.n_unique(),
+    lambda df: df.n_unique("b"),
+    lambda df: df.n_unique(["b", "c"]),
+    lambda df: df.n_unique([pl.col("a") % 3, "c"]),
+    lambda df: df.n_unique([]),
+    lambda df: df.is_duplicated(),
+    lambda df: df.select("b", "c").is_duplicated(),
+    lambda df: df.select("b", "c").is_unique(),
+    lambda df: df.unpivot(index="c", variable_name="v", value_name="w"),
+    lambda df: df.unpivot(on=["a", "d"]),
+    lambda df: df.unpivot(on=[], index="a"),
+    lambda df: df.unpivot(on=["a", "c"], index="b"),
+    lambda df: df.unpivot(on="x"),
+    lambda df: df.to_dummies("b"),
+    lambda df: df.to_dummies(["b", "c"], separator="-", drop_first=True),
+    lambda df: df.to_dummies("c", drop_nulls=True),
+    lambda df: df.select(pl.col("d").round(-1)).to_dummies(),
+    lambda df: list(df.partition_by("b", "c", as_dict=True).items()),
+    lambda df: df.partition_by("c", include_key=False),
+    lambda df: df.partition_by("x"),
+    lambda df: list(df.group_by("c", pl.col("a") % 3, maintain_order=True)),
+    lambda df: list(df.group_by(x=pl.col("d") > 100, maintain_order=True)),
+    lambda df: list(df.group_by(pl.col("b", "c"), maintain_order=True)),
+    lambda df: list(df.group_by("none")),
+    # Values that need whole columns.
+    lambda df: df.select(pl.all().n_unique()),
+    lambda df: df.select(
+        pl.col("a").median(),
+        pl.col("b").sum(),
+        pl.col("c").n_unique(),
+        x=pl.col("a").quantile(0.3),
+        y=pl.col("a").max() - pl.col("d").median(),
+        z=pl.col("d").implode().list.len(),
+        n=pl.len(),
+    ),
+    lambda df: df.select(pl.col("a").median(), pl.col("b").n_unique(), pl.col("c")),
+    lambda df: df.select(pl.col("a").median(), pl.col("c").n_unique() + pl.col("c")),
+    lambda df: df.lazy().select(pl.col("a", "b", "d").median()).collect(),
     # Rows with equal keys.
     lambda df: df.sort("b"),
     lambda df: df.sort("c", descending=True, nulls_last=True),
@@ -338,6 +410,84 @@ def test_same_results(
     assert_same(deferred.clone(), expected)
     assert_same(deferred, expected)
     assert_same(run(deferred), run(expected))
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda df: df.sample(fraction=0.5),
+        lambda df: df[[5, 3]],
+        lambda df: [df.row(5), df.item(3, "a")],
+        lambda df: df.insert_column(1, pl.Series("x", range(N))),
+        lambda df: df.replace_column(1, pl.Series("x", range(N))),
+        lambda df: df.hstack([pl.Series("x", range(N))]),
+        lambda df: df.drop_in_place("a"),
+        lambda df: df.estimated_size(),
+        lambda df: df.n_unique("b"),
+        lambda df: df.is_duplicated(),
+        lambda df: df.unpivot(on=["a", "b"], index="c"),
+        lambda df: df.to_dummies("c"),
+        lambda df: df.partition_by("b"),
+        lambda df: list(df.group_by("b")),
+        lambda df: list(df.iter_slices(10)),
+        lambda df: list(df.iter_rows()),
+        lambda df: df.describe(),
+    ],
+)
+def test_contents_are_not_kept(
+    path: Path,
+    operation: Callable[[pl.DataFrame], Any],
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plmonkeypatch.setattr(_deferred, "WINDOW_SIZE", 3000)
+    df = pl.read_parquet(path)
+    operation(df)
+    assert df._deferred is not None
+    assert df._deferred._contents is None
+
+
+def test_windows(
+    path: Path, df: pl.DataFrame, plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    # About a hundred rows.
+    plmonkeypatch.setattr(_deferred, "WINDOW_SIZE", 4000)
+    offsets = [*range(0, N + 30, 7), *range(N, -N - 30, -11), -3 * N, 3 * N]
+    deferred = pl.read_parquet(path)
+    for offset in offsets:
+        assert_frame_equal(deferred.slice(offset, 20), df.slice(offset, 20))
+    assert deferred._deferred is not None
+    assert deferred._deferred._contents is None
+
+    # Slices from anywhere.
+    for offset in np.random.default_rng(1).integers(-N, N, size=200).tolist():
+        assert_frame_equal(deferred.slice(offset, 20), df.slice(offset, 20))
+    assert deferred._deferred._contents is not None
+
+
+def test_changing_a_column_that_is_kept(path: Path, df: pl.DataFrame) -> None:
+    deferred = pl.read_parquet(path)
+    for _ in range(3 * _deferred.MAX_COLUMN_READS):
+        s = deferred["a"]
+        s[0] = 7
+        s.append(s)
+        s.rename("x")
+    assert_series_equal(deferred["a"], df["a"])
+
+
+def test_group_keys(tmp_path: Path) -> None:
+    df = pl.DataFrame(
+        {
+            "f": [0.0, None, float("nan"), -0.0, 1.0, float("nan"), None],
+            "l": [[1], [], None, [1], [None], [], None],
+            "n": [None] * 7,
+            "i": range(7),
+        }
+    )
+    df.write_parquet(tmp_path / "data.parquet")
+    for keys in ["f", "l", "n", ["f", "l"]]:
+        deferred = pl.read_parquet(tmp_path / "data.parquet")
+        actual = [g["i"].to_list() for g in deferred.partition_by(keys)]
+        assert actual == [g["i"].to_list() for g in df.partition_by(keys)]
 
 
 @pytest.mark.parametrize("how", ["inner", "left", "right", "semi", "anti"])
@@ -1072,6 +1222,73 @@ def test_lazy_plans_of_results(
         copy = pickle.loads(pickle.dumps(query(lf)))
         assert_frame_equal(copy.collect(engine=engine), expected)
     assert is_deferred(result)
+
+
+def test_error_shows_the_plan(path: Path) -> None:
+    lf = pl.read_parquet(path).lazy().select(pl.col("nope"))
+    with pytest.raises(ColumnNotFoundError, match="Resolved plan until failure"):
+        lf.collect()
+
+
+ONE = pl.Series("one", [1])
+TWO = pl.Series("two", [1, 2])
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda df: df.with_columns(ONE),
+        lambda df: df.with_columns(x=pl.lit(ONE) + 1),
+        lambda df: df.with_columns(ONE, TWO),
+        lambda df: df.with_columns(x=pl.col("a") + ONE),
+        lambda df: df.with_columns(x=pl.col("a").gather(ONE)),
+        lambda df: df.with_columns(x=pl.col("a").head(1)),
+        lambda df: df.with_columns(x=pl.coalesce(ONE, 3)),
+        lambda df: df.with_columns(x=pl.int_range(0, 1)),
+        lambda df: df.with_columns(x=pl.int_range(pl.len())),
+        lambda df: df.with_columns(x=pl.int_range(1, pl.len() + 1)),
+        lambda df: df.with_columns(x=pl.int_range(pl.len() - 1, pl.len())),
+        lambda df: df.with_columns(x=pl.date_range(date(2020, 1, 1), date(2020, 1, 1))),
+        lambda df: df.head(1).with_columns(ONE),
+        lambda df: df.filter(pl.col("a") < 0).with_columns(ONE),
+        lambda df: df.filter(pl.col("a") < 0).select("a", ONE),
+        lambda df: df.select(ONE, TWO),
+        lambda df: df.select(ONE, pl.col("a").sum()),
+        lambda df: df.select(pl.col("a").gather(ONE), pl.col("b").gather(TWO)),
+        lambda df: df.select(pl.int_range(0, 1), x=pl.int_range(0, 5)),
+        lambda df: df.sort(ONE),
+        lambda df: df.sort("a", ONE),
+        lambda df: df.sort(TWO),
+        lambda df: df.sort(pl.lit(1)),
+        lambda df: df.sort(pl.col("a").head(1)),
+        lambda df: df.sort(pl.Series(range(N, 0, -1))),
+        lambda df: df.top_k(3, by=["a", ONE]),
+        lambda df: df.group_by(ONE).len(),
+        lambda df: df.group_by(TWO).len(),
+        lambda df: df.group_by(pl.lit(1)).len(),
+        lambda df: df.group_by("b", ONE).len().sort("b"),
+        lambda df: df.group_by(pl.col("a").head(1)).len(),
+        lambda df: df.group_by(pl.col("a").sum()).len(),
+        lambda df: df.group_by(pl.int_range(0, 1)).len(),
+        lambda df: df.group_by(pl.Series([1, 2] * (N // 2))).agg("a").sort("literal"),
+        lambda df: df.group_by("b").agg(ONE).sort("b"),
+        lambda df: df.filter(pl.Series([True])),
+        lambda df: df.filter((pl.col("a") > 0).head(1)),
+    ],
+)
+@pytest.mark.parametrize("prepare", [lambda df: df, lambda df: df.sort("b")])
+def test_columns_with_another_height(
+    path: Path,
+    df: pl.DataFrame,
+    prepare: Callable[[pl.DataFrame], pl.DataFrame],
+    operation: Callable[[pl.DataFrame], Any],
+) -> None:
+    deferred = prepare(pl.read_parquet(path))
+    assert is_deferred(deferred)
+    expected = prepare(df)
+    assert_same(
+        outcome(lambda: operation(deferred)), outcome(lambda: operation(expected))
+    )
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)

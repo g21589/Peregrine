@@ -3,10 +3,15 @@ from __future__ import annotations
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 
+from polars import _deferred
 from polars import functions as F
 from polars._utils.convert import parse_as_duration_string
 from polars._utils.expired import getattr_fallback, raise_for_removed_attributes
-from polars._utils.parse.expr import _parse_inputs_as_iterable
+from polars._utils.parse.expr import (
+    _parse_inputs_as_iterable,
+    parse_into_list_of_expressions,
+)
+from polars._utils.wrap import wrap_expr
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -166,7 +171,7 @@ class GroupBy:
             return group_by.having(self.predicates)
         return group_by
 
-    def __iter__(self) -> GroupByIter:
+    def __iter__(self) -> Iterator[tuple[tuple[Any, ...], DataFrame]]:
         """
         Allows iteration over the groups of the group by operation.
 
@@ -201,6 +206,20 @@ class GroupBy:
         """
         # Every group gather can trigger a rechunk, so do early.
         from polars.lazyframe.opt_flags import QueryOptFlags
+
+        if self.df._deferred is not None:
+            groups = None
+            if not self.predicates:
+                keys = parse_into_list_of_expressions(*self.by, **self.named_by)
+                groups = _deferred.sort_by_group(self.df, list(map(wrap_expr, keys)))
+            if groups is not None:
+                rows, group_keys = groups
+                parts = _deferred.parts(rows, group_keys.to_series(-1))
+                names = group_keys[:, :-1].iter_rows()
+                return zip(names, parts, strict=True)
+
+            # Has the usual errors.
+            self.df = self.df._from_pydf(self.df._df)
 
         self.df = self.df.rechunk()
         temp_col = "__POLARS_GB_GROUP_INDICES"

@@ -343,8 +343,9 @@ impl SlicePushDown {
                     },
 
                     // TODO: This can be `true` after Anonymous scan dispatches to new-streaming.
-                    FileScanIR::Anonymous { .. } => {
-                        state.is_positive() && state.positive_offset() == 0
+                    FileScanIR::Anonymous { function, .. } => {
+                        (state.is_positive() && state.positive_offset() == 0)
+                            || function.allows_offset_pushdown()
                     },
                 } =>
             {

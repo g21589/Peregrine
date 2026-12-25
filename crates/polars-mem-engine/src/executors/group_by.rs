@@ -57,7 +57,7 @@ impl GroupByExec {
 #[allow(clippy::too_many_arguments)]
 pub fn group_by_helper(
     mut df: DataFrame,
-    keys: Vec<Column>,
+    mut keys: Vec<Column>,
     aggs: &[Arc<dyn PhysicalExpr>],
     apply: Option<PlanCallback<DataFrame, DataFrame>>,
     state: &ExecutionState,
@@ -65,6 +65,13 @@ pub fn group_by_helper(
     output_schema: &SchemaRef,
     slice: Option<Slice>,
 ) -> PolarsResult<DataFrame> {
+    if df.width() == 0 && df.height() > 0 {
+        // No column of the input is used, but its rows count: `df.group_by(series).len()`.
+        for key in &mut keys {
+            key.broadcast_in_place_to(df.height())
+                .context("group_by keys should have the same length as the DataFrame")?;
+        }
+    }
     df.rechunk_mut_par();
     let gb = df.group_by_with_series(keys, true, maintain_order)?;
 

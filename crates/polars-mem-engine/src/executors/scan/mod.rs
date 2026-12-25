@@ -41,12 +41,23 @@ pub(crate) struct AnonymousScanExec {
 
 impl Executor for AnonymousScanExec {
     fn execute(&mut self, state: &mut ExecutionState) -> PolarsResult<DataFrame> {
+        // The rows to take after the scan.
+        let offset_slice = (self.unified_scan_args.pre_slice)
+            .filter(|x| x.is_negative() || x.positive_offset() > 0);
+        assert!(offset_slice.is_none() || self.function.allows_offset_pushdown());
+        let n_rows = match offset_slice {
+            Some(_) => None,
+            None => self.unified_scan_args.pre_slice.and_then(|x| x.len()),
+        };
+        let scan = |args: AnonymousScanArgs| {
+            let df = self.function.scan(args)?;
+            PolarsResult::Ok(match offset_slice {
+                Some(slice) => df.slice(slice),
+                None => df,
+            })
+        };
         let mut args = AnonymousScanArgs {
-            n_rows: self.unified_scan_args.pre_slice.and_then(|x| {
-                assert_eq!(x.positive_offset(), 0);
-
-                x.len()
-            }),
+            n_rows,
             with_columns: self.unified_scan_args.projection.clone(),
             schema: self.file_info.schema.clone(),
             output_schema: self.output_schema.clone(),
@@ -59,10 +70,10 @@ impl Executor for AnonymousScanExec {
         match (self.function.allows_predicate_pushdown(), &self.predicate) {
             (true, Some(predicate)) => {
                 args.predicate = predicate.predicate.as_expression().cloned();
-                self.function.scan(args)
+                scan(args)
             },
             (false, Some(predicate)) => {
-                let mut df = self.function.scan(args)?;
+                let mut df = scan(args)?;
                 let s = predicate.predicate.evaluate(&df, state)?;
                 if self.predicate_has_windows {
                     state.clear_window_expr_cache()
@@ -74,7 +85,7 @@ impl Executor for AnonymousScanExec {
 
                 Ok(df)
             },
-            _ => self.function.scan(args),
+            _ => scan(args),
         }
     }
 }

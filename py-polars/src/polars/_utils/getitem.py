@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, overload
 
 import polars._reexport as pl
 import polars.functions as F
+from polars import _deferred
 from polars._dependencies import _check_for_numpy
 from polars._dependencies import numpy as np
 from polars._utils.constants import U32_MAX
@@ -336,6 +337,8 @@ def _select_rows_by_slice(df: DataFrame, key: slice) -> DataFrame:
 
 
 def _select_rows_by_index(df: DataFrame, key: Series) -> DataFrame:
+    if (rows := _deferred.gather(df, key)) is not None:
+        return rows
     return df._from_pydf(df._df.gather_with_series(key._s))
 
 

@@ -654,6 +654,12 @@ impl LazyFrame {
     /// The query is optimized prior to execution.
     pub fn collect_with_engine(mut self, engine: Engine) -> PolarsResult<QueryResult> {
         #[cfg(feature = "streaming")]
+        if engine != Engine::Gpu
+            && let Some(df) = self.collect_in_passes(engine)?
+        {
+            return Ok(QueryResult::Single(df));
+        }
+        #[cfg(feature = "streaming")]
         let engine = match deferred::engine_for(&self)? {
             Some((engine, flags)) => {
                 self.opt_state = flags;
