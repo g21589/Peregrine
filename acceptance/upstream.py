@@ -18,6 +18,13 @@ from acceptance.bench import Target
 
 REPOSITORY = "https://github.com/pola-rs/polars"
 
+# Tests that cannot pass on Peregrine, with the reason.
+KNOWN_DIFFERENCES = {
+    "tests.unit.meta.test_init::test_version": (
+        "looks up the distribution `polars`, which Peregrine installs as `peregrine-df`"
+    ),
+}
+
 
 def fetch_tests(cache: Path) -> Path:
     """Check out `py-polars` of the pinned release, without its sources."""
@@ -92,7 +99,11 @@ def run(baseline: Target, candidate: Target, cache: Path, out: Path, args: list[
     actual = run_tests(candidate, checkout, out.resolve() / "candidate.xml", args)
     print(f"Candidate: {_count(actual)}")
     broken = regressions(expected, actual)
+    known = [name for name in broken if name in KNOWN_DIFFERENCES]
     for name in broken:
-        print(f"REGRESSION {name}")
-    print(f"{len(broken)} regressions")
-    return not broken and "passed" in expected.values()
+        if name in known:
+            print(f"KNOWN {name}: {KNOWN_DIFFERENCES[name]}")
+        else:
+            print(f"REGRESSION {name}")
+    print(f"{len(broken) - len(known)} regressions, {len(known)} known differences")
+    return broken == known and "passed" in expected.values()

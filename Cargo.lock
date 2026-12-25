@@ -3820,28 +3820,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "polars-runtime-64"
-version = "2.2.0"
-dependencies = [
- "either",
- "libc",
- "polars-python",
- "pyo3",
- "rustflags",
-]
-
-[[package]]
-name = "polars-runtime-compat"
-version = "2.2.0"
-dependencies = [
- "either",
- "libc",
- "polars-python",
- "pyo3",
- "rustflags",
-]
-
-[[package]]
 name = "polars-schema"
 version = "0.55.1"
 dependencies = [

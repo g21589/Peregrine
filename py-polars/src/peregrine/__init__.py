@@ -7,9 +7,9 @@ give the same module, so these programs are equivalent:
    >>> import peregrine as pl
    >>> import polars as pl
 
-Everything keeps its Polars name, such as `polars.DataFrame`. Error messages, pickles and
-libraries that look for Polars objects therefore behave as they do with Polars.
-"""  # noqa: D400
+Everything keeps its Polars name, such as `polars.DataFrame`. Error messages, pickles
+and libraries that look for Polars objects therefore behave as they do with Polars.
+"""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import importlib.machinery
 import sys
 from typing import TYPE_CHECKING
 
-import polars
+import polars  # noqa: ICN001
 from polars import *  # noqa: F403  # For type checkers, this module replaces itself below.
 
 if TYPE_CHECKING:

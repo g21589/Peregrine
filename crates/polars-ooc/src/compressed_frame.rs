@@ -66,7 +66,7 @@ mod tests {
         .unwrap();
 
         let compressed = CompressedFrame::new(df.clone());
-        assert!(compressed.size() * 4 < df.estimated_size());
+        assert!(compressed.size() * 4 < df.estimated_size(false));
         assert!(compressed.decompress().equals_missing(&df));
     }
 

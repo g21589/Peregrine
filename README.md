@@ -25,6 +25,8 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
 - When memory runs low, Polars writes intermediate data to disk. Peregrine compresses it and
   keeps it in memory, and ignores `POLARS_OOC_SPILL_DIR` and `POLARS_OOC_DISK_BUDGET_MB`.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
+- The installed distribution is `peregrine-df`, so `importlib.metadata.version("polars")`
+  fails. `polars.__version__` gives the Polars version that Peregrine is based on.
 - The GPU engine and Polars Cloud are not available. Their packages depend on Polars itself.
 
 ## Building

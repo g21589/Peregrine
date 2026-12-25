@@ -522,8 +522,8 @@ def test_scalar_window_spilled(
 
 @pytest.mark.write_disk
 def test_scalar_window_spill_writes_no_files(tmp_path: Path) -> None:
-    # Peregrine keeps spilled frames compressed in memory. The spill directory of Polars is
-    # fixed per process, so use a fresh one.
+    # Peregrine keeps spilled frames compressed in memory. The spill directory of
+    # Polars is fixed per process, so use a fresh one.
     script = textwrap.dedent(
         """
         import polars as pl
@@ -554,7 +554,11 @@ def test_scalar_window_spill_writes_no_files(tmp_path: Path) -> None:
         "POLARS_OOC_LOG_METRICS": "1",
     }
     proc = subprocess.run(
-        [sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True
+        [sys.executable, "-c", script],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     written = re.findall(r"file_mb\(written=([0-9.]+)", proc.stderr)
     assert any(float(mb) > 0 for mb in written), "nothing was spilled"

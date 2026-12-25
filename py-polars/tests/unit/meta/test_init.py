@@ -38,7 +38,7 @@ def test_version() -> None:
         .replace("-beta.", "b")
         .replace("-rc.", "rc")
     )
-    rhs = importlib.metadata.version("polars")
+    rhs = importlib.metadata.version("peregrine-df")
 
     assert lhs == rhs, (
         f"`static PYPOLARS_VERSION` ({lhs}) at `crates/polars-python/src/lib.rs` "
