@@ -43,6 +43,7 @@ impl NodeStyle {
             | K::InMemorySink { .. }
             | K::Sort { .. }
             | K::GroupBy { .. }
+            | K::PartitionedGroupBy { .. }
             | K::EquiJoin { .. }
             | K::SemiAntiJoin { .. }
             | K::CrossJoin { .. }
@@ -372,12 +373,16 @@ fn visualize_plan_rec(
             }
         },
         PhysNodeKind::InMemoryMap {
-            input,
-            map: _,
-            format_str,
+            input, format_str, ..
+        }
+        | PhysNodeKind::PartitionedGroupBy {
+            input, format_str, ..
         } => {
             let mut label = String::new();
-            label.push_str("in-memory-map");
+            label.push_str(match kind {
+                PhysNodeKind::InMemoryMap { .. } => "in-memory-map",
+                _ => "partitioned-group-by",
+            });
             if let Some(format_str) = format_str {
                 label.write_str("\\n").unwrap();
 

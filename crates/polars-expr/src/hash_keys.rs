@@ -29,7 +29,7 @@ use crate::key_rows::KeyRowLayout;
 use crate::packed_keys::{PackedKeys, PackedLayout};
 
 /// Keys are hashed and prefetched in blocks of this many.
-pub(crate) const BLOCK_SIZE: usize = 256;
+pub const BLOCK_SIZE: usize = 256;
 /// Smaller tables fit in the cache and aren't prefetched.
 pub(crate) const MIN_PREFETCH_BUCKETS: usize = 1 << 15;
 

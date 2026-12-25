@@ -749,6 +749,7 @@ impl FileReader for IpcFileReader {
                 for df in split_to_morsels(
                     &df,
                     ideal_morsel_size,
+                    false,
                     next.is_none(),
                     last_morsel_pipelines,
                 ) {

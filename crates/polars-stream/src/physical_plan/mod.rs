@@ -10,7 +10,9 @@ use polars_core::frame::DataFrame;
     feature = "dtype-time"
 ))]
 use polars_core::prelude::DataType;
-use polars_core::prelude::{IdxSize, InitHashMaps, PlHashMap, PlIndexMap, SortMultipleOptions};
+use polars_core::prelude::{
+    IdxSize, InitHashMaps, PlHashMap, PlHashSet, PlIndexMap, SortMultipleOptions,
+};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_defs::join::JoinArgs;
 use polars_error::PolarsResult;
@@ -34,6 +36,7 @@ use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
 use polars_plan::plans::{
     AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR, IRAggExpr, IRFunctionExpr,
 };
+use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
 
 use crate::compressed_table::CompressedTable;
 
@@ -301,6 +304,17 @@ pub enum PhysNodeKind {
         input: PhysStream,
         map: Arc<dyn DataFrameUdf>,
         /// A formatted string of what the in-memory map is. This usually calls format on the IR.
+        format_str: Option<String>,
+    },
+
+    /// Partitions the rows by key and aggregates one partition at a time with the in-memory
+    /// engine. The groups are returned in any order.
+    PartitionedGroupBy {
+        input: PhysStream,
+        /// The names of the key columns in the input and in the output.
+        keys: Vec<(PlSmallStr, PlSmallStr)>,
+        aggs: Vec<ExprIR>,
+        /// As in `InMemoryMap`.
         format_str: Option<String>,
     },
 
@@ -741,6 +755,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::FileSink { input, .. }
             | PhysNodeKind::PartitionedSink { input, .. }
             | PhysNodeKind::InMemoryMap { input, .. }
+            | PhysNodeKind::PartitionedGroupBy { input, .. }
             | PhysNodeKind::Window { input, .. }
             | PhysNodeKind::SortedGroupBy { input, .. }
             | PhysNodeKind::Map { input, .. }
@@ -1139,6 +1154,73 @@ fn fuse_drops(
     }
 }
 
+/// Drops the columns of scalar windows that the next node, a selection, does not use. The windows
+/// then need not keep them.
+fn drop_unused_window_columns(
+    roots: Vec<PhysNodeKey>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+    expr_arena: &Arena<AExpr>,
+) {
+    visit_nodes_mut(roots, phys_sm, |key, phys_sm| {
+        let mut used = PlHashSet::new();
+        let input = match phys_sm[key].kind() {
+            PhysNodeKind::Select {
+                input,
+                selectors,
+                extend_original: false,
+                ..
+            } => {
+                for selector in selectors {
+                    used.extend(aexpr_to_leaf_names_iter(selector.node(), expr_arena).cloned());
+                }
+                input.node
+            },
+            PhysNodeKind::SimpleProjection { input, columns } => {
+                used.extend(columns.values().cloned());
+                input.node
+            },
+            _ => return,
+        };
+        let input = &mut phys_sm[input];
+        if used.is_empty() || !matches!(input.kind(), PhysNodeKind::Window { scalar: true, .. }) {
+            return;
+        }
+        let schema = input.output_schema_mut(0);
+        if used.len() < schema.len() {
+            let columns = schema.iter_names().filter(|name| used.contains(*name));
+            *schema = Arc::new(schema.try_project(columns).unwrap());
+        }
+    });
+}
+
+/// Lets scans return wide rows in smaller morsels to save memory, unless that can change the last
+/// digits of a sum: these should not depend on which other columns are read.
+fn split_wide_rows(
+    roots: Vec<PhysNodeKey>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+    expr_arena: &Arena<AExpr>,
+) {
+    let mut reduces_floats = false;
+    let mut readers = Vec::new();
+    visit_nodes_mut(roots, phys_sm, |key, phys_sm| match phys_sm[key].kind() {
+        PhysNodeKind::Reduce { exprs, .. } => {
+            reduces_floats |= exprs
+                .iter()
+                .any(|e| has_aexpr(e.node(), expr_arena, adds_floats));
+        },
+        PhysNodeKind::MultiScan {
+            file_reader_builder,
+            ..
+        } => readers.push(file_reader_builder.clone()),
+        _ => {},
+    });
+    if !reduces_floats {
+        for reader in readers {
+            reader.set_split_wide_rows();
+        }
+    }
+}
+
 /// Sets `rechunk_input` on any `Select` node directly feeding into a `GroupBy`.
 ///
 /// The group-by consumes the selected key/aggregation columns in bulk, so it is
@@ -1190,6 +1272,8 @@ pub fn build_physical_plan(
     insert_multiplexers(vec![phys_root.node], phys_sm, &mut phys_to_ir);
     split_multiplexers(vec![phys_root.node], phys_sm, &mut phys_to_ir);
     fuse_drops(vec![phys_root.node], phys_sm, &mut phys_to_ir);
+    drop_unused_window_columns(vec![phys_root.node], phys_sm, expr_arena);
+    split_wide_rows(vec![phys_root.node], phys_sm, expr_arena);
 
     // TODO: remove this after fusing pre-select into group-by node.
     rechunk_group_by_inputs(vec![phys_root.node], phys_sm);

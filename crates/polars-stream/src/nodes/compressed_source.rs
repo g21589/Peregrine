@@ -66,7 +66,9 @@ impl ComputeNode for CompressedSourceNode {
             MorselSeq::default(),
             move |seq| {
                 let block = blocks.start + seq as usize;
-                std::future::ready((block < blocks.end).then(|| table.read_block(block, rows)))
+                std::future::ready(Ok(
+                    (block < blocks.end).then(|| table.read_block(block, rows))
+                ))
             },
             join_handles,
         );

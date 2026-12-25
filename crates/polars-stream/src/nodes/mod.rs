@@ -32,6 +32,7 @@ pub mod merge_sorted;
 pub mod multiplexer;
 pub mod negative_slice;
 pub mod ordered_union;
+pub mod partitioned_group_by;
 pub mod peak_minmax;
 pub mod recursive;
 pub mod reduce;

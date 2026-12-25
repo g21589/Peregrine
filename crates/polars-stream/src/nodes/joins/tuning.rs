@@ -1,5 +1,7 @@
 use std::str::FromStr;
 
+use polars_expr::hash_keys::BLOCK_SIZE;
+
 use super::utils::table_bytes;
 
 /// The largest share of the memory grant pool held by one join. Tables up to this size are kept
@@ -24,6 +26,21 @@ fn env_var<T: FromStr>(name: &str) -> Option<T> {
         .parse()
         .unwrap_or_else(|_| panic!("invalid value for {name}: {v}"));
     Some(parsed)
+}
+
+/// The number of keys and rows that a table is made for.
+#[derive(Clone, Copy)]
+pub struct TableSize {
+    pub keys: usize,
+    pub rows: usize,
+}
+
+impl TableSize {
+    /// The slots of a hash table with room for the keys: a power of two, of which an eighth stays
+    /// empty.
+    fn slots(&self) -> usize {
+        (self.keys * 8).div_ceil(7).next_power_of_two()
+    }
 }
 
 /// What is known about the build side once it is received.
@@ -51,6 +68,27 @@ impl BuildStats {
     /// The estimated keys among `rows` rows.
     pub fn keys_in(&self, rows: u64) -> u64 {
         (self.estimated_keys as f64 * rows as f64 / self.rows.max(1) as f64) as u64
+    }
+
+    /// The size to reserve for each of `num_tables` tables that together have `rows` rows, with
+    /// some room as partitions differ in size.
+    pub fn table_size(&self, rows: u64, num_tables: usize) -> TableSize {
+        let share = |n: u64| {
+            let share = n as f64 / num_tables as f64;
+            let room = if num_tables == 1 {
+                0.0
+            } else {
+                4.0 * share.sqrt()
+            };
+            (share + room) as usize
+        };
+        // The estimate of the keys can be too low.
+        let keys = (self.keys_in(rows) * 5 / 4).min(rows);
+        TableSize {
+            // Tables make room for a block of keys before they insert it.
+            keys: share(keys) + BLOCK_SIZE,
+            rows: share(rows),
+        }
     }
 
     /// The estimated memory of a table of `rows` rows whose payload and keys take `bytes` bytes,
@@ -121,9 +159,11 @@ impl JoinTuning {
     }
 
     /// The number of tables of a build side kept in memory, with `table_rows` rows in
-    /// `table_bytes` bytes: one if it is small, else one per pipeline.
+    /// `table_bytes` bytes: one if it is small, else one per pipeline or up to three times as many,
+    /// so that the tables have as few empty slots as possible.
     pub fn num_in_memory_tables(
         &self,
+        stats: &BuildStats,
         table_rows: u64,
         table_bytes: u64,
         num_pipelines: usize,
@@ -131,7 +171,9 @@ impl JoinTuning {
         if table_rows <= self.single_table_max_rows && table_bytes <= SINGLE_TABLE_MAX_BYTES {
             1
         } else {
-            num_pipelines
+            (num_pipelines..=3 * num_pipelines)
+                .min_by_key(|n| n * stats.table_size(table_rows, *n).slots())
+                .unwrap()
         }
     }
 

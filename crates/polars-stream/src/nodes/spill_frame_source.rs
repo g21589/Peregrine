@@ -95,12 +95,12 @@ impl ComputeNode for SpillFrameSourceNode {
             move |i| async move {
                 let i = i as usize;
                 if i >= slf.num_morsels() {
-                    return None;
+                    return Ok(None);
                 }
-                Some(match slf.morsels.get(i) {
+                Ok(Some(match slf.morsels.get(i) {
                     Some(&(g, f, offset, len)) => slf.groups[g][f].get().await.slice((offset, len)),
                     None => DataFrame::empty_with_schema(&slf.schema),
-                })
+                }))
             },
             join_handles,
         );

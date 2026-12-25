@@ -514,7 +514,7 @@ impl ComputeNode for SortNode {
                     senders,
                     &sorted.seq,
                     MorselSeq::new(0),
-                    move |seq| std::future::ready(sorted.morsel(seq, output, first_key)),
+                    move |seq| std::future::ready(Ok(sorted.morsel(seq, output, first_key))),
                     join_handles,
                 );
             },

@@ -40,6 +40,7 @@ pub struct ParquetReaderBuilder {
     pub file_read_context: std::sync::OnceLock<FileReadContext>,
     pub io_metrics: std::sync::OnceLock<Arc<IOMetrics>>,
     pub task_metrics: std::sync::OnceLock<Arc<TaskMetricAggregator>>,
+    pub split_wide_rows: std::sync::OnceLock<()>,
 }
 
 impl std::fmt::Debug for ParquetReaderBuilder {
@@ -58,6 +59,10 @@ impl std::fmt::Debug for ParquetReaderBuilder {
 }
 
 impl FileReaderBuilder for ParquetReaderBuilder {
+    fn set_split_wide_rows(&self) {
+        let _ = self.split_wide_rows.set(());
+    }
+
     fn reader_name(&self) -> PolarsResult<PlSmallStr> {
         Ok(PlSmallStr::from_static("parquet"))
     }
@@ -168,6 +173,7 @@ impl FileReaderBuilder for ParquetReaderBuilder {
             },
             io_metrics: OptIOMetrics(self.io_metrics.get().cloned()),
             task_metrics: self.task_metrics.get().cloned(),
+            split_wide_rows: self.split_wide_rows.get().is_some(),
             verbose,
 
             init_data: None,

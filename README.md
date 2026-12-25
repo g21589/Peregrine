@@ -20,6 +20,11 @@ streaming engine that Polars uses for lazy queries.
 - Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
   that are needed next. Group-bys, joins and window functions compress what they hold once a
   query uses more than 500 MB.
+- Aggregations that need all values of a group, such as a median, split the rows into parts by
+  key, hold the parts compressed, and aggregate a few of them at a time.
+- Window functions that give one value per group, such as `mean().over()`, aggregate the rows
+  as they arrive and keep only the columns of the result. Joins read the smaller table first.
+  Tables with many columns are processed in smaller pieces.
 - Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
   as much memory as Polars.
 
@@ -32,6 +37,7 @@ file in place, the next operation that reads it raises an error.
 |---|---|
 | `PEREGRINE_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. |
 | `PEREGRINE_COMPRESS_MIN_MB` | Keep results that take less memory than this as they are. Default 16. |
+| `POLARS_PARTITIONED_GROUP_BY_MIN_BYTES` | Aggregations that need all values of a group split their rows into parts from this size on. Default 32 MB. |
 | `POLARS_OOC_MEMORY_BUDGET_MB` | Compress intermediate data when the process uses more memory than this. If not set, when a query uses 500 MB on top of what was in use before it. |
 
 ## Using it

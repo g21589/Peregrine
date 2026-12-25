@@ -33,7 +33,10 @@ use rayon::prelude::*;
 pub(super) use self::cache::*;
 pub(super) use self::filter::*;
 pub(super) use self::gather::*;
-pub(super) use self::group_by::*;
+pub(super) use self::group_by::GroupByExec;
+#[cfg(feature = "dynamic_group_by")]
+use self::group_by::evaluate_aggs;
+pub use self::group_by::group_by_helper;
 #[cfg(feature = "dynamic_group_by")]
 pub(super) use self::group_by_dynamic::*;
 #[cfg(feature = "dynamic_group_by")]

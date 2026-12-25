@@ -90,6 +90,7 @@ impl DeletionFilesProvider {
                     file_read_context: std::sync::OnceLock::new(),
                     io_metrics: io_metrics.map(OnceLock::from).unwrap_or_default(),
                     task_metrics: std::sync::OnceLock::new(),
+                    split_wide_rows: std::sync::OnceLock::new(),
                 };
 
                 reader_builder.set_execution_state(execution_state);

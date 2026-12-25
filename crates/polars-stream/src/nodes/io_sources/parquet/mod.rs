@@ -63,6 +63,7 @@ pub struct ParquetFileReader {
     row_group_prefetch_sync: RowGroupPrefetchSync,
     io_metrics: OptIOMetrics,
     task_metrics: Option<Arc<TaskMetricAggregator>>,
+    split_wide_rows: bool,
     verbose: bool,
 
     /// Set during initialize()
@@ -465,6 +466,7 @@ impl FileReader for ParquetFileReader {
                 &mut self.row_group_prefetch_sync.current_all_spawned,
             ),
             disable_morsel_split,
+            split_wide_rows: self.split_wide_rows,
             maintain_order,
             task_metrics: self.task_metrics.clone(),
         }
@@ -565,6 +567,7 @@ struct ParquetReadImpl {
     rg_prefetch_prev_all_spawned: Option<WaitGroup>,
     rg_prefetch_current_all_spawned: Option<WaitToken>,
     disable_morsel_split: bool,
+    split_wide_rows: bool,
     /// If false, row groups are emitted in the order they finish decoding.
     maintain_order: bool,
     task_metrics: Option<Arc<TaskMetricAggregator>>,

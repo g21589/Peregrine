@@ -107,7 +107,7 @@ impl ComputeNode for InMemorySourceNode {
                 let df = source.slice((seq as usize * morsel_size, morsel_size));
                 // TODO: remove this 'always send at least one morsel'
                 // condition, see update_state.
-                std::future::ready((df.height() > 0 || seq == 0).then_some(df))
+                std::future::ready(Ok((df.height() > 0 || seq == 0).then_some(df)))
             },
             join_handles,
         );
@@ -132,7 +132,7 @@ pub fn spawn_in_memory_senders<'env, 's, F, Fut>(
     join_handles: &mut Vec<JoinHandle<PolarsResult<()>>>,
 ) where
     F: Fn(u64) -> Fut + Copy + Send + 's,
-    Fut: Future<Output = Option<DataFrame>> + Send + 's,
+    Fut: Future<Output = PolarsResult<Option<DataFrame>>> + Send + 's,
 {
     let source_token = SourceToken::new();
     for mut send in senders {
@@ -141,7 +141,7 @@ pub fn spawn_in_memory_senders<'env, 's, F, Fut>(
             let wait_group = WaitGroup::default();
             loop {
                 let seq = seq.fetch_add(1, Ordering::Relaxed);
-                let Some(df) = get_df(seq).await else {
+                let Some(df) = get_df(seq).await? else {
                     break;
                 };
 
