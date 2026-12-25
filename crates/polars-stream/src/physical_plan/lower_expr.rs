@@ -3117,9 +3117,8 @@ fn build_length_preserving_select_stream_with_ctx(
 
 /// Builds a sort node given an input stream and the columns to sort by.
 ///
-/// The sort node is given a single plain key column with a directly sortable
-/// dtype; the key expressions are evaluated, cast or row encoded into a
-/// temporary column where that is not already the case.
+/// The sort node is given plain key columns with a directly sortable dtype. Keys that are not
+/// are evaluated or row encoded into a temporary column.
 pub(crate) fn build_sort_stream_with_ctx(
     input: PhysStream,
     by_column: Vec<ExprIR>,
@@ -3139,9 +3138,13 @@ pub(crate) fn build_sort_stream_with_ctx(
     assert_eq!(sort_options.descending.len(), by_column.len());
     assert_eq!(sort_options.nulls_last.len(), by_column.len());
 
+    // The dtype of literals is unknown until they are evaluated.
     let dtypes = by_column
         .iter()
-        .map(|e| e.dtype(&input_schema, ctx.expr_arena).cloned())
+        .map(|e| {
+            let dtype = e.dtype(&input_schema, ctx.expr_arena)?.clone();
+            dtype.materialize_unknown(true)
+        })
         .try_collect_vec()?;
     for (expr, dtype) in by_column.iter().zip(&dtypes) {
         polars_ensure!(

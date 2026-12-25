@@ -745,9 +745,17 @@ def test_sort_expression_sort_and_sort_by(sort_mode: str) -> None:
     )
 
 
-@pytest.mark.parametrize("keys", [[pl.col("k").abs()], [pl.col("k"), pl.struct("idx")]])
+@pytest.mark.parametrize(
+    ("keys", "columns"),
+    [
+        ([pl.col("k").abs()], 4),
+        ([pl.col("k"), pl.struct("idx")], 4),
+        # Several columns need no temporary key.
+        ([pl.col("k"), pl.col("idx")], 3),
+    ],
+)
 def test_sort_fused_projection_temporary_key(
-    sort_mode: str, keys: list[pl.Expr]
+    sort_mode: str, keys: list[pl.Expr], columns: int
 ) -> None:
     q = (
         _payload(DIRECT_KEYS["i32"])
@@ -757,7 +765,7 @@ def test_sort_fused_projection_temporary_key(
     )
     plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
     assert any(
-        r"sort\n" in line and "project 2 / 4: pad, idx" in line
+        r"sort\n" in line and f"project 2 / {columns}: pad, idx" in line
         for line in plan.splitlines()
     ), plan
     assert_sort_matches_in_memory(q, [], exact=True)

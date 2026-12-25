@@ -31,7 +31,7 @@ use recursive::recursive;
 use slotmap::{DenseSlotMap, SecondaryMap};
 
 use super::scalar_window::scalar_window_params;
-use super::{PhysNode, PhysNodeKey, PhysNodeKind};
+use super::{PhysNode, PhysNodeKey, PhysNodeKind, adds_floats};
 use crate::execute::StreamingExecutionState;
 use crate::expression::StreamExpr;
 use crate::graph::{Graph, GraphNodeKey};
@@ -159,6 +159,10 @@ fn to_graph_rec<'a>(
             } else {
                 nodes::in_memory_source::InMemorySourceNode::new(df.clone(), MorselSeq::default())
             },
+            [],
+        ),
+        CompressedSource { table, rows } => ctx.graph.add_node(
+            nodes::compressed_source::CompressedSourceNode::new(table.clone(), rows.clone()),
             [],
         ),
         SinkMultiple { sinks } => {
@@ -346,11 +350,13 @@ fn to_graph_rec<'a>(
 
             let mut reductions = Vec::with_capacity(exprs.len());
             let mut inputs = Vec::with_capacity(reductions.len());
+            let mut rounds = Vec::with_capacity(reductions.len());
 
             for e in exprs {
                 let (red, input_nodes) =
                     into_reduction(e.node(), ctx.expr_arena, input_schema, false)?;
                 reductions.push(red);
+                rounds.push(adds_floats(ctx.expr_arena.get(e.node())));
 
                 let input_phys_exprs = input_nodes
                     .iter()
@@ -367,7 +373,12 @@ fn to_graph_rec<'a>(
             }
 
             ctx.graph.add_node(
-                nodes::reduce::ReduceNode::new(inputs, reductions, node.output_schema(0).clone()),
+                nodes::reduce::ReduceNode::new(
+                    inputs,
+                    reductions,
+                    rounds,
+                    node.output_schema(0).clone(),
+                ),
                 [(input_key, input.port)],
             )
         },

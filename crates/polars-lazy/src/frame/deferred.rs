@@ -7,23 +7,26 @@
 //! [`DerivedFrame`].
 
 use std::any::Any;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::prelude::*;
 use polars_core::series::IsSorted;
+use polars_core::utils::accumulate_dataframes_vertical;
 #[cfg(feature = "dynamic_group_by")]
 use polars_defs::time::group_by::ClosedWindow;
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::prelude::*;
 use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
+use polars_stream::adds_floats;
+use polars_stream::compressed_table::{CompressedScan, CompressedTable, CompressedTableBuilder};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::source_file::Pin;
 use polars_utils::unitvec;
 
-use super::run_in_memory_query;
 use crate::prelude::*;
 
 /// The flags to run an operation on deferred DataFrames with. The operation has to raise the same
@@ -202,7 +205,11 @@ fn sorts_are_stable(node: &IR, plan: &IRPlan) -> bool {
             let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
             let dtypes: Option<Vec<_>> = by_column
                 .iter()
-                .map(|by| by.dtype(&schema, &plan.expr_arena).ok().cloned())
+                .map(|by| {
+                    let dtype = by.dtype(&schema, &plan.expr_arena).ok()?;
+                    // The dtype of literals is unknown until they are evaluated.
+                    dtype.clone().materialize_unknown(true).ok()
+                })
                 .collect();
             let has_nulls = vec![true; by_column.len()];
             if let ([by], false) = (by_column.as_slice(), sort_options.maintain_order) {
@@ -348,7 +355,7 @@ impl LazyFrame {
             schema: schema.clone(),
             contents: Mutex::new(DerivedColumns {
                 height,
-                columns: PlHashMap::default(),
+                ..Default::default()
             }),
         };
         let args = ScanArgsAnonymous {
@@ -749,9 +756,13 @@ struct DerivedFrame {
     contents: Mutex<DerivedColumns>,
 }
 
+#[derive(Default)]
 struct DerivedColumns {
     height: Option<usize>,
+    /// Small results, or those that cannot be compressed.
     columns: PlHashMap<PlSmallStr, Column>,
+    /// Set once a result is large. Then `columns` is not used.
+    table: Option<CompressedTable>,
 }
 
 const DERIVED: &str = "DERIVED DATAFRAME";
@@ -764,39 +775,169 @@ fn derived<'a>(
     (options.fmt_str == DERIVED).then(|| function.as_any().downcast_ref())?
 }
 
+/// Rows of some columns.
+enum StoredRows {
+    Plain(DataFrame),
+    Compressed(CompressedTable),
+}
+
+impl StoredRows {
+    fn read(self, schema: &Schema) -> PolarsResult<DataFrame> {
+        match self {
+            Self::Plain(df) => Ok(df),
+            Self::Compressed(table) => table.read(0..table.height(), schema),
+        }
+    }
+
+    fn compress(self) -> CompressedTable {
+        match self {
+            Self::Plain(df) => {
+                let mut builder = CompressedTableBuilder::default();
+                for start in (0..df.height()).step_by(CompressedTable::BLOCK_ROWS) {
+                    builder.push(df.slice((start, CompressedTable::BLOCK_ROWS)));
+                }
+                builder.finish()
+            },
+            Self::Compressed(table) => table,
+        }
+    }
+}
+
+/// Results that take less memory than this are not compressed. `PEREGRINE_COMPRESS_MIN_MB`.
+fn min_compressed_bytes() -> usize {
+    let mb = match std::env::var("PEREGRINE_COMPRESS_MIN_MB") {
+        Ok(mb) => mb
+            .parse::<f64>()
+            .unwrap_or_else(|_| panic!("invalid value for PEREGRINE_COMPRESS_MIN_MB: {mb}")),
+        Err(_) => 16.0,
+    };
+    (mb * 1024.0 * 1024.0) as usize
+}
+
+/// Collects the result of an operation on deferred DataFrames, compressed if it is large. The
+/// rows are the same as those that `collect` returns.
+fn collect_stored(ldf: LazyFrame, schema: &Schema) -> PolarsResult<StoredRows> {
+    let has_objects = schema.iter_values().any(|dtype| dtype.contains_objects());
+    let can_stream = matches!(engine_for(&ldf)?, Some((Engine::Streaming, _)));
+    let min_compressed_bytes = min_compressed_bytes();
+    if has_objects || !can_stream {
+        let df = ldf.collect()?;
+        let is_small = df.estimated_size(false) < min_compressed_bytes;
+        let rows = StoredRows::Plain(df);
+        return Ok(if has_objects || is_small {
+            rows
+        } else {
+            StoredRows::Compressed(rows.compress())
+        });
+    }
+
+    #[derive(Default)]
+    struct Sink {
+        /// The first frames, until they are large enough.
+        frames: Vec<DataFrame>,
+        bytes: usize,
+        builder: Option<CompressedTableBuilder>,
+    }
+
+    let sink = Arc::new(Mutex::new(Sink::default()));
+    let callback = {
+        let sink = sink.clone();
+        PlanCallback::new(move |df: DataFrame| {
+            let mut sink = sink.lock().unwrap();
+            if let Some(builder) = &mut sink.builder {
+                builder.push(df);
+                return Ok(false);
+            }
+            sink.bytes += df.estimated_size(false);
+            sink.frames.push(df);
+            if sink.bytes >= min_compressed_bytes {
+                let mut builder = CompressedTableBuilder::default();
+                sink.frames.drain(..).for_each(|df| builder.push(df));
+                sink.builder = Some(builder);
+            }
+            Ok(false)
+        })
+    };
+    ldf.sink_batches(
+        callback,
+        true,
+        NonZeroUsize::new(CompressedTable::BLOCK_ROWS),
+    )?
+    .collect_with_engine(Engine::Streaming)?;
+    let sink = std::mem::take(&mut *sink.lock().unwrap());
+    Ok(match sink.builder {
+        Some(builder) => StoredRows::Compressed(builder.finish()),
+        None if sink.frames.is_empty() => StoredRows::Plain(DataFrame::empty_with_schema(schema)),
+        None => StoredRows::Plain(accumulate_dataframes_vertical(sink.frames)?),
+    })
+}
+
+impl DerivedColumns {
+    fn contains(&self, name: &str) -> bool {
+        match &self.table {
+            Some(table) => table.contains(name),
+            None => self.columns.contains_key(name),
+        }
+    }
+
+    fn insert(&mut self, rows: StoredRows) -> PolarsResult<()> {
+        match rows {
+            StoredRows::Plain(df) if self.table.is_none() => {
+                self.height = Some(df.height());
+                let columns = df.into_columns().into_iter();
+                self.columns.extend(columns.map(|c| (c.name().clone(), c)));
+            },
+            rows => {
+                let mut table = rows.compress();
+                self.height = Some(table.height());
+                if !self.columns.is_empty() {
+                    let columns = self.columns.drain().map(|(_, c)| c).collect();
+                    table.extend(
+                        StoredRows::Plain(DataFrame::new(table.height(), columns)?).compress(),
+                    );
+                }
+                match &mut self.table {
+                    Some(stored) => stored.extend(table),
+                    None => self.table = Some(table),
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn select<'a>(&self, names: impl Iterator<Item = &'a PlSmallStr>) -> PolarsResult<StoredRows> {
+        Ok(match &self.table {
+            Some(table) => StoredRows::Compressed(table.select(names)),
+            None => {
+                let columns = names.map(|name| self.columns[name].clone());
+                StoredRows::Plain(DataFrame::new(self.height.unwrap(), columns.collect())?)
+            },
+        })
+    }
+}
+
 impl DerivedFrame {
-    fn select<'a>(&self, names: impl Iterator<Item = &'a PlSmallStr>) -> PolarsResult<DataFrame> {
+    fn select(&self, schema: &Schema) -> PolarsResult<StoredRows> {
         let run = |exprs: Vec<Expr>| {
             LazyFrame::from(self.plan.clone())
                 .select(exprs)
                 .with_optimizations(deferred_opt_flags(false))
-                .collect()
         };
         let mut contents = self.contents.lock().unwrap();
-        let names: Vec<&PlSmallStr> = names.collect();
-        let missing = names
+        let missing: Schema = schema
             .iter()
-            .filter(|name| !contents.columns.contains_key(**name))
-            .map(|name| col((*name).clone()))
-            .collect::<Vec<_>>();
+            .filter(|(name, _)| !contents.contains(name))
+            .map(|(name, dtype)| (name.clone(), dtype.clone()))
+            .collect();
         if !missing.is_empty() {
-            let df = run(missing)?;
-            contents.height = Some(df.height());
-            let columns = df.into_columns().into_iter();
-            contents
-                .columns
-                .extend(columns.map(|c| (c.name().clone(), c)));
+            let ldf = run(missing.iter_names().map(|name| col(name.clone())).collect());
+            contents.insert(collect_stored(ldf, &missing)?)?;
         }
-        let height = match contents.height {
-            Some(height) => height,
-            None => {
-                let height = run(vec![len().cast(DataType::UInt64)])?;
-                let height = height.columns()[0].get(0)?.extract::<usize>().unwrap();
-                *contents.height.insert(height)
-            },
-        };
-        let columns = names.iter().map(|name| contents.columns[*name].clone());
-        DataFrame::new(height, columns.collect())
+        if contents.height.is_none() {
+            let height = run(vec![len().cast(DataType::UInt64)]).collect()?;
+            contents.height = Some(height.columns()[0].get(0)?.extract::<usize>().unwrap());
+        }
+        contents.select(schema.iter_names())
     }
 }
 
@@ -807,7 +948,7 @@ impl AnonymousScan for DerivedFrame {
 
     fn scan(&self, args: AnonymousScanArgs) -> PolarsResult<DataFrame> {
         let schema = args.output_schema.as_ref().unwrap_or(&self.schema);
-        self.select(schema.iter_names())
+        self.select(schema)?.read(schema)
     }
 
     fn allows_projection_pushdown(&self) -> bool {
@@ -823,7 +964,7 @@ impl AnonymousScan for DerivedFrame {
 #[derive(Default)]
 struct ColumnCache {
     bytes_read: u64,
-    columns: PlHashMap<PlSmallStr, Column>,
+    columns: Option<CompressedTable>,
 }
 
 /// Replaces the scans of deferred DataFrames whose columns are in memory, and loads those that
@@ -835,7 +976,26 @@ pub(super) fn use_stored_columns(plan: &mut IRPlan) -> PolarsResult<()> {
         .filter(|(_, ir)| matches!(ir, IR::Scan { .. }))
         .map(|(node, _)| node)
         .collect();
+    let rounds = (plan.lp_arena.iter(plan.lp_top)).any(|(_, node)| match node {
+        IR::Select { expr: exprs, .. } | IR::HStack { exprs, .. } => {
+            (exprs.iter()).any(|e| has_aexpr(e.node(), &plan.expr_arena, adds_floats))
+        },
+        _ => false,
+    });
     for node in scans {
+        if rounds
+            && let IR::Scan {
+                sources,
+                maintain_order,
+                ..
+            } = plan.lp_arena.get_mut(node)
+            && pin(sources).is_some()
+        {
+            // The rows of a DataFrame are always read in order. Otherwise the last digits would
+            // differ from one run to the next.
+            *maintain_order = true;
+        }
+
         // The same scan can be used twice, and is replaced by then.
         let IR::Scan {
             sources, scan_type, ..
@@ -871,14 +1031,15 @@ fn use_derived_columns(
     let IR::Scan { output_schema, .. } = plan.lp_arena.get(node) else {
         unreachable!()
     };
-    let output_schema = output_schema.as_ref().unwrap_or(&derived.schema);
-    let df = derived.select(output_schema.iter_names())?;
-    replace_scan(node, df, plan);
+    let output_schema = output_schema.as_ref().unwrap_or(&derived.schema).clone();
+    let rows = derived.select(&output_schema)?;
+    replace_scan(node, rows, output_schema, plan);
     Ok(())
 }
 
-/// Replaces a scan by a DataFrame, which has the columns of the scan and those of its predicate.
-fn replace_scan(node: Node, df: DataFrame, plan: &mut IRPlan) {
+/// Replaces a scan by its rows in memory, which have the columns of the scan and those of its
+/// predicate.
+fn replace_scan(node: Node, rows: StoredRows, schema: SchemaRef, plan: &mut IRPlan) {
     let IR::Scan {
         file_info,
         predicate,
@@ -891,16 +1052,34 @@ fn replace_scan(node: Node, df: DataFrame, plan: &mut IRPlan) {
     };
     let predicate = predicate.clone();
     let output_schema = output_schema.as_ref().unwrap_or(&file_info.schema).clone();
-    let has_other_columns = df.width() > output_schema.len();
+    let has_other_columns = schema.len() > output_schema.len();
 
-    let df = match unified_scan_args.pre_slice {
-        Some(slice) => df.slice(slice),
-        None => df,
+    let height = match &rows {
+        StoredRows::Plain(df) => df.height(),
+        StoredRows::Compressed(table) => table.height(),
     };
-    let mut ir = IR::DataFrameScan {
-        schema: df.schema().clone(),
-        df: Arc::new(df),
-        output_schema: None,
+    let slice = match &unified_scan_args.pre_slice {
+        Some(slice) => slice.resolve(height),
+        None => 0..height,
+    };
+    let mut ir = match rows {
+        StoredRows::Compressed(table) if !slice.is_empty() => CompressedScan {
+            table,
+            rows: slice,
+            schema,
+        }
+        .into_ir(),
+        rows => {
+            let df = match rows {
+                StoredRows::Plain(df) => df.slice((slice.start, slice.len())),
+                StoredRows::Compressed(_) => DataFrame::empty_with_schema(&schema),
+            };
+            IR::DataFrameScan {
+                schema: df.schema().clone(),
+                df: Arc::new(df),
+                output_schema: None,
+            }
+        },
     };
     if let Some(predicate) = predicate {
         let input = plan.lp_arena.add(ir);
@@ -958,9 +1137,10 @@ fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<
         .get_or_insert_with(|| Box::new(ColumnCache::default()))
         .downcast_mut::<ColumnCache>()
         .unwrap();
+    let is_stored = |name: &PlSmallStr| cache.columns.as_ref().is_some_and(|c| c.contains(name));
     let missing: Vec<PlSmallStr> = needed
         .iter()
-        .filter(|name| !cache.columns.contains_key(*name))
+        .filter(|name| !is_stored(name))
         .cloned()
         .collect();
     if !missing.is_empty() {
@@ -986,20 +1166,26 @@ fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<
             cache.bytes_read += bytes_needed;
             return Ok(());
         }
-        let df = read_columns(node, plan, missing)?;
-        let columns = df.into_columns().into_iter();
-        cache.columns.extend(columns.map(|c| (c.name().clone(), c)));
+        let columns = read_columns(node, plan, missing)?;
+        match &mut cache.columns {
+            Some(stored) => stored.extend(columns),
+            None => cache.columns = Some(columns),
+        }
     }
 
-    let columns = needed.iter().map(|name| cache.columns[name].clone());
-    let df = DataFrame::new_infer_height(columns.collect())?;
-    replace_scan(node, df, plan);
+    let schema = Arc::new(file_info.schema.try_project(&needed)?);
+    let table = cache.columns.as_ref().unwrap().select(needed.iter());
+    replace_scan(node, StoredRows::Compressed(table), schema, plan);
     Ok(())
 }
 
 /// Reads whole columns with the settings of a scan.
 #[cfg(feature = "parquet")]
-fn read_columns(scan: Node, plan: &IRPlan, names: Vec<PlSmallStr>) -> PolarsResult<DataFrame> {
+fn read_columns(
+    scan: Node,
+    plan: &IRPlan,
+    names: Vec<PlSmallStr>,
+) -> PolarsResult<CompressedTable> {
     let mut ir = plan.lp_arena.get(scan).clone();
     let IR::Scan {
         file_info,
@@ -1020,16 +1206,25 @@ fn read_columns(scan: Node, plan: &IRPlan, names: Vec<PlSmallStr>) -> PolarsResu
     unified_scan_args.projection = Some(names.into());
     unified_scan_args.pre_slice = None;
 
+    let builder = Arc::new(Mutex::new(CompressedTableBuilder::default()));
+    let callback = {
+        let builder = builder.clone();
+        PlanCallback::new(move |df| {
+            builder.lock().unwrap().push(df);
+            Ok(false)
+        })
+    };
     let mut ir_arena = Arena::with_capacity(2);
     let input = ir_arena.add(ir);
-    let mut plan = IRPlan::new(input, ir_arena, Arena::new());
-    plan.ensure_root_node_is_sink();
-    run_in_memory_query(
-        plan.lp_top,
-        &mut plan.lp_arena,
-        &mut plan.expr_arena,
-        Engine::InMemory,
-        None,
-    )
-    .map(|result| result.unwrap_single())
+    let sink = ir_arena.add(IR::Sink {
+        input,
+        payload: SinkTypeIR::Callback(CallbackSinkType {
+            function: callback,
+            maintain_order: true,
+            chunk_size: NonZeroUsize::new(CompressedTable::BLOCK_ROWS),
+        }),
+    });
+    polars_stream::run_query(sink, &mut ir_arena, &mut Arena::new(), None)?;
+    let builder = std::mem::take(&mut *builder.lock().unwrap());
+    Ok(builder.finish())
 }

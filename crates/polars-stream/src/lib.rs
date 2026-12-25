@@ -1,4 +1,5 @@
 #![recursion_limit = "256"]
+pub mod compressed_table;
 mod dispatch;
 mod skeleton;
 
@@ -29,28 +30,29 @@ mod morsel;
 pub mod nodes;
 mod physical_plan;
 pub use physical_plan::{
-    NodeStyle, PhysNode, PhysNodeKey, PhysNodeKind, ZipBehavior, physical_plan_to_description,
+    NodeStyle, PhysNode, PhysNodeKey, PhysNodeKind, ZipBehavior, adds_floats,
+    physical_plan_to_description,
 };
 mod pipe;
 mod utils;
 
-// TODO: experiment with these.
+// Peregrine keeps these queues short: every morsel in them takes memory, for each pipeline.
 static DEFAULT_LINEARIZER_BUFFER_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("POLARS_DEFAULT_LINEARIZER_BUFFER_SIZE")
         .map(|x| x.parse().unwrap())
-        .unwrap_or(4)
+        .unwrap_or(1)
 });
 
 static DEFAULT_DISTRIBUTOR_BUFFER_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("POLARS_DEFAULT_DISTRIBUTOR_BUFFER_SIZE")
         .map(|x| x.parse().unwrap())
-        .unwrap_or(4)
+        .unwrap_or(1)
 });
 
 static DEFAULT_ZIP_HEAD_BUFFER_SIZE: LazyLock<usize> = LazyLock::new(|| {
     std::env::var("POLARS_DEFAULT_ZIP_HEAD_BUFFER_SIZE")
         .map(|x| x.parse().unwrap())
-        .unwrap_or(4)
+        .unwrap_or(1)
 });
 
 polars_utils::define_unique_column_name!("PHYS");
