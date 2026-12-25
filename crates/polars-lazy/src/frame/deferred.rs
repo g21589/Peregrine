@@ -492,7 +492,7 @@ impl LazyFrame {
 
     /// The input if the last operation computes columns.
     fn projection_input(&self) -> Option<LazyFrame> {
-        match &self.logical_plan {
+        match last_node(&self.logical_plan) {
             DslPlan::HStack { input, .. } | DslPlan::Select { input, .. } => {
                 Some(input.as_ref().clone().into())
             },
@@ -502,7 +502,7 @@ impl LazyFrame {
 
     /// Replaces the input of the operation that computes columns.
     fn with_projection_input(&self, new: LazyFrame) -> LazyFrame {
-        let mut plan = self.logical_plan.clone();
+        let mut plan = last_node(&self.logical_plan).clone();
         if let DslPlan::HStack { input, .. } | DslPlan::Select { input, .. } = &mut plan {
             *input = Arc::new(new.logical_plan);
         }
@@ -629,6 +629,13 @@ impl LazyFrame {
     /// stored result of that one. Then the other columns need not be computed at once. Returns
     /// `None` for all other plans.
     pub fn with_stored_input(&self) -> PolarsResult<Option<LazyFrame>> {
+        if let Some(plan) = self.with_derived_left_join(None)? {
+            return Ok(Some(plan));
+        }
+        #[cfg(feature = "asof_join")]
+        if let Some(plan) = self.with_stored_left_side()? {
+            return Ok(Some(plan));
+        }
         let Some(mut input) = self.projection_input() else {
             return Ok(None);
         };
@@ -788,6 +795,52 @@ impl LazyFrame {
         Ok(Some(new))
     }
 
+    /// If the last operation is a filter that compares rows with others, as in
+    /// `col("x") == col("x").max().over("y")`, finds the rows to keep and returns a filter that
+    /// reads these. Returns `None` for all other plans.
+    ///
+    /// The engine would hold all columns until it knows which rows to keep.
+    pub fn with_computed_predicate(&self) -> PolarsResult<Option<LazyFrame>> {
+        if !matches!(self.logical_plan, DslPlan::Filter { .. }) {
+            return Ok(None);
+        }
+        let Some(operation) = self.last_operation()? else {
+            return Ok(None);
+        };
+        let [predicate] = operation.exprs.as_slice() else {
+            return Ok(None);
+        };
+        if is_elementwise_rec(predicate.node(), &operation.arena)
+            || !is_length_preserving_ae(predicate.node(), &operation.arena)
+        {
+            return Ok(None);
+        }
+        let Some(predicate) = to_valid_expr(predicate.node(), &operation.arena) else {
+            return Ok(None);
+        };
+
+        let mut input = operation.input;
+        let Some(Deferral {
+            height,
+            can_defer: true,
+            computed_columns,
+        }) = input.deferral()?
+        else {
+            return Ok(None);
+        };
+        let columns: Vec<_> = input.collect_schema()?.iter_names_cloned().collect();
+        if computed_columns.is_none_or(|c| !c.is_empty()) {
+            input = input.into_derived(height)?;
+        }
+        let name = super::distinct_rows::unique_column_name();
+        let input = (input.with_column(predicate.alias(name.clone())))
+            .store_computed_columns(vec![name.clone()])?;
+        let rows = input.filter(col(name));
+        Ok(Some(
+            rows.select(columns.into_iter().map(col).collect::<Vec<_>>()),
+        ))
+    }
+
     /// The last operation if it evaluates expressions on all rows.
     fn last_operation(&self) -> PolarsResult<Option<Operation>> {
         use DslPlan::{Filter, HStack, Select};
@@ -858,13 +911,20 @@ impl LazyFrame {
         };
         for (name, stored) in &columns {
             match stored {
-                Some(Stored::InFile(file_name)) => {
+                Some(Stored::InFile(files, file_name)) => {
                     from_source.push(col(file_name.clone()).alias(name.clone()));
-                    source = self
-                        .logical_plan
-                        .into_iter()
-                        .find(|p| is_pinned_file(p))
-                        .cloned();
+                    // A join reads other files too.
+                    let cache = files.file_cache();
+                    let mut plans = self.logical_plan.into_iter();
+                    let scan = plans.find(|p| {
+                        matches!(p, DslPlan::Scan { sources, .. } if cache.is_some_and(|cache| {
+                            (sources.file_cache()).is_some_and(|other| Arc::ptr_eq(cache, other))
+                        }))
+                    });
+                    polars_ensure!(
+                        scan.is_some(), InvalidOperation: "the plan does not read these files",
+                    );
+                    source = scan.cloned();
                 },
                 Some(Stored::InDerived(scan, derived_name)) => {
                     let derived: &DerivedFrame = scan.as_any().downcast_ref().unwrap();
@@ -956,14 +1016,176 @@ impl LazyFrame {
     }
 
     /// Returns a plan that reads the result of this one, see [`DerivedFrame`].
+    ///
+    /// If a left join keeps each row of its left side once, only computes the other columns.
     pub fn into_derived(mut self, height: Option<usize>) -> PolarsResult<LazyFrame> {
         let schema = self.collect_schema()?;
-        let contents = DerivedColumns {
+        let mut contents = DerivedColumns {
             height,
             ..Default::default()
         };
+        if let Some((mut left, left_height)) = self.left_side_to_keep()?
+            && height.is_none_or(|height| height == left_height)
+        {
+            let n_left = left.collect_schema()?.len();
+            let new = schema.iter_names_cloned().skip(n_left).map(col);
+            let new = self.clone().select(new.collect::<Vec<_>>());
+            let new = new.collect_compressed(None)?;
+            if new.height() == left_height {
+                // Every row of the left side is there at least once.
+                let all = DslPlan::HConcat {
+                    inputs: vec![left.logical_plan, new.into_lazy()?.logical_plan],
+                    options: HConcatOptions {
+                        strict: true,
+                        ..Default::default()
+                    },
+                };
+                return Ok(all.into());
+            }
+            contents.insert(new)?;
+        } else if let Some(plan) = self.with_derived_left_join(height)? {
+            let computed = plan.deferral()?.and_then(|d| d.computed_columns);
+            let computed_width = |computed: &Vec<PlSmallStr>| -> f64 {
+                let dtypes = computed.iter().filter_map(|name| schema.get(name));
+                dtypes.map(width).sum()
+            };
+            let total_width: f64 = schema.iter_values().map(width).sum();
+            match computed {
+                Some(computed) if computed.is_empty() => return Ok(plan),
+                Some(computed) if computed_width(&computed) <= total_width / 2.0 => {
+                    return plan.store_computed_columns(computed);
+                },
+                _ => self = plan,
+            }
+        }
         let derived = DerivedFrame::new(self.logical_plan, schema.clone(), contents);
         scan_derived(Arc::new(derived), schema)
+    }
+
+    /// If this is an asof join, returns the join with the stored result of its left side. The join
+    /// keeps the rows of that side, so then only the other columns have to be computed. Returns
+    /// `None` for other plans, and if the left side is stored already.
+    #[cfg(feature = "asof_join")]
+    fn with_stored_left_side(&self) -> PolarsResult<Option<LazyFrame>> {
+        let mut new = last_node(&self.logical_plan).clone();
+        let DslPlan::Join { input_left, .. } = &mut new else {
+            return Ok(None);
+        };
+        let plan = self.deferred_ir()?;
+        let IR::Join { options, .. } = plan.lp_arena.get(plan.lp_top) else {
+            return Ok(None);
+        };
+        if !matches!(options.options, JoinTypeOptionsIR::AsOf { .. }) {
+            return Ok(None);
+        }
+        let left: LazyFrame = input_left.as_ref().clone().into();
+        let Some(Deferral {
+            can_defer: true,
+            computed_columns: None,
+            ..
+        }) = left.deferral()?
+        else {
+            return Ok(None);
+        };
+        *input_left = Arc::new(left.collect_compressed(None)?.into_lazy()?.logical_plan);
+        Ok(Some(new.into()))
+    }
+
+    /// Replaces a left join by a plan that reads its result, see [`Self::into_derived`], if all that
+    /// follows it computes or selects columns, as in `update()`.
+    fn with_derived_left_join(&self, height: Option<usize>) -> PolarsResult<Option<LazyFrame>> {
+        let Some(input) = self.projection_input() else {
+            return Ok(None);
+        };
+        let plan = self.deferred_ir()?;
+        let operation = plan.lp_arena.get(plan.lp_top);
+        let keeps_rows = match operation {
+            IR::HStack { .. } | IR::SimpleProjection { .. } => true,
+            IR::Select { expr, .. } => {
+                (expr.iter()).all(|e| is_length_preserving_ae(e.node(), &plan.expr_arena))
+            },
+            _ => false,
+        };
+        if !keeps_rows {
+            return Ok(None);
+        }
+        let input = if let Some((mut left, _)) = input.left_side_to_keep()? {
+            // This would compute all columns from the right side.
+            let left_schema = left.collect_schema()?;
+            let schema = input.clone().collect_schema()?;
+            let new = || schema.iter().skip(left_schema.len());
+            let is_needed = |name: &PlSmallStr| match operation {
+                IR::SimpleProjection { columns, .. } => columns.contains(name),
+                IR::Select { expr, .. } => (expr.iter())
+                    .flat_map(|e| aexpr_to_leaf_names_iter(e.node(), &plan.expr_arena))
+                    .any(|needed| needed == name),
+                _ => true,
+            };
+            let needed = new().filter(|(name, _)| is_needed(name));
+            let needed_width: f64 = needed.map(|(_, dtype)| width(dtype)).sum();
+            let new_width: f64 = new().map(|(_, dtype)| width(dtype)).sum();
+            if needed_width < new_width / 2.0 {
+                return Ok(None);
+            }
+            input.into_derived(height)?
+        } else {
+            match input.with_derived_left_join(height)? {
+                Some(input) => input,
+                None => return Ok(None),
+            }
+        };
+        Ok(Some(self.with_projection_input(input)))
+    }
+
+    /// If this is a left join in the order of its left side, returns a plan that reads that side,
+    /// and its height. Returns `None` if the join adds no columns, or if these are more than half
+    /// of the result.
+    fn left_side_to_keep(&self) -> PolarsResult<Option<(LazyFrame, usize)>> {
+        use polars_defs::join::{JoinType, MaintainOrderJoin};
+
+        let DslPlan::Join { input_left, .. } = last_node(&self.logical_plan) else {
+            return Ok(None);
+        };
+        let plan = self.deferred_ir()?;
+        let IR::Join {
+            schema, options, ..
+        } = plan.lp_arena.get(plan.lp_top)
+        else {
+            return Ok(None);
+        };
+        let args = &options.args;
+        let keeps_order = matches!(
+            args.maintain_order,
+            MaintainOrderJoin::Left | MaintainOrderJoin::LeftRight
+        );
+        if args.how != JoinType::Left || !keeps_order {
+            return Ok(None);
+        }
+
+        let mut left: LazyFrame = input_left.as_ref().clone().into();
+        let Some(Deferral {
+            height: Some(height),
+            can_defer: true,
+            computed_columns: Some(computed),
+        }) = left.deferral()?
+        else {
+            return Ok(None);
+        };
+        let left_schema = left.collect_schema()?;
+        let left_width: f64 = left_schema.iter_values().map(width).sum();
+        let new_width: f64 = (schema.iter_values().skip(left_schema.len()))
+            .map(width)
+            .sum();
+        if schema.len() == left_schema.len()
+            || new_width > left_width
+            || !schema.iter().zip(left_schema.iter()).all(|(a, b)| a == b)
+        {
+            return Ok(None);
+        }
+        if !computed.is_empty() {
+            left = left.into_derived(Some(height))?;
+        }
+        Ok(Some((left, height)))
     }
 
     /// Divides a column of the result of this plan into the same chunks as in Polars, if these are
@@ -1150,6 +1372,20 @@ impl LazyFrame {
             .with_optimizations(deferred_opt_flags(false))
             .to_alp()
     }
+}
+
+/// The last operation of a plan. A plan whose schema was asked for has a node on top that holds
+/// its conversion.
+fn last_node(plan: &DslPlan) -> &DslPlan {
+    match plan {
+        DslPlan::IR { dsl, .. } => last_node(dsl),
+        plan => plan,
+    }
+}
+
+/// The bytes that a value takes, without data of variable size.
+fn width(dtype: &DataType) -> f64 {
+    dtype.byte_width().unwrap_or(16.0)
 }
 
 /// Returns `None` if a part of the expression only has a form for the engine.
@@ -1540,8 +1776,8 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
 
 #[derive(Clone)]
 enum Stored {
-    /// The name in the pinned files.
-    InFile(PlSmallStr),
+    /// The pinned files, and the name there.
+    InFile(ScanSources, PlSmallStr),
     /// The [`DerivedFrame`], and the name there.
     InDerived(Arc<dyn AnonymousScan>, PlSmallStr),
     InMemory(Column),
@@ -1556,6 +1792,7 @@ fn stored_columns(
 ) -> Option<PlIndexMap<PlSmallStr, Option<Stored>>> {
     match ir.get(node) {
         IR::Scan {
+            sources,
             file_info,
             scan_type,
             ..
@@ -1568,7 +1805,7 @@ fn stored_columns(
                     FileScanIR::Anonymous { function, .. } => {
                         Stored::InDerived(function.clone(), name.clone())
                     },
-                    _ => Stored::InFile(name.clone()),
+                    _ => Stored::InFile(sources.clone(), name.clone()),
                 };
                 (name, Some(stored))
             });
@@ -1619,6 +1856,22 @@ fn stored_columns(
             let mut stored = PlIndexMap::from_iter([(name.clone(), None)]);
             stored.extend(stored_columns(*input, ir, exprs)?);
             Some(stored)
+        },
+        #[cfg(feature = "asof_join")]
+        IR::Join {
+            input_left,
+            schema,
+            options,
+            ..
+        } if matches!(options.options, JoinTypeOptionsIR::AsOf { .. })
+            && options.args.slice.is_none() =>
+        {
+            // This keeps each row of the left side once.
+            let mut stored = stored_columns(*input_left, ir, exprs)?;
+            let mut names = schema.iter_names();
+            let keeps_columns = stored.keys().all(|name| names.next() == Some(name));
+            stored.extend(names.map(|name| (name.clone(), None)));
+            keeps_columns.then_some(stored)
         },
         IR::HConcat { inputs, .. } => {
             // Other than our own plans, this can combine two files or extend columns by nulls.

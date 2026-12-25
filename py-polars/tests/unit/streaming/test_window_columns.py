@@ -1,4 +1,4 @@
-"""Scalar windows keep what they output and reduce the rest as it arrives."""
+"""Windows only keep the columns that they output or still read."""
 
 from __future__ import annotations
 
@@ -79,14 +79,58 @@ def test_output_columns(
     )
 
 
+# The rows can be evaluated in any order, or only in that of the input.
+ROW_WINDOWS = {
+    True: {"a": c.x.rank("min"), "b": c.y.rank("dense")},
+    False: {"a": c.x.cum_sum(), "b": c.y.shift(1), "d": c.x.rank("ordinal")},
+}
+
+
+@pytest.mark.parametrize("budget", [None, "0"])
+@pytest.mark.parametrize("maintain_order", [True, False])
+@pytest.mark.parametrize("any_order", [True, False])
+@pytest.mark.parametrize(
+    "columns", [[], ["id"], ["x"], ["key"], ["x", "y", "key"], ["text", "id", "x"]]
+)
+@pytest.mark.parametrize("key", ["few", "many", ["few", "text"]])
+def test_output_columns_of_row_windows(
+    df: pl.DataFrame,
+    key: Any,
+    columns: list[str],
+    any_order: bool,
+    maintain_order: bool,
+    budget: str | None,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "5000")
+    # Partitions the rows as they arrive, if they can be evaluated in any order.
+    plmonkeypatch.setenv("POLARS_WINDOW_MAX_WHOLE_BYTES", "1000000")
+    if budget is not None:
+        plmonkeypatch.setenv("POLARS_OOC_MEMORY_BUDGET_MB", budget)
+    if "key" in columns:
+        keys = [key] if isinstance(key, str) else key
+        columns = [name for name in columns if name != "key"] + keys
+    windows = {name: e.over(key) for name, e in ROW_WINDOWS[any_order].items()}
+    q = df.lazy().select(*columns, **windows)
+    if not maintain_order:
+        q = q.sort(pl.all())
+    plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
+    assert plan is not None
+    options = f"{maintain_order=}, ordered_eval={not any_order}"
+    assert f"window[{options}]".replace("=", ": ").lower() in plan
+    assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
+
+
 @pytest.mark.parametrize("key", ["few", "many"])
 def test_some_windows_are_dropped(df: pl.DataFrame, key: str) -> None:
     q = df.lazy().with_columns(a=c.x.sum().over(key), b=c.x.max().over(key))
-    for select in [c.b, c.a + c.id, pl.lit(1).alias("one")]:
-        assert_frame_equal(
-            q.select("id", select).collect(engine="streaming"),
-            q.select("id", select).collect(engine="in-memory"),
-        )
+    row_windows = q.with_columns(a=c.x.cum_sum().over(key), b=c.x.shift().over(key))
+    for windows in [q, row_windows]:
+        for select in [c.b, c.a + c.id, pl.lit(1).alias("one")]:
+            assert_frame_equal(
+                windows.select("id", select).collect(engine="streaming"),
+                windows.select("id", select).collect(engine="in-memory"),
+            )
     q = q.with_columns(d=c.a - c.b).filter(c.d > 10)
     assert_frame_equal(q.collect(engine="streaming"), q.collect(engine="in-memory"))
 

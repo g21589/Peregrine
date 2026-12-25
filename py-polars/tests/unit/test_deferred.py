@@ -217,6 +217,19 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.filter(pl.col("a") >= pl.col("a").max(), pl.col("b") > 1),
     lambda df: df.filter(pl.col("a").max() > 3),
     lambda df: df.filter(pl.col("a") > pl.col("a").mean().over("b")),
+    lambda df: df.filter(pl.col("a") == pl.col("a").max().over("c")).head(3),
+    lambda df: df.filter(pl.col("a").shift(1).over("b") > 9, pl.col("d") < 3),
+    lambda df: df.filter(pl.col("d").rank("dense").over("b") == 2, d=1.0),
+    lambda df: df.filter(pl.col("d").rank("ordinal") <= 20).sort("a"),
+    lambda df: df.filter(pl.len().over("c") > 2).join(df, on="a", how="semi"),
+    lambda df: df.filter(pl.col("a") % 3 == 0).filter(
+        pl.col("d").cum_max().over("c") == pl.col("d")
+    ),
+    lambda df: (
+        df.group_by("b", maintain_order=True)
+        .agg("d")
+        .filter(pl.col("b") == pl.col("b").sort())
+    ),
     lambda df: df.filter(pl.col("a") > pl.col("a").max() / 2 - pl.len() / 7),
     lambda df: df.select(pl.col("a").approx_quantile(pl.col("d").mean() / 1000)),
     # Polars does not always add up the parts of `std` in the same order.
@@ -268,6 +281,20 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.join(df.head(20), on="b", how="inner"),
     lambda df: df.head(20).join(df, on="b", how="inner"),
     lambda df: df.join(df.select("a", x="d"), on="a", how="left"),
+    lambda df: df.join(df.filter(pl.col("b") > 4), on="a", how="left"),
+    lambda df: df.join(df.group_by("b").agg(x=pl.len()), on="b", how="left").filter(
+        pl.col("x") > pl.col("a").min()
+    ),
+    lambda df: df.join(
+        df.select(x="a", y="d", z="c")[::2], left_on="a", right_on="x", how="left"
+    ).with_columns(y=pl.col("y").rank(), b=pl.col("b") + 1),
+    lambda df: df.join(
+        df.select("b", x="d").head(30), on="b", how="left", coalesce=False
+    ).with_columns(y=pl.col("x").rank()),
+    lambda df: df.join(df.head(7), on=["a", "c"], how="left", nulls_equal=True)[1:],
+    lambda df: df.update(df.select("a", d=pl.col("d") + 1).head(40), on="a"),
+    lambda df: df.update(df.select("b", d=pl.col("d") + 1).head(3), on="b"),
+    lambda df: df.update(df.select("a", "c").head(40), on="a", include_nulls=True),
     lambda df: df.join(df, how="cross", on=None).height,
     lambda df: df.head(30).join(df.head(20), how="cross"),
     # Operations that take rows, columns or groups out of a DataFrame.
@@ -390,7 +417,20 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.rolling("b", period="2i").agg(pl.col("a").sum()),
     lambda df: df.upsample("a", every="1i"),
     lambda df: df.join_asof(df.select("a", x="d").head(50), on="a"),
+    lambda df: df.sort("d", "a").join_asof(
+        df.select("d", "b", x="a")[5::3], on="d", by="b", strategy="nearest"
+    ),
+    lambda df: df.with_columns(x=pl.col("a").cum_sum()).join_asof(
+        df.select("a", x="d"), on="a", tolerance=3
+    ),
     lambda df: df.with_columns(x=pl.col("a").cum_sum().over("b")),
+    lambda df: df.with_columns(x=pl.col("a").cum_sum().over("c"), b="a"),
+    lambda df: df.with_columns(
+        x=pl.col("a").shift(1).over("c", order_by="d"), y=pl.col("d").rank().over("b")
+    ),
+    lambda df: df.select("c", x=pl.col("c").shift(1).over("b"), y=pl.col("a").diff()),
+    lambda df: df.select(pl.col("a").rank().over("c") + pl.col("a"), "d"),
+    lambda df: df.select(pl.col("d").rolling_mean(2).over("b", "c")).sum(),
     # User functions get whole columns.
     lambda df: df.select(pl.col("a").map_batches(lambda s: s.head(1))),
     lambda df: df.with_columns(pl.col("a").map_batches(lambda s: s.head(1))),
@@ -439,6 +479,9 @@ def assert_same(actual: Any, expected: Any) -> None:
         lambda df: df.with_columns(b=pl.col("a").shift(1).over("b")),
         lambda df: df.filter(pl.col("d") > 1),
         lambda df: df.sort("c", "d"),
+        lambda df: df.with_columns(e="a").join(
+            pl.DataFrame({"e": range(500), "x": range(500)}), on="e", how="left"
+        ),
         lambda df: df.join(
             pl.DataFrame({"b": [3, 4, 3]}), on="b", how="semi", maintain_order="left"
         ),
@@ -680,6 +723,65 @@ def test_join_order(
     expected = df.join(other, on="b", how=how)
     joined = left.join(right, on="b", how=how)
     assert is_deferred(joined)
+    assert_frame_equal(joined, expected)
+
+
+@pytest.mark.parametrize(
+    "join",
+    [
+        lambda df, other: df.join(other, on="a", how="left"),
+        # Some rows appear twice.
+        lambda df, other: df.join(other, left_on="b", right_on="x", how="left"),
+        lambda df, other: other.join(df, on="a", how="left").with_columns(y="d"),
+        lambda df, other: df.join(other, on="a", how="left").join(
+            other, left_on="d", right_on="y", how="left"
+        ),
+        lambda df, other: df.update(other.rename({"y": "d"}), on="a"),
+        # Polars returns the rows of a full join in any order.
+        lambda df, other: df.update(other.rename({"y": "d"}), on="a", how="full").sort(
+            "a", "b"
+        ),
+        lambda df, other: df.update(other.rename({"y": "d"})),
+        lambda df, other: df.join_asof(other, on="a"),
+        lambda df, other: other.join_asof(df, on="a", strategy="nearest"),
+        lambda df, other: df.sort("d", "a", descending=[True, False])[::-1].join_asof(
+            other, left_on="d", right_on="y", strategy="forward"
+        ),
+        lambda df, other: df.filter(pl.col("b") > 2).join_asof(
+            other, on="a", by_left="b", by_right="x", coalesce=False
+        ),
+    ],
+)
+@pytest.mark.parametrize("n_deferred", [1, 2])
+def test_joins_that_keep_the_left_side(
+    path: Path,
+    tmp_path: Path,
+    df: pl.DataFrame,
+    join: Callable[[pl.DataFrame, pl.DataFrame], pl.DataFrame],
+    n_deferred: int,
+) -> None:
+    n = 3 * N
+    other = pl.DataFrame(
+        {"a": np.arange(n)[::3], "x": np.arange(n // 3) % 8, "y": np.arange(n // 3)}
+    )
+    other = other.with_columns(pl.col("y").cast(pl.Float64))
+    other.write_parquet(tmp_path / "other.parquet")
+    expected = join(df, other)
+
+    def read() -> tuple[pl.DataFrame, pl.DataFrame]:
+        right = pl.read_parquet(tmp_path / "other.parquet") if n_deferred > 1 else other
+        return pl.read_parquet(path), right
+
+    assert_frame_equal(join(*read()), expected)
+    # Now the result is used several times.
+    joined = join(*read())
+    for _ in range(3):
+        assert_frame_equal(joined.head(5), expected.head(5))
+        assert_frame_equal(joined.select(pl.last()), expected.select(pl.last()))
+        assert_frame_equal(
+            joined.with_columns(z=pl.col("a").rank()),
+            expected.with_columns(z=pl.col("a").rank()),
+        )
     assert_frame_equal(joined, expected)
 
 

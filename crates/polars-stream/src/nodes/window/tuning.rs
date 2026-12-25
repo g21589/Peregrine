@@ -24,7 +24,7 @@ fn env_var<T: FromStr>(name: &str) -> Option<T> {
 }
 
 fn budget() -> usize {
-    let budget = polars_config::config().ooc_memory_budget_bytes();
+    let budget = polars_ooc::memory_manager().query_budget();
     usize::try_from(budget)
         .unwrap_or(usize::MAX)
         .max(MIN_SIZING_BUDGET)

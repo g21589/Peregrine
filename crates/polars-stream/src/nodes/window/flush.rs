@@ -14,13 +14,21 @@ use polars_utils::IdxSize;
 use rayon::prelude::*;
 use tokio::sync::Notify;
 
+use super::WindowParams;
 use super::evaluate::{PartitionEval, ROW_ID};
 use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::pipe::PortSender;
 
+/// The columns of an input morsel that are stored until it is output.
+pub struct KeptMorsel {
+    pub height: usize,
+    /// `None` if only window columns are output.
+    pub sf: Option<SpillFrame>,
+}
+
 /// Consecutive input morsels and the window rows of their input rows.
 pub struct OutputRange {
-    pub morsels: Vec<SpillFrame>,
+    pub morsels: Vec<KeptMorsel>,
     /// The input row of the first row of `morsels`.
     pub first_row: IdxSize,
     pub num_rows: usize,
@@ -89,6 +97,7 @@ enum Step<'a> {
 /// execution phase emits a prefix of the output. A task with nothing to emit prepares a unit
 /// ahead, up to `max_ahead_bytes` of units prepared or being prepared, and at least one.
 pub struct FlushState {
+    params: Arc<WindowParams>,
     inner: Mutex<FlushInner>,
     notify: Notify,
     max_ahead_bytes: usize,
@@ -98,11 +107,13 @@ pub struct FlushState {
 
 impl FlushState {
     pub fn new(
+        params: Arc<WindowParams>,
         units: Vec<OutputUnit>,
         max_ahead_bytes: usize,
         spill_ctxs: (LeastRecentSpillContext, MostRecentSpillContext),
     ) -> Self {
         Self {
+            params,
             inner: Mutex::new(FlushInner {
                 pending: units.into(),
                 next_pending: 0,
@@ -226,7 +237,7 @@ impl FlushState {
                         },
                         Step::Prepare(unit, idx) => {
                             let bytes = unit.bytes();
-                            let prepared = prepare(unit).await;
+                            let prepared = prepare(unit, &self.params).await;
                             self.finish_prepare(idx, bytes, prepared)?;
                         },
                         Step::Wait(notified) => notified.await,
@@ -255,7 +266,10 @@ fn into_morsels(df: DataFrame) -> VecDeque<DataFrame> {
 
 /// Loads a unit and returns its output morsels, and for an evaluated unit the size of the
 /// output.
-async fn prepare(unit: OutputUnit) -> PolarsResult<(VecDeque<DataFrame>, Option<usize>)> {
+async fn prepare(
+    unit: OutputUnit,
+    params: &WindowParams,
+) -> PolarsResult<(VecDeque<DataFrame>, Option<usize>)> {
     let range = match unit {
         OutputUnit::Range(range) => range,
         OutputUnit::Frame(sf, _) => return Ok((into_morsels(sf.into_df().await), None)),
@@ -296,17 +310,19 @@ async fn prepare(unit: OutputUnit) -> PolarsResult<(VecDeque<DataFrame>, Option<
 
     let mut out = VecDeque::with_capacity(range.morsels.len());
     let mut offset = 0;
-    for sf in range.morsels {
-        let mut df = sf.into_df().await;
-        let height = df.height();
+    for KeptMorsel { height, sf } in range.morsels {
         if height == 0 {
             continue;
         }
-        let columns = windows.slice((offset, height)).into_columns();
-        // SAFETY: the window columns have the height of the morsel and new names.
-        unsafe { df.hstack_mut_unchecked(&columns) };
+        let mut df = windows.slice((offset, height));
+        if let Some(sf) = sf {
+            let columns = df.into_columns();
+            df = sf.into_df().await;
+            // SAFETY: the window columns have the height of the morsel and new names.
+            unsafe { df.hstack_mut_unchecked(&columns) };
+        }
         offset += height;
-        out.push_back(df);
+        out.push_back(params.drop_read_columns(df));
     }
     Ok((out, None))
 }

@@ -46,17 +46,22 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   values. Only rows with the same hash are then compared, and `unique` reads the rows that stay
   when they are needed.
 - `df.filter(pl.col("price") > pl.col("price").mean())` first computes the mean, and then looks at
-  a few rows at a time. This works for all aggregations of whole columns.
+  a few rows at a time. This works for all aggregations of whole columns. A filter such as
+  `df.filter(pl.col("day") == pl.col("day").max().over("user"))` first finds the rows to keep,
+  one bit each, and reads them when they are needed.
+- A left join, `update` and `join_asof` leave the columns of the first table where they are, and
+  store only the new ones, if none of its rows appears more than once in the result.
 - A pivot first aggregates the rows of each cell, and then moves the few values into columns.
 - Values that need a whole column, such as a median or the number of unique values, are computed
   one column at a time. `describe()` does this too.
 - Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
-  that are needed next. Group-bys, joins and window functions compress what they hold once a
-  query uses more than 500 MB.
+  that are needed next. Joins compress what they hold once a query uses more than 500 MB, and
+  group-bys and window functions already from 300 MB on.
 - Aggregations that need all values of a group, such as a median, split the rows into parts by
   key, hold the parts compressed, and aggregate a few of them at a time.
 - Window functions that give one value per group, such as `mean().over()`, aggregate the rows
   as they arrive and keep only the columns of the result, and with many groups those of the keys.
+  Others, such as `cum_sum().over()`, drop the columns they read once these are divided by group.
   Joins read the smaller table first, also if the result has the order of its rows. Tables with
   many columns are processed in smaller pieces.
 - Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
