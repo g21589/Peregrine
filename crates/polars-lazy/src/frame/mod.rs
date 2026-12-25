@@ -3,6 +3,8 @@
 mod python;
 
 mod cached_arenas;
+#[cfg(feature = "streaming")]
+mod deferred;
 mod err;
 #[cfg(not(target_arch = "wasm32"))]
 mod exitable;
@@ -14,6 +16,8 @@ use std::sync::{Arc, Mutex};
 pub use anonymous_scan::*;
 #[cfg(feature = "csv")]
 pub use csv::*;
+#[cfg(feature = "streaming")]
+pub use deferred::Deferral;
 #[cfg(not(target_arch = "wasm32"))]
 pub use exitable::*;
 pub use file_list_reader::*;
@@ -551,14 +555,23 @@ impl LazyFrame {
         scratch: &mut Vec<Node>,
     ) -> PolarsResult<Node> {
         let mut opt_flags = self.opt_state;
+        #[cfg(feature = "streaming")]
+        let is_deferred = deferred::is_deferred(opt_flags);
+        #[cfg(not(feature = "streaming"))]
+        let is_deferred = false;
         // Unset CSE
         // This can be turned on again during ir-conversion.
         #[allow(clippy::eq_op)]
         #[cfg(feature = "cse")]
-        if opt_flags.contains(OptFlags::EAGER) {
+        if opt_flags.contains(OptFlags::EAGER) && !is_deferred {
             opt_flags &= !(OptFlags::COMM_SUBEXPR_ELIM | OptFlags::COMM_SUBEXPR_ELIM);
         }
         let root = to_alp(self.logical_plan, expr_arena, ir_arena, &mut opt_flags)?;
+        #[cfg(feature = "streaming")]
+        if is_deferred {
+            opt_flags -= OptFlags::EAGER;
+            deferred::make_sorts_stable(root, opt_flags, ir_arena);
+        }
 
         let lp_top = optimize(
             root,
@@ -640,6 +653,14 @@ impl LazyFrame {
     ///
     /// The query is optimized prior to execution.
     pub fn collect_with_engine(mut self, engine: Engine) -> PolarsResult<QueryResult> {
+        #[cfg(feature = "streaming")]
+        let engine = match deferred::engine_for(&self)? {
+            Some((engine, flags)) => {
+                self.opt_state = flags;
+                engine
+            },
+            None => engine,
+        };
         let engine = match engine {
             Engine::Streaming => Engine::Streaming,
             _ if std::env::var("POLARS_FORCE_STREAMING").as_deref() == Ok("1") => Engine::Streaming,
@@ -686,6 +707,14 @@ impl LazyFrame {
             }
         })?;
         ir_plan.ensure_root_node_is_sink();
+        #[cfg(feature = "streaming")]
+        if engine != Engine::Gpu {
+            deferred::use_stored_columns(&mut ir_plan).inspect_err(|err| {
+                if let Some(o) = observer.as_ref() {
+                    o.on_query_failed(err)
+                }
+            })?;
+        }
 
         match engine {
             Engine::Streaming => feature_gated!("streaming", {

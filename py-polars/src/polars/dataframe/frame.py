@@ -29,6 +29,7 @@ from typing import (
 )
 
 import polars._reexport as pl
+from polars import _deferred
 from polars import functions as F
 from polars._dependencies import (
     _ALTAIR_AVAILABLE,
@@ -141,6 +142,7 @@ if TYPE_CHECKING:
     from xlsxwriter.worksheet import Worksheet
 
     from polars import DataType, Expr, LazyFrame, Series
+    from polars._deferred import Deferred
     from polars._typing import (
         Alignment,
         ArrowSchemaExportable,
@@ -375,6 +377,8 @@ class DataFrame:
 
     _df: PyDataFrame
     _accessors: ClassVar[set[str]] = {"plot", "style"}
+    # Set while the contents are not in memory. `_df` is not set then, and reads them.
+    _deferred: Deferred | None = None
 
     def __init__(
         self,
@@ -843,6 +847,8 @@ class DataFrame:
         >>> df.shape
         (5, 1)
         """
+        if (deferred := self._deferred) is not None:
+            return deferred.height, len(deferred.schema)
         return self._df.shape()
 
     @property
@@ -860,6 +866,8 @@ class DataFrame:
         >>> df.height
         5
         """
+        if (deferred := self._deferred) is not None:
+            return deferred.height
         return self._df.height()
 
     @property
@@ -882,6 +890,8 @@ class DataFrame:
         >>> df.width
         2
         """
+        if (deferred := self._deferred) is not None:
+            return len(deferred.schema)
         return self._df.width()
 
     @property
@@ -921,6 +931,8 @@ class DataFrame:
         │ 3     ┆ 8      ┆ c      │
         └───────┴────────┴────────┘
         """
+        if (deferred := self._deferred) is not None:
+            return deferred.schema.names()
         return self._df.columns()
 
     @columns.setter
@@ -975,6 +987,8 @@ class DataFrame:
         │ 3   ┆ 8.0 ┆ c   │
         └─────┴─────┴─────┘
         """
+        if (deferred := self._deferred) is not None:
+            return deferred.schema.dtypes()
         return self._df.dtypes()
 
     @property
@@ -1113,7 +1127,7 @@ class DataFrame:
             raise ValueError(msg)
 
         return (
-            self.lazy()
+            self._lazy()
             ._height_preserving_select(lambda expr: compare(expr, other))
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -1227,6 +1241,8 @@ class DataFrame:
         return self._from_pydf(self._df.rem(other._s))
 
     def __str__(self) -> str:
+        if (deferred := self._deferred) is not None:
+            return deferred.as_str()
         return self._df.as_str()
 
     def __repr__(self) -> str:
@@ -1523,7 +1539,7 @@ class DataFrame:
             columns = []
             for i, name in enumerate(key):
                 columns.append(pl.Series(name, value[:, i]))
-            self._df = self.with_columns(columns)._df
+            self._replace_contents(self.with_columns(columns))
 
         # df[a, b]
         elif isinstance(key, tuple):
@@ -1603,12 +1619,17 @@ class DataFrame:
         if max_rows < 0:
             max_rows = self.height
 
+        df = None
+        if (deferred := self._deferred) is not None:
+            df = deferred.preview(max_rows)
+
         return "".join(
             NotebookFormatter(
-                self,
+                self if df is None else df,
                 max_cols=max_cols,
                 max_rows=max_rows,
                 from_series=_from_series,
+                height=self.height,
             ).render()
         )
 
@@ -2774,6 +2795,12 @@ class DataFrame:
                 8
         ]
         """
+        if (
+            self._deferred is not None
+            and isinstance(index, int)
+            and -self.width <= index < self.width
+        ):
+            return self._deferred.column(self.columns[index])
         return wrap_s(self._df.to_series(index))
 
     def to_init_repr(self, n: int = 1000) -> str:
@@ -3056,7 +3083,7 @@ class DataFrame:
         from polars.lazyframe.engine_config import _eager_engine
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        self.lazy().sink_ndjson(
+        self._lazy().sink_ndjson(
             target,
             compression=compression,
             compression_level=compression_level,
@@ -3298,7 +3325,7 @@ class DataFrame:
         from polars.lazyframe.engine_config import _eager_engine
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        self.lazy().sink_csv(
+        self._lazy().sink_csv(
             target,
             include_bom=include_bom,
             compression=compression,
@@ -4112,7 +4139,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         with contextlib.suppress(UnstableWarning):
-            self.lazy().sink_ipc(
+            self._lazy().sink_ipc(
                 target,
                 compression=compression,
                 compat_level=compat_level,
@@ -4465,7 +4492,7 @@ class DataFrame:
 
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        self.lazy().sink_parquet(
+        self._lazy().sink_parquet(
             target,
             compression=compression,
             compression_level=compression_level,
@@ -5152,7 +5179,7 @@ class DataFrame:
                 schema=self.schema,
             )
         ) is not None:
-            _write_native(sink_state, self.lazy())
+            _write_native(sink_state, self._lazy())
             if isinstance(target, DeltaTable):
                 # `write_deltalake` also leaves the table object at the new version.
                 target.update_incremental()
@@ -5376,7 +5403,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy().reverse()._collect_eager(optimizations=QueryOptFlags._eager())
+            self._lazy().reverse()._collect_eager(optimizations=QueryOptFlags._eager())
         )
 
     def rename(
@@ -5430,7 +5457,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .rename(mapping, strict=strict)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -5501,7 +5528,7 @@ class DataFrame:
             if isinstance(column, pl.Expr):
                 cols = self.columns
                 cols.insert(index, column)  # type: ignore[arg-type]
-                self._df = self.select(cols)._df
+                self._replace_contents(self.select(cols))
             else:
                 msg = f"column must be a Series or Expr, got {column!r} (type={qualified_type_name(column)})"
                 raise TypeError(msg)
@@ -5676,7 +5703,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .filter(*predicates, **constraints)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -5823,7 +5850,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .remove(*predicates, **constraints)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -6156,6 +6183,8 @@ class DataFrame:
         >>> df.get_column_index("sandwich")  # doctest: +SKIP
         ColumnNotFoundError: sandwich
         """
+        if self._deferred is not None and name in self.columns:
+            return self.columns.index(name)
         return self._df.get_column_index(name)
 
     def replace_column(self, index: int, column: Series) -> DataFrame:
@@ -6298,7 +6327,7 @@ class DataFrame:
         optimizations = QueryOptFlags._eager()
         optimizations.sort_collapse = True
         return (
-            self.lazy()
+            self._lazy()
             .sort(
                 by,
                 *more_by,
@@ -6500,7 +6529,7 @@ class DataFrame:
         optimizations.slice_pushdown = True
         optimizations.predicate_pushdown = True
         return (
-            self.lazy()
+            self._lazy()
             .top_k(k, by=by, reverse=reverse)
             ._collect_eager(optimizations=optimizations)
         )
@@ -6592,7 +6621,7 @@ class DataFrame:
         optimizations.slice_pushdown = True
         optimizations.predicate_pushdown = True
         return (
-            self.lazy()
+            self._lazy()
             .bottom_k(k, by=by, reverse=reverse)
             ._collect_eager(optimizations=optimizations)
         )
@@ -6670,6 +6699,8 @@ class DataFrame:
         """
         if (length is not None) and length < 0:
             length = self.height - offset + length
+        if (deferred := self._deferred) is not None:
+            return deferred.slice(offset, length)
         return self._from_pydf(self._df.slice(offset, length))
 
     def head(self, n: int = 5) -> DataFrame:
@@ -6722,6 +6753,8 @@ class DataFrame:
         """
         if n < 0:
             n = max(0, self.height + n)
+        if (deferred := self._deferred) is not None:
+            return deferred.slice(0, n)
         return self._from_pydf(self._df.head(n))
 
     def tail(self, n: int = 5) -> DataFrame:
@@ -6774,6 +6807,8 @@ class DataFrame:
         """
         if n < 0:
             n = max(0, self.height + n)
+        if (deferred := self._deferred) is not None:
+            return deferred.tail(n)
         return self._from_pydf(self._df.tail(n))
 
     def limit(self, n: int = 5) -> DataFrame:
@@ -6904,7 +6939,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .drop_nans(subset)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -7027,7 +7062,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .drop_nulls(subset)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -7258,6 +7293,14 @@ class DataFrame:
         └───────┴─────┴─────┘
         """
         try:
+            if self._deferred is not None:
+                from polars.lazyframe.opt_flags import QueryOptFlags
+
+                return (
+                    self._lazy()
+                    .with_row_index(name, offset)
+                    ._collect_eager(optimizations=QueryOptFlags._eager())
+                )
             return self._from_pydf(self._df.with_row_index(name, offset))
         except OverflowError:
             issue = "negative" if offset < 0 else "greater than the maximum index value"
@@ -8352,9 +8395,9 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .join_asof(
-                other.lazy(),
+                other._lazy(),
                 left_on=left_on,
                 right_on=right_on,
                 on=on,
@@ -8635,10 +8678,13 @@ class DataFrame:
 
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        if maintain_order is None:
+            maintain_order = _deferred.join_order(self, other, how)
+
         return (
-            self.lazy()
+            self._lazy()
             .join(
-                other=other.lazy(),
+                other=other._lazy(),
                 left_on=left_on,
                 right_on=right_on,
                 on=on,
@@ -8777,9 +8823,9 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .join_where(
-                other.lazy(),
+                other._lazy(),
                 *predicates,
                 how=how,
                 suffix=suffix,
@@ -8840,7 +8886,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .gather(indices, null_on_oob=null_on_oob)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -9184,7 +9230,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .drop(*columns, strict=strict)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -9311,7 +9357,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .cast(dtypes, strict=strict)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -9407,6 +9453,8 @@ class DataFrame:
         │ 4   ┆ 13.0 ┆ true  │
         └─────┴──────┴───────┘
         """
+        if self._deferred is not None:
+            return _deferred.frame(self._deferred)
         return self._from_pydf(self._df.clone())
 
     def get_columns(self) -> list[Series]:
@@ -9520,6 +9568,8 @@ class DataFrame:
         True
         """
         try:
+            if (deferred := self._deferred) is not None:
+                return deferred.column(name)
             return wrap_s(self._df.get_column(name))
         except ColumnNotFoundError:
             if default is NO_DEFAULT:
@@ -9625,7 +9675,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .fill_null(value, strategy, limit, matches_supertype=matches_supertype)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -9677,7 +9727,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .fill_nan(value)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -9748,7 +9798,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .explode(
                 columns,
                 *more_columns,
@@ -9977,7 +10027,7 @@ class DataFrame:
             on_cols = on_columns
 
         return (
-            self.lazy()
+            self._lazy()
             .pivot(
                 on=on,
                 on_columns=on_cols,
@@ -10058,7 +10108,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .unpivot(
                 on=on,
                 index=index,
@@ -10460,7 +10510,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .shift(n, fill_value=fill_value)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -10632,6 +10682,23 @@ class DataFrame:
         >>> df.lazy()
         <LazyFrame at ...>
         """
+        if (deferred := self._deferred) is not None:
+            return deferred.reusable_plan()
+        return wrap_ldf(self._df.lazy())
+
+    def _replace_contents(self, other: DataFrame) -> None:
+        """Replace the contents of this DataFrame in place by those of a new one."""
+        if (deferred := other._deferred) is not None:
+            self.__dict__.pop("_df", None)
+            self._deferred = deferred
+        else:
+            self._df = other._df
+            self._deferred = None
+
+    def _lazy(self) -> LazyFrame:
+        """Return `self.lazy()` for a plan that is run once, right away."""
+        if (deferred := self._deferred) is not None:
+            return deferred.plan()
         return wrap_ldf(self._df.lazy())
 
     def select(
@@ -10719,7 +10786,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .select(*exprs, **named_exprs)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -10750,7 +10817,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .select_seq(*exprs, **named_exprs)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -10885,7 +10952,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .with_columns(*exprs, **named_exprs)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -10925,7 +10992,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .with_columns_seq(*exprs, **named_exprs)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -10997,7 +11064,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        return self.lazy().max()._collect_eager(optimizations=QueryOptFlags._eager())
+        return self._lazy().max()._collect_eager(optimizations=QueryOptFlags._eager())
 
     def max_horizontal(self) -> Series:
         """
@@ -11052,7 +11119,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        return self.lazy().min()._collect_eager(optimizations=QueryOptFlags._eager())
+        return self._lazy().min()._collect_eager(optimizations=QueryOptFlags._eager())
 
     def min_horizontal(self) -> Series:
         """
@@ -11107,7 +11174,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        return self.lazy().sum()._collect_eager(optimizations=QueryOptFlags._eager())
+        return self._lazy().sum()._collect_eager(optimizations=QueryOptFlags._eager())
 
     def sum_horizontal(self, *, ignore_nulls: bool = True) -> Series:
         """
@@ -11171,7 +11238,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        return self.lazy().mean()._collect_eager(optimizations=QueryOptFlags._eager())
+        return self._lazy().mean()._collect_eager(optimizations=QueryOptFlags._eager())
 
     def mean_horizontal(self, *, ignore_nulls: bool = True) -> Series:
         """
@@ -11251,7 +11318,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy().std(ddof)._collect_eager(optimizations=QueryOptFlags._eager())
+            self._lazy().std(ddof)._collect_eager(optimizations=QueryOptFlags._eager())
         )
 
     def var(self, ddof: int = 1) -> DataFrame:
@@ -11296,7 +11363,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy().var(ddof)._collect_eager(optimizations=QueryOptFlags._eager())
+            self._lazy().var(ddof)._collect_eager(optimizations=QueryOptFlags._eager())
         )
 
     def median(self) -> DataFrame:
@@ -11324,7 +11391,9 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        return self.lazy().median()._collect_eager(optimizations=QueryOptFlags._eager())
+        return (
+            self._lazy().median()._collect_eager(optimizations=QueryOptFlags._eager())
+        )
 
     def product(self) -> DataFrame:
         """
@@ -11360,7 +11429,7 @@ class DataFrame:
                 exprs.append(F.lit(None).alias(name))
 
         return (
-            self.lazy()
+            self._lazy()
             ._aggregate_select(exprs)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -11400,7 +11469,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .quantile(quantile, interpolation)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -11632,7 +11701,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .unique(subset=subset, keep=keep, maintain_order=maintain_order)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -11733,6 +11802,8 @@ class DataFrame:
         │ 1   ┆ 1   ┆ 0   │
         └─────┴─────┴─────┘
         """
+        if self._deferred is not None:
+            return _deferred.run(self._lazy().null_count())
         return self._from_pydf(self._df.null_count())
 
     def sample(
@@ -12516,7 +12587,7 @@ class DataFrame:
         │ 4   ┆ 8   │
         └─────┴─────┘
         """
-        return self.lazy().gather_every(n, offset).collect()
+        return self._lazy().gather_every(n, offset).collect()
 
     def hash_rows(
         self,
@@ -12589,7 +12660,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .interpolate()
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -12606,6 +12677,8 @@ class DataFrame:
         >>> df.filter(pl.col("foo") > 99).is_empty()
         True
         """
+        if self._deferred is not None:
+            return self.height == 0
         return self._df.is_empty()
 
     def to_struct(self, name: str = "") -> Series:
@@ -12736,7 +12809,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .unnest(columns, *more_columns, separator=separator)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -12906,8 +12979,8 @@ class DataFrame:
         require_same_type(self, other)
 
         return (
-            self.lazy()
-            .merge_sorted(other.lazy(), key, maintain_order=maintain_order)
+            self._lazy()
+            .merge_sorted(other._lazy(), key, maintain_order=maintain_order)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
 
@@ -12943,7 +13016,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .set_sorted(column, descending=descending, nulls_last=nulls_last)
             ._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -13093,9 +13166,9 @@ class DataFrame:
 
         require_same_type(self, other)
         return (
-            self.lazy()
+            self._lazy()
             .update(
-                other.lazy(),
+                other._lazy(),
                 on,
                 how,
                 left_on=left_on,
@@ -13127,7 +13200,7 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        return self.lazy().count()._collect_eager(optimizations=QueryOptFlags._eager())
+        return self._lazy().count()._collect_eager(optimizations=QueryOptFlags._eager())
 
     def show(
         self,
@@ -13490,7 +13563,7 @@ class DataFrame:
         from polars.lazyframe.opt_flags import QueryOptFlags
 
         return (
-            self.lazy()
+            self._lazy()
             .match_to_schema(
                 schema=schema,
                 missing_columns=missing_columns,
@@ -13577,6 +13650,13 @@ class DataFrame:
     if not TYPE_CHECKING:
 
         def __getattr__(self, name: str) -> Any:
+            if name == "_df":
+                if (deferred := self._deferred) is not None:
+                    # Methods can change `_df` in place, so do not share it with clones.
+                    self._df = deferred.contents().clone()
+                    self._deferred = None
+                if (df := self.__dict__.get("_df")) is not None:
+                    return df
             raise_for_removed_attributes(
                 self,
                 name,

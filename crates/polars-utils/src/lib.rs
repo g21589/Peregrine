@@ -68,6 +68,7 @@ pub mod slice;
 pub mod slice_enum;
 pub mod small_bytes;
 pub mod sort;
+pub mod source_file;
 pub mod sparse_init_vec;
 pub mod sync;
 pub mod tick_counter;

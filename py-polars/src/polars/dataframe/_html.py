@@ -61,8 +61,11 @@ class HTMLFormatter:
         max_cols: int = 75,
         max_rows: int = 40,
         from_series: bool = False,
+        height: int | None = None,
     ) -> None:
         self.df = df
+        # The height to show, if `df` only has the rows that are visible.
+        self.height = df.height if height is None else height
         self.elements: list[str] = []
         self.max_cols = max_cols
         self.max_rows = max_rows
@@ -142,8 +145,8 @@ class HTMLFormatter:
             )
         ):
             # format frame/series shape with '_' thousand-separators
-            s = self.df.shape
-            shape = f"({s[0]:_},)" if self.from_series else f"({s[0]:_}, {s[1]:_})"
+            height, width = self.height, self.df.width
+            shape = f"({height:_},)" if self.from_series else f"({height:_}, {width:_})"
 
             self.elements.append(f"<small>shape: {shape}</small>")
 

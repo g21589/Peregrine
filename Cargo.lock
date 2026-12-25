@@ -3972,6 +3972,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "rmp-serde",
+ "same-file",
  "schemars",
  "serde",
  "serde_json",

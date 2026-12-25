@@ -4,9 +4,30 @@ A fork of [Polars](https://github.com/pola-rs/polars) that aims to use 80% less 
 large data, at the same speed, with identical output and without external storage.
 Existing Python Polars code should run on it unchanged.
 
-The memory work has not started yet. So far, Peregrine is Polars 2.2.0 under a second name
-that never writes temporary data to disk. [`acceptance/`](acceptance/README.md) defines what
-it has to achieve.
+It is based on Polars 2.2.0. [`acceptance/`](acceptance/README.md) defines what it has to
+achieve.
+
+## How it saves memory
+
+`pl.read_parquet` of a large local file does not decode the file. The DataFrame it returns
+reads the columns and rows that an operation needs when that operation runs, on the
+streaming engine that Polars uses for lazy queries.
+
+- Filters, sorts, joins and simple column expressions run together with the first operation
+  that uses their result. If a result is used again, the columns that are needed are kept.
+- Columns of a file that are read time and again stay in memory too, so many operations on
+  the same DataFrame do not become slow.
+- Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
+  as much memory as Polars.
+
+Results do not depend on this. An operation that can fail runs right away, so errors are
+raised where Polars raises them. The DataFrame keeps its contents when the file is deleted,
+renamed, or overwritten by Peregrine or by replacing the file. If another program changes the
+file in place, the next operation that reads it raises an error.
+
+| Environment variable | |
+|---|---|
+| `PEREGRINE_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. |
 
 ## Using it
 
@@ -24,6 +45,12 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
 
 - When memory runs low, Polars writes intermediate data to disk. Peregrine compresses it and
   keeps it in memory, and ignores `POLARS_OOC_SPILL_DIR` and `POLARS_OOC_DISK_BUDGET_MB`.
+- `df.lazy().explain()` shows a scan of the file instead of a DataFrame if `df` was not read
+  into memory. Damaged data in a Parquet file is noticed by the first operation that reads it.
+- Where Polars leaves the row order open, it can differ if a DataFrame was not read into
+  memory. This affects rows with equal keys in `top_k` and `bottom_k`, and joins on two
+  columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on
+  it.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
 - The installed distribution is `peregrine-df`, so `importlib.metadata.version("polars")`
   fails. `polars.__version__` gives the Polars version that Peregrine is based on.

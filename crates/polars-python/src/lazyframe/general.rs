@@ -55,7 +55,7 @@ fn pyobject_to_first_path_and_scan_sources(
             Some(path.clone()),
             ScanSources::Paths(FromIterator::from_iter([path])),
         ),
-        PythonScanSourceInput::File(file) => (None, ScanSources::Files([file.into()].into())),
+        PythonScanSourceInput::File(file) => (None, ScanSources::Files([file].into())),
         PythonScanSourceInput::Buffer(buff) => (None, ScanSources::Buffers([buff].into())),
     })
 }
@@ -704,6 +704,39 @@ impl PyLazyFrame {
     fn with_optimizations(&self, optflags: PyOptFlags) -> Self {
         let ldf = self.ldf.read().clone();
         ldf.with_optimizations(optflags.inner.into_inner()).into()
+    }
+
+    /// What is known without collecting this plan if it reads a deferred DataFrame.
+    ///
+    /// Returns `(height, can_defer, computed_columns, reads_only_files)`, see [`Deferral`].
+    #[cfg(feature = "streaming")]
+    fn deferral(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Option<(Option<usize>, bool, Option<Vec<String>>, bool)>> {
+        let deferral = py.enter_polars(|| self.ldf.read().deferral())?;
+        Ok(deferral.map(|d| {
+            let names = |names: Vec<PlSmallStr>| names.into_iter().map(|n| n.into()).collect();
+            let computed_columns = d.computed_columns.map(names);
+            (d.height, d.can_defer, computed_columns, d.reads_only_files)
+        }))
+    }
+
+    /// Replaces the computed columns of a plan, see [`Deferral`], by their contents.
+    #[cfg(feature = "streaming")]
+    fn with_computed_columns(&self, py: Python<'_>, computed: PyDataFrame) -> PyResult<Self> {
+        py.enter_polars(|| {
+            let computed = computed.df.into_inner();
+            self.ldf.read().with_computed_columns(computed)
+        })
+        .map(Into::into)
+    }
+
+    /// Returns a plan that reads the result of this one and keeps the columns that it computed.
+    #[cfg(feature = "streaming")]
+    fn into_derived(&self, py: Python<'_>, height: Option<usize>) -> PyResult<Self> {
+        py.enter_polars(|| self.ldf.read().clone().into_derived(height))
+            .map(Into::into)
     }
 
     #[pyo3(signature = (engine, lambda_post_opt))]

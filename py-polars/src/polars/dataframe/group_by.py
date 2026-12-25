@@ -159,7 +159,7 @@ class GroupBy:
         self.predicates = predicates
 
     def _lgb(self) -> LazyGroupBy:
-        group_by = self.df.lazy().group_by(
+        group_by = self.df._lazy().group_by(
             *self.by, **self.named_by, maintain_order=self.maintain_order
         )
         if self.predicates:
@@ -206,7 +206,7 @@ class GroupBy:
         temp_col = "__POLARS_GB_GROUP_INDICES"
 
         lgb = (
-            self.df.lazy()
+            self.df._lazy()
             .with_row_index("__POLARS_GB_ROW_INDEX")
             .group_by(*self.by, **self.named_by, maintain_order=self.maintain_order)
         )
@@ -957,7 +957,7 @@ class RollingGroupBy:
         temp_col = "__POLARS_GB_GROUP_INDICES"
 
         lgb = (
-            self.df.lazy()
+            self.df._lazy()
             .with_row_index("__POLARS_GB_ROW_INDEX")
             .rolling(
                 index_column=self.time_column,
@@ -1025,7 +1025,7 @@ class RollingGroupBy:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        group_by = self.df.lazy().rolling(
+        group_by = self.df._lazy().rolling(
             index_column=self.time_column,
             period=self.period,
             offset=self.offset,
@@ -1075,7 +1075,7 @@ class RollingGroupBy:
             raise TypeError(msg)
 
         return (
-            self.df.lazy()
+            self.df._lazy()
             .rolling(
                 index_column=self.time_column,
                 period=self.period,
@@ -1158,7 +1158,7 @@ class DynamicGroupBy:
         temp_col = "__POLARS_GB_GROUP_INDICES"
 
         lgb = (
-            self.df.lazy()
+            self.df._lazy()
             .with_row_index("__POLARS_GB_ROW_INDEX")
             .group_by_dynamic(
                 index_column=self.time_column,
@@ -1232,7 +1232,7 @@ class DynamicGroupBy:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        group_by = self.df.lazy().group_by_dynamic(
+        group_by = self.df._lazy().group_by_dynamic(
             index_column=self.time_column,
             every=self.every,
             period=self.period,
@@ -1286,7 +1286,7 @@ class DynamicGroupBy:
             raise TypeError(msg)
 
         return (
-            self.df.lazy()
+            self.df._lazy()
             .group_by_dynamic(
                 index_column=self.time_column,
                 every=self.every,
