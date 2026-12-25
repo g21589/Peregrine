@@ -1,0 +1,9 @@
+name: Windows unit tests
+on: {push: {branches: [windows-unit]}}
+permissions: {contents: read}
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test -p polars-utils --lib source_file
