@@ -39,6 +39,12 @@ pub trait AnonymousScan: Send + Sync {
     fn allows_projection_pushdown(&self) -> bool {
         false
     }
+    /// Specify if the scan provider can skip rows at the start. All can stop early.
+    ///
+    /// Defaults to `false`
+    fn allows_offset_pushdown(&self) -> bool {
+        false
+    }
 }
 
 impl Debug for dyn AnonymousScan {

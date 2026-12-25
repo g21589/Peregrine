@@ -3,6 +3,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use polars_core::frame::DataFrame;
+use polars_core::frame::column::Column;
 
 use crate::compressed_frame::CompressedFrame;
 use crate::spill_context::ParameterFreeSpillContext;
@@ -11,11 +12,32 @@ use crate::{
     memory_manager,
 };
 
+/// Compressed data takes about a third of the memory, so this many copies of it take as much as
+/// what they were made from.
+const MAX_HOLDERS: usize = 3;
+
 impl Spillable for DataFrame {
     type Spilled = Arc<CompressedFrame>;
 
     fn estimate_byte_size(&self) -> usize {
         self.estimated_size(false)
+    }
+
+    /// Each holder of a column counts for an equal part of it, and columns with many holders
+    /// don't count. A plan with hundreds of branches keeps each morsel hundreds of times. Every
+    /// one of them would be compressed on its own, which takes long, and more memory in the end.
+    fn estimate_freed_bytes(&self) -> usize {
+        let holders = |c: &Column| c.as_series().map(|s| Arc::strong_count(&s.0).max(1));
+        let freed = |size: usize, holders: usize| match holders {
+            1..=MAX_HOLDERS => size / holders,
+            _ => 0,
+        };
+        // Other kinds of columns don't tell how many hold them. The columns of a morsel are
+        // usually held by the same branches.
+        let default = self.columns().iter().filter_map(holders).min().unwrap_or(1);
+        (self.columns().iter())
+            .map(|c| freed(c.estimated_size(false), holders(c).unwrap_or(default)))
+            .sum()
     }
 
     async fn spill(&self, _context_id: &str) -> Self::Spilled {
@@ -154,5 +176,33 @@ impl<'a> DerefMut for PinnedFrameMut<'a> {
 impl<'a> Drop for PinnedFrameMut<'a> {
     fn drop(&mut self) {
         *self.height = self.inner.height();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use polars_core::prelude::{IntoColumn, NamedFrom, Series};
+
+    use super::*;
+
+    #[test]
+    fn shared_columns_free_only_a_part() {
+        let column = |name: &str| Series::new(name.into(), vec![1i64; 1000]).into_column();
+        let df = DataFrame::new_infer_height(vec![column("a"), column("b")]).unwrap();
+        assert_eq!(df.estimate_freed_bytes(), 16_000);
+
+        // A column of its own counts in full.
+        let mut wider = df.clone();
+        wider.with_column(column("c")).unwrap();
+        assert_eq!(df.estimate_freed_bytes(), 8_000);
+        assert_eq!(wider.estimate_freed_bytes(), 16_000);
+        assert_eq!(wider.estimate_byte_size(), 24_000);
+
+        let holders = vec![df.clone(); 9];
+        assert_eq!(df.estimate_freed_bytes(), 0);
+        assert_eq!(wider.estimate_freed_bytes(), 8_000);
+
+        drop((holders, wider));
+        assert_eq!(df.estimate_freed_bytes(), 16_000);
     }
 }

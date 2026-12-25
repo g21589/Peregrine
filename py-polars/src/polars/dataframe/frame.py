@@ -83,7 +83,7 @@ from polars._utils.various import (
     scale_bytes,
     warn_null_comparison,
 )
-from polars._utils.wrap import wrap_ldf, wrap_s
+from polars._utils.wrap import wrap_expr, wrap_ldf, wrap_s
 from polars.config import Config
 from polars.dataframe._html import NotebookFormatter
 from polars.dataframe.group_by import DynamicGroupBy, GroupBy, RollingGroupBy
@@ -1720,11 +1720,11 @@ class DataFrame:
             raise ValueError(msg)
 
         s = (
-            self._df.to_series(column)
+            self.to_series(column)
             if isinstance(column, int)
-            else self._df.get_column(column)
+            else self.get_column(column)
         )
-        return s.get_index_signed(row)
+        return s._s.get_index_signed(row)
 
     @removed_parameters(
         RenamedParameter(
@@ -5251,7 +5251,10 @@ class DataFrame:
         >>> df.estimated_size("mb")
         17.0601749420166
         """
-        sz = self._df.estimated_size()
+        if self._deferred is not None:
+            sz = self._deferred.estimated_size()
+        else:
+            sz = self._df.estimated_size()
         return scale_bytes(sz, unit)
 
     def transpose(
@@ -5521,7 +5524,12 @@ class DataFrame:
             raise IndexError(msg)
 
         if isinstance(column, pl.Series):
-            self._df.insert_column(index, column._s)
+            if _deferred.can_add(self, [column]):
+                names = self.columns
+                names.insert(index, column.name)
+                self._replace_contents(self.with_columns(column).select(names))
+            else:
+                self._df.insert_column(index, column._s)
         else:
             if isinstance(column, str):
                 column = F.col(column)
@@ -6224,6 +6232,13 @@ class DataFrame:
         """
         if index < 0:
             index = self.width + index
+        if self._deferred is not None and 0 <= index < self.width:
+            names = self.columns
+            others = self.select(names[:index] + names[index + 1 :])
+            if others.width > 0 and _deferred.can_add(others, [column]):
+                names[index] = column.name
+                self._replace_contents(others.with_columns(column).select(names))
+                return self
         self._df.replace_column(index, column._s)
         return self
 
@@ -9030,6 +9045,12 @@ class DataFrame:
         """
         if not isinstance(columns, list):
             columns = columns.get_columns()
+        if columns and _deferred.can_add(self, columns):
+            df = self.with_columns(columns)
+            if in_place:
+                self._replace_contents(df)
+                return self
+            return df
         if in_place:
             self._df.hstack_mut([s._s for s in columns])
             return self
@@ -9273,6 +9294,10 @@ class DataFrame:
             "c"
         ]
         """
+        if self._deferred is not None and name in self.columns:
+            s = self.get_column(name)
+            self._replace_contents(self.drop(name))
+            return s
         return wrap_s(self._df.drop_in_place(name))
 
     def cast(
@@ -10113,16 +10138,21 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
-        return (
-            self._lazy()
-            .unpivot(
-                on=on,
-                index=index,
-                variable_name=variable_name,
-                value_name=value_name,
-            )
-            ._collect_eager(optimizations=QueryOptFlags._eager())
+        lf = self._lazy().unpivot(
+            on=on,
+            index=index,
+            variable_name=variable_name,
+            value_name=value_name,
         )
+        if self._deferred is not None:
+            on_names = None if on is None else _expand_selectors(self, on)
+            index_names = [] if index is None else _expand_selectors(self, index)
+            if {*(on_names or []), *index_names} <= set(self.columns):
+                schema = lf.collect_schema()
+                df = _deferred.unpivot(self, on_names, index_names, schema)
+                if df is not None:
+                    return df
+        return lf._collect_eager(optimizations=QueryOptFlags._eager())
 
     def unstack(
         self,
@@ -10424,10 +10454,19 @@ class DataFrame:
         """
         by_parsed = _expand_selectors(self, by, *more_by)
 
-        partitions = [
-            self._from_pydf(_df)
-            for _df in self._df.partition_by(by_parsed, maintain_order, include_key)
-        ]
+        groups = None
+        if self._deferred is not None and set(by_parsed) <= set(self.columns):
+            keys = [F.col(name) for name in by_parsed]
+            groups = _deferred.sort_by_group(self, keys)
+        if groups is not None:
+            rows, group_keys = groups
+            rows = rows if include_key else rows.drop(by_parsed)
+            partitions = list(_deferred.parts(rows, group_keys.to_series(-1)))
+        else:
+            partitions = [
+                self._from_pydf(_df)
+                for _df in self._df.partition_by(by_parsed, maintain_order, include_key)
+            ]
 
         if as_dict:
             if include_key:
@@ -10608,6 +10647,8 @@ class DataFrame:
                 0, self.height
             )
 
+        if self._deferred is not None:
+            return self.select((F.len().over(self.columns) > 1).alias("")).to_series()
         return wrap_s(self._df.is_duplicated())
 
     def is_unique(self) -> Series:
@@ -10651,6 +10692,8 @@ class DataFrame:
                 0, self.height
             )
 
+        if self._deferred is not None:
+            return self.select((F.len().over(self.columns) == 1).alias("")).to_series()
         return wrap_s(self._df.is_unique())
 
     def lazy(self) -> LazyFrame:
@@ -11563,6 +11606,16 @@ class DataFrame:
 
         if columns is not None:
             columns = _expand_selectors(self, columns)
+        if self._deferred is not None:
+            encoded = _deferred.to_dummies(
+                self,
+                self.columns if columns is None else columns,
+                lambda df: df.to_dummies(
+                    separator=separator, drop_first=drop_first, drop_nulls=drop_nulls
+                ),
+            )
+            if encoded is not None:
+                return encoded
         return self._from_pydf(
             self._df.to_dummies(columns, separator, drop_first, drop_nulls)
         )
@@ -11774,6 +11827,14 @@ class DataFrame:
             if subset is None
             else parse_into_list_of_expressions_require_selectors(subset)
         )
+        if self._deferred is not None:
+            subset_frame = self._lazy().select(
+                F.all()
+                if parsed_subset is None
+                else (wrap_expr(e) for e in parsed_subset)
+            )
+            if subset_frame.collect_schema():
+                return _deferred.run(subset_frame.unique().select(F.len())).item()
         return self._df.n_unique(parsed_subset)
 
     def rechunk(self) -> DataFrame:
@@ -11874,6 +11935,12 @@ class DataFrame:
             if not isinstance(fraction, pl.Series):
                 fraction = pl.Series("frac", [fraction])
 
+            sampled = _deferred.sample(
+                self,
+                lambda df: df.sample_frac(fraction._s, with_replacement, shuffle, seed),
+            )
+            if sampled is not None:
+                return sampled
             return self._from_pydf(
                 self._df.sample_frac(fraction._s, with_replacement, shuffle, seed)
             )
@@ -11884,6 +11951,11 @@ class DataFrame:
         if not isinstance(n, pl.Series):
             n = pl.Series("", [n])
 
+        sampled = _deferred.sample(
+            self, lambda df: df.sample_n(n._s, with_replacement, shuffle, seed)
+        )
+        if sampled is not None:
+            return sampled
         return self._from_pydf(self._df.sample_n(n._s, with_replacement, shuffle, seed))
 
     def fold(self, operation: Callable[[Series, Series], Series]) -> Series:
@@ -12083,7 +12155,14 @@ class DataFrame:
             raise TypeError(msg)
 
         if index is not None:
-            row = self._df.row_tuple(index)
+            if (
+                self._deferred is not None
+                and isinstance(index, int)
+                and -self.height <= index < self.height
+            ):
+                row = self.slice(index, 1)._df.row_tuple(0)
+            else:
+                row = self._df.row_tuple(index)
             if named:
                 return dict(zip(self.columns, row, strict=True))
             else:

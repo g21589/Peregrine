@@ -271,6 +271,60 @@ def first_rows(pl, data):
     return pl.concat([prices.select("value"), quantities.select("value")])
 
 
+@query(float_sum=True)
+def describe(pl, data):
+    # The mean of a time is rounded to microseconds, after additions in any order.
+    return _fact(pl, data).drop("ts").describe()
+
+
+@query(ordered=False, float_sum=True)
+def pivot(pl, data):
+    """Create hundreds of columns."""
+    return _fact(pl, data).pivot(
+        "key_low", index="category", values="price", aggregate_function="mean"
+    )
+
+
+@query(ordered=False, float_sum=True)
+def reshape(pl, data):
+    """Turn columns into rows, and the values of a column into columns."""
+    df = _fact(pl, data)
+    long = df.unpivot(on=["price", "qty"], index="category")
+    wide = df.select("qty", "category").to_dummies("category")
+    return pl.concat(
+        [
+            long.group_by("variable").agg(pl.col("value").sum()),
+            wide.sum().unpivot().select("variable", value=pl.col("value").cast(pl.Float64)),
+        ]
+    )
+
+
+@query(float_sum=True)
+def groups(pl, data):
+    """Go through the groups of a sample one by one."""
+    df = _fact(pl, data).sample(fraction=0.5, seed=1)
+    rows = [
+        (key, group.height, group["price"].max(), group["id"].sum())
+        for (key,), group in df.group_by("category")
+    ]
+    return pl.DataFrame(rows, schema=["category", "n", "price", "id"], orient="row").sort(
+        "category"
+    )
+
+
+@query()
+def chunks(pl, data):
+    """Go through the rows in small pieces."""
+    df = _fact(pl, data)
+    df.insert_column(
+        0, pl.Series("row", range(100)).sample(df.height, with_replacement=True, seed=1)
+    )
+    rows = [
+        (i, rows["row"].sum(), rows["qty"].sum()) for i, rows in enumerate(df.iter_slices(50_000))
+    ]
+    return pl.DataFrame(rows, schema=["i", "row", "qty"], orient="row")
+
+
 @query(eager=False, float_sum=True)
 def lazy_filter_sum(pl, data):
     lf = pl.scan_parquet(data / "fact.parquet")

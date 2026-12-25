@@ -13,6 +13,9 @@ been read at once:
   are computed and kept, unless computing them again takes hardly longer than reading
   them. The columns of files are kept once reading them again has cost as much as
   reading the files.
+* A program that takes many small slices, as when it goes through the rows, gets them
+  from a larger slice that is kept. If it takes them all over the place, the contents
+  are read into memory.
 * Anything that needs the contents themselves reads them into memory.
 """
 
@@ -27,13 +30,25 @@ import polars._plr as plr
 import polars._reexport as pl
 from polars import functions as F
 from polars._utils.wrap import wrap_df, wrap_ldf
-from polars.datatypes import Array, Boolean, Categorical, Date, Enum, Struct
+from polars.datatypes import (
+    Array,
+    Boolean,
+    Categorical,
+    Date,
+    Enum,
+    Null,
+    Object,
+    String,
+    Struct,
+    UInt8,
+)
 from polars.exceptions import PolarsError
+from polars.meta import get_index_type
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
-    from polars import DataFrame, DataType, LazyFrame, Schema, Series
+    from polars import DataFrame, DataType, Expr, LazyFrame, Schema, Series
     from polars._plr import PyDataFrame
     from polars._typing import JoinStrategy, MaintainOrderJoin
 
@@ -49,6 +64,29 @@ MAX_COMPRESSION = 100
 # Slices of a deferred result that run the plan, instead of storing the result.
 MAX_SLICES = 4
 MAX_SLICE_ROWS = 10_000
+
+# After that, small slices are taken from a window of the contents that is kept, of this
+# size in bytes, without variable-size data.
+WINDOW_SIZE = 32 * 1024 * 1024
+# Windows that are not next to the last one, before all contents are kept.
+MAX_JUMPS = 32
+
+# How often rows are gathered from anywhere in the contents before these are kept.
+MAX_GATHERS = 2
+
+# The most columns that `to_dummies` computes one value at a time.
+MAX_DUMMIES = 1000
+
+# How often a column is read before it is kept in memory. Only loops do this often.
+MAX_COLUMN_READS = 16
+
+# From this size on, in bytes without variable-size data, parts of a DataFrame are
+# deferred.
+MIN_PART_SIZE = 4 * 1024 * 1024
+
+# Names of temporary columns. Errors can show the first, which `GroupBy` uses too.
+ROW_INDEX = "__POLARS_GB_ROW_INDEX"
+POSITION = "__POLARS_GB_POSITION"
 
 _in_use = False
 _small_files_size = 0.0
@@ -89,7 +127,16 @@ class Deferred:
         self._contents: PyDataFrame | None = None
         self._is_used = False
         self._is_cheap: bool | None = None
+        self._estimated_size: int | None = None
         self._n_slices = 0
+        self._n_small_slices = 0
+        self._n_jumps = 0
+        self._n_gathers = 0
+        # Some of the rows. All windows have the same number of rows, and are numbered.
+        self._window: tuple[int, DataFrame] | None = None
+        # How often each column was read, and the columns that are kept.
+        self._n_reads: dict[str, int] = {}
+        self._columns: dict[str, Series] = {}
         self._lock = RLock()
 
     @property
@@ -123,6 +170,8 @@ class Deferred:
                     self._contents = _collect_in_memory(self._plan)._df
                 if self._rechunk:
                     self._contents = self._contents.rechunk()
+                self._window = None
+                self._columns.clear()
             return self._contents
 
     def _store_computed_columns(self) -> None:
@@ -216,6 +265,8 @@ class Deferred:
 
     def slice(self, offset: int, length: int | None) -> DataFrame:
         with self._lock:
+            if (rows := self._slice_window(offset, length)) is not None:
+                return rows
             plan = self._plan
             if self._contents is not None or self._computed_columns is None:
                 self._n_slices += 1
@@ -232,10 +283,80 @@ class Deferred:
             return run(plan)
         return run_and_keep(plan)
 
+    def _slice_window(self, offset: int, length: int | None) -> DataFrame | None:
+        """Return a small slice if the program has taken many of them."""
+        if self._contents is not None or length is None:
+            return None
+        n_rows = int(WINDOW_SIZE / max(_row_width(self.schema), 1))
+        if length > n_rows // 2:
+            return None
+        self._n_small_slices += 1
+        if self._n_small_slices <= MAX_SLICES:
+            return None
+        start = offset if offset >= 0 else self.height + offset
+        stop = min(start + length, self.height)
+        start = max(start, 0)
+        if start >= stop:
+            return None
+
+        numbers = range(start // n_rows, (stop - 1) // n_rows + 1)
+        parts = {}
+        # The window that is here comes first, as the next one replaces it.
+        is_last = self._window is not None and self._window[0] == numbers[-1]
+        for number in reversed(numbers) if is_last else numbers:
+            if self._window is None or self._window[0] != number:
+                if self._window is not None and abs(self._window[0] - number) > 1:
+                    self._n_jumps += 1
+                    if self._n_jumps > MAX_JUMPS:
+                        return wrap_df(self.contents()).slice(start, stop - start)
+                # Free the last one first.
+                self._window = None
+                window = run(self.plan().slice(number * n_rows, n_rows))
+                self._window = (number, window)
+            first = max(start - number * n_rows, 0)
+            last = min(stop - number * n_rows, n_rows)
+            parts[number] = self._window[1].slice(first, last - first)
+        if len(parts) == 1:
+            return parts[numbers[0]]
+        first_part, last_part = (parts[number] for number in numbers)
+        return first_part.vstack(last_part).rechunk()
+
+    def part(self, offset: int, length: int) -> DataFrame:
+        """Return a slice that is deferred if it is large."""
+        if (
+            self._contents is not None
+            or length * _row_width(self.schema) < MIN_PART_SIZE
+        ):
+            return self.slice(offset, length)
+        with self._lock:
+            plan = self.reusable_plan()
+        return frame(Deferred(plan.slice(offset, length), length, None))
+
+    def estimated_size(self) -> int:
+        """Return the size of the contents in memory, reading one column at a time."""
+        with self._lock:
+            if self._estimated_size is None:
+                if self._contents is not None:
+                    return self._contents.estimated_size()
+                self._estimated_size = sum(
+                    self._read_column(name).estimated_size() for name in self.schema
+                )
+            return self._estimated_size
+
     def column(self, name: str) -> Series:
         if name not in self.schema:
             # Raises the usual error.
             return pl.DataFrame(schema=self.schema).get_column(name)
+        with self._lock:
+            if (column := self._columns.get(name)) is not None:
+                return column.clone()
+            n_reads = self._n_reads[name] = self._n_reads.get(name, 0) + 1
+            column = self._read_column(name)
+            if n_reads >= MAX_COLUMN_READS and self._contents is None:
+                self._columns[name] = column.clone()
+            return column
+
+    def _read_column(self, name: str) -> Series:
         with self._lock:
             plan = self._plan
             if (
@@ -372,6 +493,18 @@ def collect(plan: LazyFrame) -> DataFrame | None:
     return run_and_keep(deferred._plan)
 
 
+def _concat_plans(plans: list[LazyFrame]) -> LazyFrame:
+    return wrap_ldf(
+        plr.concat_lf(
+            plans,
+            rechunk=False,
+            parallel=True,
+            to_supertypes=False,
+            maintain_order=True,
+        )
+    )
+
+
 def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | None:
     """
     Return the rows of the DataFrames one after another, deferred if possible.
@@ -390,15 +523,7 @@ def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | No
             inputs += deferred.concat_inputs()
         else:
             inputs.append(wrap_ldf(df._df.lazy()))
-    plan = wrap_ldf(
-        plr.concat_lf(
-            inputs,
-            rechunk=False,
-            parallel=True,
-            to_supertypes=False,
-            maintain_order=True,
-        )
-    )
+    plan = _concat_plans(inputs)
     if (deferral := plan._ldf.deferral()) is None:
         # All contents have been read by now.
         return None
@@ -415,6 +540,195 @@ def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | No
             rechunk=rechunk,
         )
     )
+
+
+def can_add(df: DataFrame, columns: Sequence[Series]) -> bool:
+    """
+    Return whether these can become new columns of a deferred DataFrame.
+
+    If not, the caller adds them to its contents, which can fail.
+    """
+    names = {s.name for s in columns}
+    return (
+        df._deferred is not None
+        and len(names) == len(columns)
+        and names.isdisjoint(df.columns)
+        and all(s.len() == df.height and s.dtype != Object for s in columns)
+    )
+
+
+def gather(df: DataFrame, indices: Series) -> DataFrame | None:
+    """
+    Return the rows at the given indices.
+
+    Returns `None` if the caller has to do this, as `df` is not deferred, as an index is
+    not valid, or as the program does this many times.
+    """
+    if (
+        (deferred := df._deferred) is None
+        or deferred._contents is not None
+        or indices.is_empty()
+        or indices.null_count() > 0
+        or indices.max() >= df.height  # type: ignore[operator]
+    ):
+        return None
+    deferred._n_gathers += 1
+    if deferred._n_gathers > MAX_GATHERS:
+        return None
+    # Reads the rows once, in order.
+    wanted = indices.alias(ROW_INDEX).to_frame().lazy().with_row_index(POSITION)
+    rows = deferred.plan().with_row_index(ROW_INDEX)
+    rows = rows.join(wanted, on=ROW_INDEX, how="inner", maintain_order="none")
+    return run_and_keep(rows.sort(POSITION).select(df.columns))
+
+
+def sample(
+    df: DataFrame, take: Callable[[PyDataFrame], PyDataFrame]
+) -> DataFrame | None:
+    """
+    Return a sample of the rows, given a function that takes a sample.
+
+    Returns `None` if the caller has to do this.
+    """
+    if df._deferred is None or df._deferred._contents is not None:
+        return None
+    # Which rows are taken does not depend on their values.
+    dtype = get_index_type()
+    rows = F.int_range(0, df.height, dtype=dtype, eager=True).to_frame()
+    return gather(df, wrap_df(take(rows._df)).to_series())
+
+
+def sort_by_group(
+    df: DataFrame, keys: Sequence[Expr]
+) -> tuple[DataFrame, DataFrame] | None:
+    """
+    Sort a deferred DataFrame by group, in the order of the first row of each group.
+
+    Also returns the keys of the groups, with their number of rows as the last column.
+    Returns `None` if the caller has to find the groups.
+    """
+    if (
+        (deferred := df._deferred) is None
+        or deferred._contents is not None
+        or not keys
+        or any(key.meta.has_multiple_outputs() for key in keys)
+    ):
+        return None
+    rows = deferred.reusable_plan().with_row_index(ROW_INDEX)
+    first_row = F.col(ROW_INDEX).min().alias(POSITION)
+    try:
+        groups = run(
+            rows.group_by(keys).agg(first_row, F.len().alias(ROW_INDEX)).sort(POSITION)
+        )
+    except PolarsError:
+        # The caller raises the usual error.
+        return None
+    groups = groups.select(*groups.columns[: len(keys)], ROW_INDEX, POSITION)
+    if any(dtype.is_nested() or dtype == Null for dtype in groups.dtypes):
+        rows = rows.with_columns(first_row.over(keys))
+    else:
+        names = [f"{POSITION}_{i}" for i in range(len(keys))]
+        order = groups.drop(ROW_INDEX)
+        order.columns = [*names, POSITION]
+        rows = rows.with_columns(
+            key.alias(name) for key, name in zip(keys, names, strict=True)
+        ).join(
+            order.lazy(),
+            on=names,
+            how="left",
+            nulls_equal=True,
+            maintain_order="left",
+        )
+    rows = rows.sort(POSITION, maintain_order=True).select(df.columns)
+    return run_and_keep(rows), groups.drop(POSITION)
+
+
+def parts(df: DataFrame, lengths: Series) -> Iterator[DataFrame]:
+    """Divide the rows into parts, which are deferred if they are large."""
+    offset = 0
+    for length in lengths:
+        if df._deferred is None:
+            yield df.slice(offset, length)
+        else:
+            yield df._deferred.part(offset, length)
+        offset += length
+
+
+def unpivot(
+    df: DataFrame,
+    on: Sequence[str] | None,
+    index: Sequence[str],
+    schema: Schema,
+) -> DataFrame | None:
+    """
+    Unpivot a deferred DataFrame, without storing the result, which has this schema.
+
+    Returns `None` if the caller has to do this.
+    """
+    if (deferred := df._deferred) is None or deferred._contents is not None:
+        return None
+    if on is None:
+        on = [name for name in df.columns if name not in index]
+    *names, variable, value = schema
+    dtype = schema[value]
+    if (
+        not on
+        or names != list(index)
+        or any(
+            df.schema[name] != dtype
+            and not (df.schema[name].is_numeric() and dtype.is_numeric())
+            for name in on
+        )
+    ):
+        return None
+    plan = deferred.reusable_plan()
+    plans = [
+        plan.select(
+            *index,
+            F.lit(name, dtype=String).alias(variable),
+            (
+                F.col(name) if df.schema[name] == dtype else F.col(name).cast(dtype)
+            ).alias(value),
+        )
+        for name in on
+    ]
+    return collect(_concat_plans(plans))
+
+
+def to_dummies(
+    df: DataFrame,
+    columns: Sequence[str],
+    to_dummies: Callable[[DataFrame], DataFrame],
+) -> DataFrame | None:
+    """
+    Encode columns as dummy variables, given a function that does this in memory.
+
+    Returns `None` if the caller has to do this.
+    """
+    if (
+        (deferred := df._deferred) is None
+        or deferred._contents is not None
+        or not all(isinstance(name, str) for name in columns)
+    ):
+        return None
+    exprs = []
+    for name, dtype in df.schema.items():
+        if name not in columns:
+            exprs.append(F.col(name))
+            continue
+        if not (dtype.is_integer() or dtype in (Boolean, Date, String)):
+            return None
+        # Every value has a column. These are the same for the rows without duplicates.
+        values = run(deferred.reusable_plan().select(name).unique(maintain_order=True))
+        if len(exprs) + values.height > MAX_DUMMIES:
+            return None
+        for dummies in to_dummies(values):
+            value = F.lit(values.item(dummies.arg_max(), 0), dtype=dtype)
+            is_value = F.col(name).eq_missing(value)
+            exprs.append(is_value.cast(UInt8).alias(dummies.name))
+    if not exprs or len({expr.meta.output_name() for expr in exprs}) < len(exprs):
+        return None
+    return df.select(exprs)
 
 
 def join_order(

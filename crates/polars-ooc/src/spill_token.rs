@@ -642,7 +642,7 @@ impl<T: Spillable> DynSpillToken for SpillTokenInner<T> {
 
     fn spill_status(self: Arc<Self>) -> SpillStatus {
         match Self::try_pin(&self) {
-            Ok(p) => SpillStatus::InMemory(p.estimate_byte_size() as u64),
+            Ok(p) => SpillStatus::InMemory(p.estimate_freed_bytes() as u64),
             Err(s) => {
                 if s & DROPPED_BIT != 0 {
                     SpillStatus::Dropped

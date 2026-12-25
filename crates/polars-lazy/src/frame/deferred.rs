@@ -420,6 +420,12 @@ impl LazyFrame {
                 return self.with_computed_columns(computed);
             }
         }
+        let (given, names) = self.given_columns(names, height)?;
+        if !given.is_empty() {
+            // Nothing has to be read for these.
+            let rows = DataFrame::new_infer_height(given)?.lazy();
+            computed.push(rows.collect_compressed(None)?);
+        }
         for names in self.columns_to_compute_together(names)? {
             let columns: Vec<_> = names.into_iter().map(col).collect();
             let rows = self.clone().select(columns).collect_compressed(None)?;
@@ -431,6 +437,32 @@ impl LazyFrame {
             computed.push(rows);
         }
         self.with_computed_columns(computed)
+    }
+
+    /// Splits the names of computed columns into those that are a given Series with this height,
+    /// for which it returns the values, and the others.
+    fn given_columns(
+        &self,
+        mut names: Vec<PlSmallStr>,
+        height: Option<usize>,
+    ) -> PolarsResult<(Vec<Column>, Vec<PlSmallStr>)> {
+        let plan = self.deferred_ir()?;
+        let mut given = Vec::new();
+        if let IR::Select { expr: new, .. } | IR::HStack { exprs: new, .. } =
+            plan.lp_arena.get(plan.lp_top)
+        {
+            names.retain(|name| {
+                let expr = new.iter().find(|e| e.output_name() == name);
+                match expr.map(|e| plan.expr_arena.get(e.node())) {
+                    Some(AExpr::Literal(LiteralValue::Series(s))) if Some(s.len()) == height => {
+                        given.push(Series::clone(s).with_name(name.clone()).into_column());
+                        false
+                    },
+                    _ => true,
+                }
+            });
+        }
+        Ok((given, names))
     }
 
     /// The input if the last operation computes columns.
@@ -473,8 +505,8 @@ impl LazyFrame {
             IR::HStack { exprs, .. } => exprs.as_slice(),
             _ => &[],
         };
-        // Rows of 8 bytes. An unknown height is most likely large.
-        let max_columns = known_height(&plan).map_or(1, |n| MAX_COMPUTED_TOGETHER / (8 * n).max(1));
+        // An unknown height is most likely large.
+        let max_columns = known_height(&plan).map_or(1, max_columns_together);
 
         // User functions can depend on each other, and values without an order have to match.
         let runs_with_others = |e: &ExprIR| {
@@ -502,6 +534,67 @@ impl LazyFrame {
         }
         groups.retain(|names| !names.is_empty());
         Ok(groups)
+    }
+
+    /// Runs a plan that reduces columns to single values, in several passes over the rows. Returns
+    /// `None` if one pass is as good.
+    ///
+    /// Values such as a median or the number of unique values need all of a column, unlike a sum
+    /// or a mean. In one pass, all of these columns would be in memory together.
+    pub(super) fn collect_in_passes(&self, engine: Engine) -> PolarsResult<Option<DataFrame>> {
+        let Some(input) = self.projection_input() else {
+            return Ok(None);
+        };
+        if !matches!(self.logical_plan, DslPlan::Select { .. })
+            || !self.opt_state.contains(OptFlags::PROJECTION_PUSHDOWN)
+            || !self.has_source(|plan| is_pinned_file(plan) || is_derived_frame(plan))
+        {
+            return Ok(None);
+        }
+        let plan = self.deferred_ir()?;
+        let IR::Select { expr, .. } = plan.lp_arena.get(plan.lp_top) else {
+            return Ok(None);
+        };
+        let passes = passes_over_rows(expr, &plan.expr_arena);
+        if passes.len() <= 1
+            || !expr.iter().all(|e| e.is_scalar(&plan.expr_arena))
+            || !(plan.lp_arena.iter(plan.lp_top)).all(|(_, node)| can_stream(node, &plan))
+        {
+            return Ok(None);
+        }
+        // Reading rows that take long to compute more than once would be slow.
+        let Some(height) = input.height_if_cheap()? else {
+            return Ok(None);
+        };
+
+        let max_columns = max_columns_together(height);
+        let mut columns = PlHashMap::with_capacity(expr.len());
+        let mut together = Vec::new();
+        let mut n_together = 0;
+        let mut passes = passes.into_iter().peekable();
+        while let Some((names, n_columns)) = passes.next() {
+            together.extend(names.into_iter().map(col));
+            n_together += n_columns;
+            if let Some((_, n_next)) = passes.peek()
+                && n_together + n_next <= max_columns
+            {
+                continue;
+            }
+            if passes.peek().is_none() && columns.is_empty() {
+                // All columns together are small.
+                return Ok(None);
+            }
+            let pass = self.clone().select(std::mem::take(&mut together));
+            let df = pass.collect_with_engine(engine)?.unwrap_single();
+            columns.extend(df.into_columns().into_iter().map(|c| (c.name().clone(), c)));
+            n_together = 0;
+            release_unused_memory();
+        }
+        let columns = expr
+            .iter()
+            .map(|e| columns.remove(e.output_name()).unwrap())
+            .collect();
+        DataFrame::new(1, columns).map(Some)
     }
 
     /// If this plan adds columns to the rows of another one, returns a plan that adds them to the
@@ -689,6 +782,9 @@ impl LazyFrame {
     /// result is compressed while it arrives if it takes `min_bytes` bytes or more, or by default
     /// as many as other results that are kept compressed.
     pub fn collect_compressed(mut self, min_bytes: Option<usize>) -> PolarsResult<Collected> {
+        if let Some(df) = self.collect_in_passes(Engine::Streaming)? {
+            return Ok(Collected::Plain(df));
+        }
         let schema = self.collect_schema()?;
         let eager = self.clone().with_optimizations(deferred_opt_flags(false));
         let can_stream = match engine_for(&eager)? {
@@ -713,6 +809,64 @@ impl LazyFrame {
         self.clone()
             .with_optimizations(deferred_opt_flags(false))
             .to_alp()
+    }
+}
+
+/// The number of whole columns that can be in memory together, for rows of 8 bytes.
+fn max_columns_together(height: usize) -> usize {
+    MAX_COMPUTED_TOGETHER / (8 * height).max(1)
+}
+
+/// Divides expressions that return single values by the rows that they keep in memory. Returns the
+/// names of the expressions for each pass over the rows, and how many whole columns they need.
+/// Those that need none come first.
+fn passes_over_rows(exprs: &[ExprIR], arena: &Arena<AExpr>) -> Vec<(Vec<PlSmallStr>, usize)> {
+    let mut passes: Vec<(Vec<PlSmallStr>, usize)> = Vec::new();
+    let mut pass_of_columns: PlIndexMap<Vec<PlSmallStr>, usize> = PlIndexMap::new();
+    for e in exprs {
+        let mut columns = Vec::new();
+        if has_aexpr(e.node(), arena, |ae| !reduces_in_parts(ae)) {
+            columns.extend(aexpr_to_leaf_names_iter(e.node(), arena).cloned());
+            columns.sort_unstable();
+            columns.dedup();
+        }
+        let n_columns = columns.len();
+        let pass = *pass_of_columns.entry(columns).or_insert_with(|| {
+            passes.push((Vec::new(), n_columns));
+            passes.len() - 1
+        });
+        passes[pass].0.push(e.output_name().clone());
+    }
+    passes.sort_by_key(|(_, n_columns)| *n_columns > 0);
+    passes
+}
+
+/// Whether an expression needs only a part of the rows in memory at a time, given that it returns
+/// a single value.
+fn reduces_in_parts(ae: &AExpr) -> bool {
+    match ae {
+        AExpr::Column(_)
+        | AExpr::Literal(_)
+        | AExpr::Len
+        | AExpr::BinaryExpr { .. }
+        | AExpr::Cast { .. }
+        | AExpr::Ternary { .. } => true,
+        AExpr::Agg(agg) => !matches!(
+            agg,
+            IRAggExpr::Median(_) | IRAggExpr::NUnique(_) | IRAggExpr::Implode { .. }
+        ),
+        AExpr::Function {
+            function, options, ..
+        } => {
+            use IRBooleanFunction as B;
+            options.is_elementwise()
+                || matches!(
+                    function,
+                    IRFunctionExpr::NullCount
+                        | IRFunctionExpr::Boolean(B::Any { .. } | B::All { .. } | B::HasNulls)
+                )
+        },
+        _ => false,
     }
 }
 
@@ -778,6 +932,36 @@ fn has_unordered_values(ae: &AExpr) -> bool {
     }
 }
 
+/// Whether an expression that does not depend on the rows of its input, such as a Series or a range,
+/// has more than one row. This does not need to know all of these expressions.
+fn has_many_rows(node: Node, exprs: &Arena<AExpr>) -> bool {
+    if !is_known_length_ae(node, exprs) {
+        return false;
+    }
+    let mut has_many_rows = false;
+    for (_, ae) in exprs.iter(node) {
+        match ae {
+            AExpr::Literal(LiteralValue::Series(s)) if s.len() == 1 => return false,
+            AExpr::Literal(LiteralValue::Series(_)) => has_many_rows = true,
+            // A range from a fixed number up to one that grows with the rows. If the input has a
+            // single row, so can the range.
+            #[cfg(feature = "range")]
+            AExpr::Function {
+                input,
+                function: IRFunctionExpr::Range(IRRangeFunction::IntRange { step: 1, .. }),
+                ..
+            } if let [start, end] = input.as_slice()
+                && matches!(exprs.get(start.node()), AExpr::Literal(_))
+                && has_aexpr(end.node(), exprs, |ae| matches!(ae, AExpr::Len)) =>
+            {
+                has_many_rows = true
+            },
+            _ => {},
+        }
+    }
+    has_many_rows
+}
+
 /// Whether the streaming engine gives the same result as the in-memory engine, which runs
 /// operations on other DataFrames.
 fn can_stream(node: &IR, plan: &IRPlan) -> bool {
@@ -810,11 +994,26 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
     if nodes.filter(|(_, ae)| has_unordered_values(ae)).count() > 1 {
         return false;
     }
+    // The streaming engine broadcasts columns of one row, which is an error in the in-memory engine
+    // unless they are scalars.
+    let is_broadcast_the_same = |e: &ExprIR| {
+        e.is_length_preserving(exprs) || e.is_scalar(exprs) || has_many_rows(e.node(), exprs)
+    };
     match node {
-        // The streaming engine broadcasts a column of one row to a column without rows, which
-        // is an error in the in-memory engine.
-        IR::Select { expr, .. } => expr.len() == 1 || expr.iter().all(|e| e.is_known_length(exprs)),
-        IR::HStack { exprs: new, .. } => new.iter().all(|e| e.is_known_length(exprs)),
+        IR::Select { expr, .. } => expr.len() == 1 || expr.iter().all(is_broadcast_the_same),
+        IR::HStack { exprs: new, .. } => new.iter().all(is_broadcast_the_same),
+        IR::Sort { by_column, .. }
+            if !by_column.iter().all(|by| by.is_length_preserving(exprs)) =>
+        {
+            false
+        },
+        IR::GroupBy { keys, .. }
+            if !keys
+                .iter()
+                .all(|key| key.is_length_preserving(exprs) || key.is_scalar(exprs)) =>
+        {
+            false
+        },
         IR::Sort {
             input,
             by_column,
@@ -1050,7 +1249,9 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
             by_column,
             slice: None,
             ..
-        } => all_simple(by_column, *input).then(|| deferred_height(*input, ir, exprs))?,
+        } if by_column.iter().all(|by| by.is_length_preserving(exprs)) => {
+            all_simple(by_column, *input).then(|| deferred_height(*input, ir, exprs))?
+        },
         IR::Filter { input, predicate } if all_simple(std::slice::from_ref(predicate), *input) => {
             deferred_height(*input, ir, exprs).map(|_| None)
         },
@@ -1595,6 +1796,10 @@ impl AnonymousScan for DerivedFrame {
         Some(rows.and_then(|rows| rows.read(usize::MAX, &self.schema)))
     }
 
+    fn allows_offset_pushdown(&self) -> bool {
+        true
+    }
+
     fn allows_projection_pushdown(&self) -> bool {
         true
     }
@@ -1798,17 +2003,21 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
         let mut first_row = 0;
         let metadata = metadata_per_source.resolved_metadata().iter();
         for row_group in metadata.flat_map(|metadata| &metadata.row_groups) {
-            let last_row = first_row + row_group.num_rows();
-            let is_read = first_row < rows.end && rows.start < last_row;
+            let n_rows = row_group.num_rows();
+            let last_row = first_row + n_rows;
+            let n_read = (rows.end.min(last_row)).saturating_sub(rows.start.max(first_row));
             first_row = last_row;
             for column in row_group.parquet_columns() {
                 let bytes = column.uncompressed_size()?.max(0) as u64;
                 bytes_total += bytes;
                 let name = column.descriptor().path_in_schema[0].as_str();
-                bytes_needed += (is_read && needed.contains(name)) as u64 * bytes;
+                if n_read > 0 && needed.contains(name) {
+                    bytes_needed += (bytes as f64 * n_read as f64 / n_rows as f64) as u64;
+                }
             }
         }
-        if cache.bytes_read + bytes_needed <= bytes_total {
+        // A program that goes through the rows once can look at some of them before.
+        if cache.bytes_read + bytes_needed <= bytes_total + bytes_total / 8 {
             cache.bytes_read += bytes_needed;
             return Ok(());
         }

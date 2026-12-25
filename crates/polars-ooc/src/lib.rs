@@ -26,6 +26,12 @@ pub trait Spillable: Send + Sync + 'static {
     /// Estimates how many bytes this object takes up in memory.
     fn estimate_byte_size(&self) -> usize;
 
+    /// Estimates how much memory spilling this object frees. This is less than its size if
+    /// others hold the same data, as that stays in memory until all of them spill it.
+    fn estimate_freed_bytes(&self) -> usize {
+        self.estimate_byte_size()
+    }
+
     /// Spills this value, returning a spilled representation.
     fn spill(&self, context_id: &str) -> impl Future<Output = Self::Spilled> + Send;
 

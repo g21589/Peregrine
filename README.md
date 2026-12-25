@@ -29,6 +29,11 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   the same DataFrame do not become slow. All that is kept is compressed, unless it is small.
 - An operation that has to run at once, as it can fail or needs whole columns, keeps its result
   compressed too. If it only adds columns, just these are computed, large ones one at a time.
+- Going through the rows, with `iter_rows`, `iter_slices` or slices in a loop, decompresses some
+  of them at a time. If a program takes rows from all over the place many times, the contents are
+  read into memory.
+- Values that need a whole column, such as a median or the number of unique values, are computed
+  one column at a time. `describe()` does this too.
 - Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
   that are needed next. Group-bys, joins and window functions compress what they hold once a
   query uses more than 500 MB.
@@ -82,6 +87,8 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
   `pl.concat`, and gives a result. Peregrine raises the error that the other engine raises.
 - Polars takes a sorted column for sorted after `cast(..., wrap_numerical=True)`, even if values
   wrapped around, so that a later sort does nothing. Peregrine sorts it.
+- `group_by` with a Series of one row as the only key and `len()` as the only result counts one
+  row in a `LazyFrame` of Polars, and all rows in a `DataFrame`. Peregrine always counts all rows.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
 - The installed distribution is `peregrine-df`, so `importlib.metadata.version("polars")`
   fails. `polars.__version__` gives the Polars version that Peregrine is based on.

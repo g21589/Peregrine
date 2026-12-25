@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use polars_async::ASYNC;
 use polars_async::executor::{self, JoinHandle, TaskPriority};
@@ -12,6 +13,11 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore a
 // How much worse than the best achieved (sample) score are we willing to look
 // for spillables.
 const EXPLORE_BEYOND_BEST_SCORE_THRESHOLD: f64 = 20.0;
+
+// How many times as long as an unsuccessful search for spillables took we wait before the next,
+// and by how much memory use has to grow to search at once.
+const FAILED_SEARCH_PAUSE_FACTOR: u32 = 10;
+const FAILED_SEARCH_MAX_GROWTH: u64 = 16 << 20;
 
 // Maximum number of SpillFrame candidates we'll consider per attempt.
 const SPILL_FRAME_BATCH_SIZE: u64 = 256;
@@ -35,6 +41,8 @@ pub struct MemoryManager {
     finding_prefetch_lock: AsyncMutex<()>,
     spill_semaphore: Arc<AsyncSemaphore>,
     prefetch_semaphore: Arc<AsyncSemaphore>,
+    /// Set when a search found nothing to spill.
+    search_pause: Mutex<Option<SearchPause>>,
     est_spill_in_progress: AtomicU64,
     est_prefetch_in_progress: AtomicU64,
     reserved: AtomicU64,
@@ -62,6 +70,7 @@ impl MemoryManager {
             prefetch_semaphore: Arc::new(AsyncSemaphore::new(
                 config().ooc_max_parallel_prefetch_tasks(),
             )),
+            search_pause: Mutex::new(None),
             est_spill_in_progress: AtomicU64::new(0),
             est_prefetch_in_progress: AtomicU64::new(0),
             reserved: AtomicU64::new(0),
@@ -228,7 +237,7 @@ impl MemoryManager {
         let reservation = MemoryReservation { bytes };
         while crate::estimate_memory_usage() + self.reserved.load(Ordering::Relaxed) > self.budget()
         {
-            if let Some((ctx, spillables)) = self.find_spillables().await {
+            if let Some((ctx, spillables)) = self.find_spillables(false).await {
                 let mut handles = Vec::with_capacity(spillables.len());
                 self.spawn_spills(ctx, spillables, |h| handles.push(h))
                     .await;
@@ -253,11 +262,31 @@ impl MemoryManager {
     #[cold]
     async fn do_spill(&self) {
         while self.should_spill() {
-            let Some((ctx, spillables)) = self.find_spillables().await else {
+            if self.is_search_paused() {
+                return;
+            }
+            let Some((ctx, spillables)) = self.find_spillables(true).await else {
                 return;
             };
             self.spawn_spills(ctx, spillables, drop).await;
         }
+    }
+
+    /// Whether a search for spillables shortly before found nothing. All memory that can be
+    /// spilled may be in use, or too small, or shared. Then each morsel would search all of it
+    /// again, one at a time.
+    fn is_search_paused(&self) -> bool {
+        let pause = self.search_pause.lock().unwrap();
+        pause.as_ref().is_some_and(|pause| {
+            Instant::now() < pause.until && self.usage_with_incoming() < pause.max_usage
+        })
+    }
+
+    fn pause_search(&self, search_time: Duration) {
+        *self.search_pause.lock().unwrap() = Some(SearchPause {
+            until: Instant::now() + search_time * FAILED_SEARCH_PAUSE_FACTOR,
+            max_usage: self.usage_with_incoming() + FAILED_SEARCH_MAX_GROWTH,
+        });
     }
 
     /// Spawns a task to spill each of `spillables`, as permits become available, and passes its
@@ -415,6 +444,8 @@ impl MemoryManager {
     #[cold]
     async fn find_spillables(
         &self,
+        // Whether to give up if another search shortly before found nothing.
+        may_pause: bool,
     ) -> Option<(
         WeakSpillContext,
         Vec<(
@@ -428,9 +459,10 @@ impl MemoryManager {
         // TODO: don't block here under a certain memory threshold.
         let finding_spill_guard = self.finding_spill_lock.lock().await;
         let mut deficit = self.spill_deficit();
-        if deficit == 0 {
+        if deficit == 0 || (may_pause && self.is_search_paused()) {
             return None;
         }
+        let start = Instant::now();
 
         // TODO: don't loop over all contexts here, keep track of good ones and inspect those plus a couple random ones.
         let contexts = self.contexts.read().unwrap();
@@ -515,12 +547,21 @@ impl MemoryManager {
             }
         }
 
+        if out.is_none() {
+            self.pause_search(start.elapsed());
+        }
         drop(finding_spill_guard);
         if has_dead_context {
             self.clean_contexts();
         }
         out
     }
+}
+
+/// Until when, and up to which memory use, not to search for spillables.
+struct SearchPause {
+    until: Instant,
+    max_usage: u64,
 }
 
 /// Memory reserved with [`MemoryManager::reserve`], released on drop.
@@ -702,5 +743,22 @@ mod tests {
         assert!(spill.as_mut().poll(&mut cx).is_pending());
         drop(spill_in_progress);
         assert!(spill.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn a_search_that_found_nothing_pauses_the_next() {
+        let _guard = crate::test_lock();
+        let _over_budget = OverBudget::new();
+        let mm = memory_manager();
+
+        mm.pause_search(Duration::from_secs(3600));
+        assert!(mm.is_search_paused());
+        // Memory use that keeps growing ends the pause.
+        crate::global_alloc::add_test_usage(FAILED_SEARCH_MAX_GROWTH as i64);
+        assert!(!mm.is_search_paused());
+        crate::global_alloc::add_test_usage(-(FAILED_SEARCH_MAX_GROWTH as i64));
+
+        mm.pause_search(Duration::ZERO);
+        assert!(!mm.is_search_paused());
     }
 }
