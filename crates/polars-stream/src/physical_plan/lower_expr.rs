@@ -2,6 +2,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use polars_core::chunked_array::cast::CastOptions;
+use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::datatypes::AnyValue;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
@@ -34,6 +35,7 @@ use super::fmt::fmt_exprs;
 use super::{PhysNode, PhysNodeKey, PhysNodeKind, PhysStream, StreamingLowerIRContext};
 #[cfg(feature = "rolling_window")]
 use crate::nodes::rolling_fixed_window::RollingFixedWindow;
+use crate::nodes::sort::is_sortable;
 use crate::physical_plan::ZipBehavior;
 use crate::physical_plan::lower_group_by::{
     GroupByLowerKind, build_group_by_stream, try_build_streaming_group_by,
@@ -3115,9 +3117,8 @@ fn build_length_preserving_select_stream_with_ctx(
 
 /// Builds a sort node given an input stream and the columns to sort by.
 ///
-/// The sort node is given a single plain key column with a directly sortable
-/// dtype; the key expressions are evaluated, cast or row encoded into a
-/// temporary column where that is not already the case.
+/// The sort node is given plain key columns with a directly sortable dtype. Keys that are not
+/// are evaluated or row encoded into a temporary column.
 pub(crate) fn build_sort_stream_with_ctx(
     input: PhysStream,
     by_column: Vec<ExprIR>,
@@ -3137,9 +3138,13 @@ pub(crate) fn build_sort_stream_with_ctx(
     assert_eq!(sort_options.descending.len(), by_column.len());
     assert_eq!(sort_options.nulls_last.len(), by_column.len());
 
+    // The dtype of literals is unknown until they are evaluated.
     let dtypes = by_column
         .iter()
-        .map(|e| e.dtype(&input_schema, ctx.expr_arena).cloned())
+        .map(|e| {
+            let dtype = e.dtype(&input_schema, ctx.expr_arena)?.clone();
+            dtype.materialize_unknown(true)
+        })
         .try_collect_vec()?;
     for (expr, dtype) in by_column.iter().zip(&dtypes) {
         polars_ensure!(
@@ -3150,63 +3155,56 @@ pub(crate) fn build_sort_stream_with_ctx(
         );
     }
 
-    let single_key_dtype = (dtypes.len() == 1).then(|| dtypes[0].clone());
-    // Enum and Decimal are sortable through their numeric physical
-    // representation, Categorical (also as extension storage) is not: its
-    // order is lexical.
-    let is_directly_sortable = |dtype: &DataType| {
-        matches!(
-            dtype,
-            DataType::String | DataType::Binary | DataType::BinaryOffset
-        ) || (!dtype.to_storage().is_categorical() && dtype.to_physical().is_primitive_numeric())
-    };
+    // The sort node cannot tell from the encoded keys whether the in-memory engine is stable.
+    let has_nulls = vec![true; dtypes.len()];
+    if dtypes.len() > 1 {
+        sort_options.maintain_order = is_arg_sort_stable(&dtypes, &has_nulls, &sort_options);
+    }
 
-    // The expression for a temporary key column, unless the key already is a
-    // plain column the node can sort on.
-    let first_key = by_column[0].clone();
-    let key_expr = match single_key_dtype {
-        Some(dtype) if is_directly_sortable(&dtype) => {
-            let node = first_key.node();
-            (!matches!(ctx.expr_arena.get(node), AExpr::Column(_)))
-                .then(|| AExprBuilder::new_from_node(node))
-        },
-        Some(DataType::Boolean) => Some(
-            AExprBuilder::new_from_node(first_key.node()).cast(DataType::UInt8, ctx.expr_arena),
-        ),
-        _ => {
-            let encoded = AExprBuilder::row_encode(
-                by_column,
-                dtypes,
+    // Keys that are not plain columns the node can sort on get a temporary column.
+    let mut keys = Vec::with_capacity(by_column.len());
+    let mut key_exprs = Vec::new();
+    for (i, (key, dtype)) in by_column.into_iter().zip(dtypes).enumerate() {
+        // The order of categoricals (also as extension storage) is lexical, so they are not
+        // sortable by their physical type.
+        let is_sortable = !dtype.to_storage().is_categorical() && is_sortable(&dtype.to_physical());
+        if is_sortable && matches!(ctx.expr_arena.get(key.node()), AExpr::Column(_)) {
+            keys.push(key);
+            continue;
+        }
+        let expr = if is_sortable {
+            AExprBuilder::new_from_node(key.node())
+        } else {
+            // The order is folded into the encoding, which has no nulls.
+            let descending = std::mem::take(&mut sort_options.descending[i]);
+            let nulls_last = std::mem::take(&mut sort_options.nulls_last[i]);
+            AExprBuilder::row_encode(
+                vec![key],
+                vec![dtype],
                 RowEncodingVariant::Ordered {
-                    descending: Some(std::mem::take(&mut sort_options.descending)),
-                    nulls_last: Some(std::mem::take(&mut sort_options.nulls_last)),
+                    descending: Some(vec![descending]),
+                    nulls_last: Some(vec![nulls_last]),
                 },
                 false,
                 ctx.expr_arena,
-            );
-            // The order is folded into the encoding, which has no nulls.
-            sort_options.descending = vec![false];
-            sort_options.nulls_last = vec![false];
-            Some(encoded)
-        },
-    };
+            )
+        };
+        let name = unique_column_name();
+        key_exprs.push(expr.expr_ir(name.clone()));
+        keys.push(AExprBuilder::col(name.clone(), ctx.expr_arena).expr_ir(name));
+    }
 
-    let added_key_column = key_expr.is_some();
-    let (input, key) = match key_expr {
-        None => (input, first_key),
-        Some(expr) => {
-            let key_name = unique_column_name();
-            let input =
-                build_hstack_stream_with_ctx(input, &[expr.expr_ir(key_name.clone())], ctx)?;
-            let key = AExprBuilder::col(key_name.clone(), ctx.expr_arena).expr_ir(key_name);
-            (input, key)
-        },
+    let added_key_column = !key_exprs.is_empty();
+    let input = if added_key_column {
+        build_hstack_stream_with_ctx(input, &key_exprs, ctx)?
+    } else {
+        input
     };
 
     let output_schema = input.output_schema(ctx.phys_sm).clone();
     let kind = PhysNodeKind::Sort {
         input,
-        by_column: vec![key],
+        by_column: keys,
         slice,
         sort_options,
         projection: None,

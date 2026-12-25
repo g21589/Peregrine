@@ -188,11 +188,9 @@ def test_sort_descending_nulls_last(descending: bool, nulls_last: bool) -> None:
 
 N_ROWS = 517
 
-PARTITION_ENV = {
-    "POLARS_SORT_PARTITION_THRESHOLD_BYTES": "1",
-    "POLARS_SORT_TARGET_BUCKET_BYTES": "1024",
-    "POLARS_SORT_BUILDER_MEMORY_BYTES": "65536",
-    "POLARS_SORT_SAMPLE_ROWS": "8",
+COMPRESS_ENV = {
+    # The first morsels are only compressed at the end.
+    "POLARS_SORT_COMPRESS_THRESHOLD_BYTES": "1024",
     "POLARS_IDEAL_MORSEL_SIZE": "7",
 }
 
@@ -208,7 +206,7 @@ SPILL_ENV = {
 def _apply_sort_mode(mode: str, plmonkeypatch: PlMonkeyPatch, tmp_path: Path) -> None:
     if mode == "in_memory":
         return
-    for name, value in PARTITION_ENV.items():
+    for name, value in COMPRESS_ENV.items():
         plmonkeypatch.setenv(name, value)
     if mode == "spilled":
         tmp_path.mkdir(exist_ok=True)
@@ -220,7 +218,7 @@ def _apply_sort_mode(mode: str, plmonkeypatch: PlMonkeyPatch, tmp_path: Path) ->
 @pytest.fixture(
     params=[
         "in_memory",
-        "partitioned",
+        "compressed",
         pytest.param("spilled", marks=[pytest.mark.write_disk, pytest.mark.slow]),
     ]
 )
@@ -457,6 +455,113 @@ def test_sort_multi_key_mixed_flags(
     )
 
 
+TIE_ROWS = 6000
+
+
+def _tied_frame() -> pl.DataFrame:
+    rng = np.random.default_rng(5)
+    words = [None, "", "a", "b\0", "b", "a string that is not inlined", "a string"]
+    idx = np.arange(TIE_ROWS)
+    return pl.DataFrame(
+        {
+            "int": rng.integers(-3, 3, TIE_ROWS),
+            "nulls": [None if v == 0 else int(v) for v in rng.integers(0, 4, TIE_ROWS)],
+            "float": rng.choice([0.0, -0.0, float("nan"), 1.5, -1e300], TIE_ROWS),
+            "wide": pl.Series(
+                [int(v) * 10**37 for v in rng.choice([-1, 0, 1], TIE_ROWS)],
+                dtype=pl.Int128,
+            ),
+            "bool": rng.choice([True, False], TIE_ROWS),
+            "string": [words[i] for i in rng.integers(0, 7, TIE_ROWS)],
+            "long": [f"{'x' * 20}{i}" for i in rng.integers(0, 12, TIE_ROWS)],
+            "list": [[int(i)] for i in rng.integers(0, 9, TIE_ROWS)],
+            "idx": idx,
+            "payload": [f"payload-{i % 97}" for i in range(TIE_ROWS)],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        ["int"],
+        ["bool"],
+        ["float"],
+        ["string"],
+        ["int", "bool"],
+        ["int", "nulls"],
+        ["string", "int"],
+        ["int", "string"],
+        ["nulls", "string", "bool"],
+        ["wide", "float"],
+        ["wide", "wide"],
+        ["bool", "wide", "nulls"],
+        ["long", "string"],
+        ["long", "wide", "string", "float"],
+        ["string", "list"],
+        ["int", "string", "idx"],
+    ],
+)
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("nulls_last", [False, True])
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_sort_ties_match_in_memory(
+    sort_mode: str,
+    keys: list[str],
+    descending: bool,
+    nulls_last: bool,
+    maintain_order: bool,
+) -> None:
+    lf = _tied_frame().lazy()
+    if len(keys) > 1:
+        flags = [descending != (i == 1) for i in range(len(keys))]
+    else:
+        flags = [descending]
+    assert_sort_matches_in_memory(
+        lf.sort(
+            keys,
+            descending=flags,
+            nulls_last=nulls_last,
+            maintain_order=maintain_order,
+        ),
+        keys,
+        exact=True,
+    )
+
+
+@pytest.mark.parametrize("key", ["int", "bool", "float", "string", "nulls"])
+@pytest.mark.parametrize("input_descending", [False, True])
+@pytest.mark.parametrize("input_nulls_last", [False, True])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("nulls_last", [False, True])
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_sort_ties_of_sorted_input_match_in_memory(
+    sort_mode: str,
+    key: str,
+    input_descending: bool,
+    input_nulls_last: bool,
+    descending: bool,
+    nulls_last: bool,
+    maintain_order: bool,
+) -> None:
+    # The in-memory engine reverses an input that is flagged as sorted the other way.
+    df = _tied_frame().sort(
+        key, descending=input_descending, nulls_last=input_nulls_last
+    )
+    assert df[key].flags["SORTED_DESC" if input_descending else "SORTED_ASC"]
+    lf = df.lazy().filter(pl.col("idx") % 7 != 3)
+    assert_sort_matches_in_memory(
+        lf.sort(
+            key,
+            descending=descending,
+            nulls_last=nulls_last,
+            maintain_order=maintain_order,
+        ),
+        [key],
+        exact=True,
+    )
+
+
 def test_sort_stability_with_duplicate_keys(sort_mode: str) -> None:
     keys = pl.Series("k", [i % 5 for i in range(N_ROWS)], dtype=pl.Int32)
     lf = _payload(keys).lazy()
@@ -529,7 +634,7 @@ def test_sort_slice(
 
 
 @pytest.mark.parametrize("nulls_last", [False, True])
-def test_sort_slice_inside_null_bucket(sort_mode: str, nulls_last: bool) -> None:
+def test_sort_slice_inside_nulls(sort_mode: str, nulls_last: bool) -> None:
     lf = _payload(DEGENERATE_KEYS["mostly_null"]).lazy()
     offset = 0 if not nulls_last else 300
     assert_sort_matches_in_memory(
@@ -556,7 +661,7 @@ def test_sort_head_and_tail(sort_mode: str) -> None:
     )
 
 
-def test_sort_head_stops_mid_bucket(sort_mode: str) -> None:
+def test_sort_head_stops_mid_input(sort_mode: str) -> None:
     lf = _payload(DEGENERATE_KEYS["periodic"]).lazy()
     assert_sort_matches_in_memory(
         lf.sort("k", maintain_order=True).head(9),
@@ -587,26 +692,33 @@ def test_sort_object_key_raises() -> None:
         lf.sort("o").collect(engine="streaming")
 
 
-def test_sort_fewer_rows_than_buckets(
-    plmonkeypatch: PlMonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("morsel_size", ["1", "100", "10000"])
+@pytest.mark.parametrize("threshold", ["0", "10000"])
+def test_sort_morsel_sizes(
+    plmonkeypatch: PlMonkeyPatch, morsel_size: str, threshold: str
 ) -> None:
-    _apply_sort_mode("partitioned", plmonkeypatch, tmp_path)
-    plmonkeypatch.setenv("POLARS_SORT_MAX_BUCKETS", "64")
-    plmonkeypatch.setenv("POLARS_SORT_TARGET_BUCKET_BYTES", "1")
-    keys = pl.Series("k", [5, 1, 3, None, 2], dtype=pl.Int32)
-    lf = _payload(keys).lazy()
-    assert_sort_matches_in_memory(lf.sort("k", maintain_order=True), ["k"], exact=True)
+    plmonkeypatch.setenv("POLARS_SORT_COMPRESS_THRESHOLD_BYTES", threshold)
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", morsel_size)
+    few_rows = pl.Series("k", [5, 1, 3, None, 2], dtype=pl.Int32)
+    for keys in [few_rows, DIRECT_KEYS["i32"]]:
+        lf = _payload(keys).lazy().sort("k", maintain_order=True)
+        assert_sort_matches_in_memory(lf, ["k"], exact=True)
 
 
-@pytest.mark.parametrize("max_buckets", ["2", "4", "256"])
-def test_sort_bucket_counts(
-    plmonkeypatch: PlMonkeyPatch, tmp_path: Path, max_buckets: str
-) -> None:
-    _apply_sort_mode("partitioned", plmonkeypatch, tmp_path)
-    plmonkeypatch.setenv("POLARS_SORT_MAX_BUCKETS", max_buckets)
-    plmonkeypatch.setenv("POLARS_SORT_SAMPLE_ROWS", "512")
-    lf = _payload(DIRECT_KEYS["i32"]).lazy()
-    assert_sort_matches_in_memory(lf.sort("k", maintain_order=True), ["k"], exact=True)
+@pytest.mark.parametrize("key", ["k", "idx"])
+def test_sort_payload_dtypes(sort_mode: str, key: str) -> None:
+    payload = [s.alias(name) for name, s in (DIRECT_KEYS | ROW_ENCODED_KEYS).items()]
+    df = _payload(DIRECT_KEYS["string"]).with_columns(payload)
+    df = df.with_columns(
+        f64_third=pl.col("f64") / 3,
+        decimal_wide=pl.col("i64").cast(pl.Decimal(38, 0)) * 10**30,
+        nested=pl.struct("list", "struct", "string"),
+        long=pl.format("a long text about {} and {}", "idx", "string"),
+        scalar=pl.lit("x"),
+    )
+    assert_sort_matches_in_memory(
+        df.lazy().sort(key, descending=True), [key], exact=True
+    )
 
 
 def test_sort_key_only_frame(sort_mode: str) -> None:
@@ -633,9 +745,17 @@ def test_sort_expression_sort_and_sort_by(sort_mode: str) -> None:
     )
 
 
-@pytest.mark.parametrize("keys", [[pl.col("k").abs()], [pl.col("k"), pl.col("idx")]])
+@pytest.mark.parametrize(
+    ("keys", "columns"),
+    [
+        ([pl.col("k").abs()], 4),
+        ([pl.col("k"), pl.struct("idx")], 4),
+        # Several columns need no temporary key.
+        ([pl.col("k"), pl.col("idx")], 3),
+    ],
+)
 def test_sort_fused_projection_temporary_key(
-    sort_mode: str, keys: list[pl.Expr]
+    sort_mode: str, keys: list[pl.Expr], columns: int
 ) -> None:
     q = (
         _payload(DIRECT_KEYS["i32"])
@@ -645,7 +765,7 @@ def test_sort_fused_projection_temporary_key(
     )
     plan = q.show_graph(engine="streaming", plan_stage="physical", raw_output=True)
     assert any(
-        r"sort\n" in line and "project 2 / 4: pad, idx" in line
+        r"sort\n" in line and f"project 2 / {columns}: pad, idx" in line
         for line in plan.splitlines()
     ), plan
     assert_sort_matches_in_memory(q, [], exact=True)
@@ -676,7 +796,7 @@ def test_sort_fused_projection_direct_key(
     assert_sort_matches_in_memory(q, [], exact=True, optimizations=opts)
 
 
-def test_sort_fused_projection_null_bucket(sort_mode: str) -> None:
+def test_sort_fused_projection_nulls(sort_mode: str) -> None:
     q = (
         _payload(DEGENERATE_KEYS["mostly_null"])
         .lazy()
@@ -721,7 +841,7 @@ def test_sort_feeds_sorted_group_by(sort_mode: str) -> None:
 
 # Spilling is left out: the in-memory sink drops the sorted flag of every frame
 # it spills, independently of where that frame came from.
-@pytest.mark.parametrize("mode", ["in_memory", "partitioned"])
+@pytest.mark.parametrize("mode", ["in_memory", "compressed"])
 def test_sort_sets_sorted_flag(
     plmonkeypatch: PlMonkeyPatch, tmp_path: Path, mode: str
 ) -> None:

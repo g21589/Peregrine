@@ -19,7 +19,7 @@ impl Spillable for DataFrame {
     }
 
     async fn spill(&self, _context_id: &str) -> Self::Spilled {
-        Arc::new(CompressedFrame::new(self.clone()))
+        Arc::new(CompressedFrame::new(self))
     }
 
     fn spilled_bytes(spilled: &Self::Spilled) -> u64 {

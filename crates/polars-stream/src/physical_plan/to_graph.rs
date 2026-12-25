@@ -31,7 +31,7 @@ use recursive::recursive;
 use slotmap::{DenseSlotMap, SecondaryMap};
 
 use super::scalar_window::scalar_window_params;
-use super::{PhysNode, PhysNodeKey, PhysNodeKind};
+use super::{PhysNode, PhysNodeKey, PhysNodeKind, adds_floats};
 use crate::execute::StreamingExecutionState;
 use crate::expression::StreamExpr;
 use crate::graph::{Graph, GraphNodeKey};
@@ -159,6 +159,10 @@ fn to_graph_rec<'a>(
             } else {
                 nodes::in_memory_source::InMemorySourceNode::new(df.clone(), MorselSeq::default())
             },
+            [],
+        ),
+        CompressedSource { table, rows } => ctx.graph.add_node(
+            nodes::compressed_source::CompressedSourceNode::new(table.clone(), rows.clone()),
             [],
         ),
         SinkMultiple { sinks } => {
@@ -346,11 +350,13 @@ fn to_graph_rec<'a>(
 
             let mut reductions = Vec::with_capacity(exprs.len());
             let mut inputs = Vec::with_capacity(reductions.len());
+            let mut rounds = Vec::with_capacity(reductions.len());
 
             for e in exprs {
                 let (red, input_nodes) =
                     into_reduction(e.node(), ctx.expr_arena, input_schema, false)?;
                 reductions.push(red);
+                rounds.push(adds_floats(ctx.expr_arena.get(e.node())));
 
                 let input_phys_exprs = input_nodes
                     .iter()
@@ -367,7 +373,12 @@ fn to_graph_rec<'a>(
             }
 
             ctx.graph.add_node(
-                nodes::reduce::ReduceNode::new(inputs, reductions, node.output_schema(0).clone()),
+                nodes::reduce::ReduceNode::new(
+                    inputs,
+                    reductions,
+                    rounds,
+                    node.output_schema(0).clone(),
+                ),
                 [(input_key, input.port)],
             )
         },
@@ -797,26 +808,23 @@ fn to_graph_rec<'a>(
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let projection = projection.as_ref().map(|(names, _)| names.to_vec());
-            let [by] = by_column.as_slice() else {
-                unreachable!()
-            };
-            let AExpr::Column(key) = ctx.expr_arena.get(by.node()) else {
-                unreachable!()
-            };
-            let key = key.clone();
+            let keys = by_column
+                .iter()
+                .map(|by| match ctx.expr_arena.get(by.node()) {
+                    AExpr::Column(name) => name.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
 
             let input_key = to_graph_rec(input.node, ctx)?;
-            ctx.add_node_with_metrics(
-                |registry| {
-                    nodes::sort::SortNode::new(
-                        key,
-                        input_schema,
-                        projection,
-                        *slice,
-                        sort_options.clone(),
-                        registry.task_metrics(),
-                    )
-                },
+            ctx.graph.add_node(
+                nodes::sort::SortNode::new(
+                    keys,
+                    input_schema,
+                    projection,
+                    *slice,
+                    sort_options.clone(),
+                ),
                 [(input_key, input.port)],
             )
         },

@@ -23,6 +23,14 @@ KNOWN_DIFFERENCES = {
     "tests.unit.meta.test_init::test_version": (
         "looks up the distribution `polars`, which Peregrine installs as `peregrine-df`"
     ),
+    # The same queries are in Peregrine's copy of this test, which compares their results.
+    **{
+        "tests.unit.streaming.test_streaming_sort"
+        f"::test_sort_fused_projection_temporary_key[{mode}-keys1]": (
+            "expects a temporary key column in the plan, but Peregrine sorts by several columns"
+        )
+        for mode in ("in_memory", "partitioned")
+    },
 }
 
 

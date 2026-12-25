@@ -4,6 +4,7 @@ use polars_core::frame::column::ScalarColumn;
 use polars_core::prelude::Column;
 use polars_core::schema::{Schema, SchemaExt};
 use polars_expr::reduce::GroupedReduction;
+use polars_utils::IdxSize;
 use polars_utils::itertools::Itertools;
 
 use super::compute_node_prelude::*;
@@ -14,6 +15,7 @@ enum ReduceState {
     Sink {
         selectors: Vec<Vec<StreamExpr>>,
         reductions: Vec<Box<dyn GroupedReduction>>,
+        rounds: Vec<bool>,
     },
     Source(Option<DataFrame>),
     Done,
@@ -25,15 +27,20 @@ pub struct ReduceNode {
 }
 
 impl ReduceNode {
+    /// `rounds` tells for every reduction whether it adds up floats. Then the morsels are reduced
+    /// on their own and combined in order, as the in-memory engine does with chunks. This way, the
+    /// result does not depend on which pipeline gets which morsel.
     pub fn new(
         selectors: Vec<Vec<StreamExpr>>,
         reductions: Vec<Box<dyn GroupedReduction>>,
+        rounds: Vec<bool>,
         output_schema: Arc<Schema>,
     ) -> Self {
         Self {
             state: ReduceState::Sink {
                 selectors,
                 reductions,
+                rounds,
             },
             output_schema,
         }
@@ -42,6 +49,7 @@ impl ReduceNode {
     fn spawn_sink<'env, 's>(
         selectors: &'env [Vec<StreamExpr>],
         reductions: &'env mut [Box<dyn GroupedReduction>],
+        rounds: &'env [bool],
         scope: &'s TaskScope<'s, 'env>,
         recv: RecvPort<'_>,
         state: &'s StreamingExecutionState,
@@ -61,12 +69,16 @@ impl ReduceNode {
                     .collect();
 
                 scope.spawn_task(TaskPriority::High, async move {
+                    let mut seqs: Vec<MorselSeq> = Vec::new();
                     let mut in_columns = Vec::new();
                     let mut in_column_refs = Vec::new();
                     while let Ok(morsel) = recv.recv().await {
                         let seq = morsel.seq();
                         let df = morsel.into_df().await;
-                        for (reducer, selector_set) in local_reducers.iter_mut().zip(selectors) {
+                        seqs.push(seq);
+                        for ((reducer, selector_set), rounds) in
+                            local_reducers.iter_mut().zip(selectors).zip(rounds)
+                        {
                             for selector in selector_set {
                                 let col =
                                     selector.evaluate(&df, &state.in_memory_exec_state).await?;
@@ -75,7 +87,13 @@ impl ReduceNode {
                             for c in in_columns.iter() {
                                 in_column_refs.push(c);
                             }
-                            reducer.update_group(&in_column_refs, 0, seq.to_u64())?;
+                            let mut group = 0;
+                            if *rounds {
+                                // Every morsel gets a group of its own.
+                                reducer.resize(seqs.len() as IdxSize);
+                                group = seqs.len() as IdxSize - 1;
+                            }
+                            reducer.update_group(&in_column_refs, group, seq.to_u64())?;
                             in_column_refs.clear();
                             in_column_refs =
                                 in_column_refs.into_iter().map(|_| unreachable!()).collect(); // Clear lifetimes.
@@ -83,18 +101,32 @@ impl ReduceNode {
                         }
                     }
 
-                    PolarsResult::Ok(local_reducers)
+                    PolarsResult::Ok((local_reducers, seqs))
                 })
             })
             .collect();
 
         join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-            for task in parallel_tasks {
-                let local_reducers = task.await?;
-                for (r1, r2) in reductions.iter_mut().zip(local_reducers) {
-                    r1.resize(1);
-                    unsafe {
-                        r1.combine_subset(&*r2, &[0], &[0])?;
+            let mut locals = Vec::with_capacity(parallel_tasks.len());
+            let mut morsels = Vec::new();
+            for (pipeline, task) in parallel_tasks.into_iter().enumerate() {
+                let (local_reducers, seqs) = task.await?;
+                morsels.extend(seqs.into_iter().zip(0..).map(|(seq, i)| (seq, pipeline, i)));
+                locals.push(local_reducers);
+            }
+            morsels.sort_unstable();
+
+            for (i, (reduction, rounds)) in reductions.iter_mut().zip(rounds).enumerate() {
+                reduction.resize(1);
+                if *rounds {
+                    for (_, pipeline, group) in &morsels {
+                        unsafe {
+                            reduction.combine_subset(&*locals[*pipeline][i], &[*group], &[0])?
+                        };
+                    }
+                } else {
+                    for local_reducers in &locals {
+                        unsafe { reduction.combine_subset(&*local_reducers[i], &[0], &[0])? };
                     }
                 }
             }
@@ -194,10 +226,19 @@ impl ComputeNode for ReduceNode {
             ReduceState::Sink {
                 selectors,
                 reductions,
+                rounds,
             } => {
                 assert!(send_ports[0].is_none());
                 let recv_port = recv_ports[0].take().unwrap();
-                Self::spawn_sink(selectors, reductions, scope, recv_port, state, join_handles)
+                Self::spawn_sink(
+                    selectors,
+                    reductions,
+                    rounds,
+                    scope,
+                    recv_port,
+                    state,
+                    join_handles,
+                )
             },
             ReduceState::Source(df) => {
                 assert!(recv_ports[0].is_none());

@@ -7,42 +7,45 @@
 //! [`DerivedFrame`].
 
 use std::any::Any;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use polars_core::chunked_array::cast::CastOptions;
+use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::prelude::*;
+use polars_core::series::IsSorted;
+use polars_core::utils::accumulate_dataframes_vertical;
+#[cfg(feature = "dynamic_group_by")]
+use polars_defs::time::group_by::ClosedWindow;
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::prelude::*;
 use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
+use polars_stream::adds_floats;
+use polars_stream::compressed_table::{CompressedScan, CompressedTable, CompressedTableBuilder};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::source_file::Pin;
 use polars_utils::unitvec;
 
-use super::run_in_memory_query;
 use crate::prelude::*;
 
 /// The flags to run an operation on deferred DataFrames with. The operation has to raise the same
 /// errors as on any other DataFrame (`EAGER`), but its plan is optimized as a lazy one.
-fn deferred_opt_flags(engine: Engine) -> OptFlags {
+///
+/// Set `sees_input_order` if the order in which rows with equal keys are returned depends on the
+/// order of the input, though the plan says that it does not matter.
+fn deferred_opt_flags(sees_input_order: bool) -> OptFlags {
     // Reordered joins return their rows in another order.
     let flags = (OptFlags::default() | OptFlags::EAGER) - OptFlags::JOIN_ORDER;
-    match engine {
-        // This engine keeps rows with equal keys in their order in most sorts, even if it was not
-        // asked to. So the order of the rows that are sorted matters, which these ignore.
-        Engine::InMemory => {
-            flags
-                - OptFlags::SORT_COLLAPSE
-                - OptFlags::CHECK_ORDER_OBSERVE
-                - OptFlags::SLICE_PUSHDOWN
-        },
-        // Here, `make_sorts_stable` has that effect.
-        _ => flags,
+    if sees_input_order {
+        flags - OptFlags::SORT_COLLAPSE - OptFlags::CHECK_ORDER_OBSERVE - OptFlags::SLICE_PUSHDOWN
+    } else {
+        flags
     }
 }
 
 pub(super) fn is_deferred(flags: OptFlags) -> bool {
-    flags.contains(deferred_opt_flags(Engine::InMemory))
+    flags.contains(deferred_opt_flags(true))
 }
 
 fn pin(sources: &ScanSources) -> Option<&Arc<Pin>> {
@@ -55,8 +58,7 @@ fn pin(sources: &ScanSources) -> Option<&Arc<Pin>> {
     }
 }
 
-/// Keeps rows with equal keys in their order if the streaming engine sorts them. It would return
-/// them in any order.
+/// Tells the optimizer that sorts keep rows with equal keys in their order.
 pub(super) fn make_sorts_stable(top: Node, flags: OptFlags, ir: &mut Arena<IR>) {
     if !flags.contains(OptFlags::CHECK_ORDER_OBSERVE) {
         return;
@@ -78,24 +80,164 @@ pub(super) fn engine_for(ldf: &LazyFrame) -> PolarsResult<Option<(Engine, OptFla
     }
     let plan = ldf.deferred_ir()?;
     let mut nodes = plan.lp_arena.iter(plan.lp_top);
-    let mut can_stream = nodes.all(|(_, node)| can_stream(node, &plan.expr_arena));
-
-    let is_sort = |(_, node): (Node, &IR)| matches!(node, IR::Sort { slice: None, .. });
-    if can_stream && plan.lp_arena.iter(plan.lp_top).any(is_sort) {
-        // Sorting all rows is slower in the streaming engine. This is not needed if the operation
-        // ignores the order or needs only some of the rows.
-        let ldf = ldf.clone();
-        let plan = ldf
-            .with_optimizations(deferred_opt_flags(Engine::Streaming))
-            .to_alp_optimized()?;
-        can_stream = !plan.lp_arena.iter(plan.lp_top).any(is_sort);
-    }
+    let can_stream = nodes.all(|(_, node)| can_stream(node, &plan));
+    let sees_input_order = !can_stream
+        || (plan.lp_arena.iter(plan.lp_top)).any(|(_, node)| !sorts_are_stable(node, &plan));
     let engine = if can_stream {
         Engine::Streaming
     } else {
         Engine::InMemory
     };
-    Ok(Some((engine, deferred_opt_flags(engine))))
+    Ok(Some((engine, deferred_opt_flags(sees_input_order))))
+}
+
+/// Whether a column can carry the flag that it is sorted, either way if `descending` is `None`.
+/// The in-memory engine reverses such a column to sort it the other way, and with it the order of
+/// rows with equal keys.
+fn may_be_flagged_as_sorted(
+    node: Node,
+    name: &PlSmallStr,
+    descending: Option<bool>,
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+    seen: &mut PlHashSet<(Node, PlSmallStr, Option<bool>)>,
+) -> bool {
+    if !seen.insert((node, name.clone(), descending)) {
+        // One flag is enough, so the first visit gave no other answer.
+        return false;
+    }
+    let mut in_input =
+        |input: Node, name| may_be_flagged_as_sorted(input, name, descending, ir, exprs, seen);
+    let computed = match ir.get(node) {
+        IR::Filter { input, .. } | IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
+            return in_input(*input, name);
+        },
+        IR::HConcat { inputs, .. } => {
+            return inputs
+                .iter()
+                .any(|input| ir.get(*input).schema(ir).contains(name) && in_input(*input, name));
+        },
+        IR::Join {
+            input_left,
+            input_right,
+            ..
+        } => {
+            let mut inputs = [*input_left, *input_right]
+                .into_iter()
+                .filter(|input| ir.get(*input).schema(ir).contains(name))
+                .peekable();
+            // Neither input has a column that is renamed.
+            return inputs.peek().is_none() || inputs.any(|input| in_input(input, name));
+        },
+        IR::Sort {
+            input,
+            by_column,
+            sort_options,
+            ..
+        } => {
+            return if by_column[0].output_name() == name {
+                descending.is_none_or(|descending| descending == sort_options.descending[0])
+            } else {
+                // A sort that has nothing to do keeps the flags.
+                in_input(*input, name)
+            };
+        },
+        IR::DataFrameScan { df, .. } => {
+            return df.column(name).map_or(true, |c| match c.is_sorted_flag() {
+                IsSorted::Ascending => descending != Some(true),
+                IsSorted::Descending => descending != Some(false),
+                IsSorted::Not => false,
+            });
+        },
+        // Files are read without flags.
+        #[cfg(feature = "parquet")]
+        IR::Scan { scan_type, .. } if matches!(**scan_type, FileScanIR::Parquet { .. }) => {
+            return false;
+        },
+        IR::Scan { scan_type, .. } => {
+            let FileScanIR::Anonymous { options, function } = scan_type.as_ref() else {
+                return true;
+            };
+            let Some(derived) = derived(options, function) else {
+                return true;
+            };
+            let Ok(plan) = LazyFrame::from(derived.plan.clone()).deferred_ir() else {
+                return true;
+            };
+            let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+            let seen = &mut Default::default();
+            return may_be_flagged_as_sorted(plan.lp_top, name, descending, ir, exprs, seen);
+        },
+        IR::Select { input, expr, .. } => expr
+            .iter()
+            .find(|e| e.output_name() == name)
+            .map(|e| (*input, e)),
+        IR::HStack {
+            input, exprs: new, ..
+        } => match new.iter().find(|e| e.output_name() == name) {
+            Some(e) => Some((*input, e)),
+            None => return in_input(*input, name),
+        },
+        _ => None,
+    };
+    let Some((input, expr)) = computed else {
+        return true;
+    };
+    if let AExpr::Column(name) = exprs.get(expr.node()) {
+        return in_input(input, name);
+    }
+    let mut leaves = aexpr_to_leaf_names_iter(expr.node(), exprs).peekable();
+    // Literals are flagged.
+    leaves.peek().is_none()
+        || !is_simple(expr.node(), &ir.get(input).schema(ir), exprs)
+        || leaves.any(|name| may_be_flagged_as_sorted(input, name, None, ir, exprs, seen))
+}
+
+/// Whether it is known that all sorts of this node keep rows with equal keys in their order.
+fn sorts_are_stable(node: &IR, plan: &IRPlan) -> bool {
+    match node {
+        IR::Sort {
+            input,
+            by_column,
+            sort_options,
+            ..
+        } => {
+            let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
+            let dtypes: Option<Vec<_>> = by_column
+                .iter()
+                .map(|by| {
+                    let dtype = by.dtype(&schema, &plan.expr_arena).ok()?;
+                    // The dtype of literals is unknown until they are evaluated.
+                    dtype.clone().materialize_unknown(true).ok()
+                })
+                .collect();
+            let has_nulls = vec![true; by_column.len()];
+            if let ([by], false) = (by_column.as_slice(), sort_options.maintain_order) {
+                let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+                let reverse = Some(!sort_options.descending[0]);
+                let AExpr::Column(name) = exprs.get(by.node()) else {
+                    return false;
+                };
+                if may_be_flagged_as_sorted(
+                    *input,
+                    name,
+                    reverse,
+                    ir,
+                    exprs,
+                    &mut Default::default(),
+                ) {
+                    return false;
+                }
+            }
+            dtypes.is_some_and(|dtypes| is_arg_sort_stable(&dtypes, &has_nulls, sort_options))
+        },
+        _ => {
+            let is_unstable_sort = |ae: &AExpr| matches!(ae, AExpr::SortBy { sort_options, .. } if !sort_options.maintain_order);
+            !node
+                .exprs()
+                .any(|e| has_aexpr(e.node(), &plan.expr_arena, is_unstable_sort))
+        },
+    }
 }
 
 fn is_pinned_file(plan: &DslPlan) -> bool {
@@ -213,7 +355,7 @@ impl LazyFrame {
             schema: schema.clone(),
             contents: Mutex::new(DerivedColumns {
                 height,
-                columns: PlHashMap::default(),
+                ..Default::default()
             }),
         };
         let args = ScanArgsAnonymous {
@@ -230,14 +372,51 @@ impl LazyFrame {
 
     fn deferred_ir(&self) -> PolarsResult<IRPlan> {
         self.clone()
-            .with_optimizations(deferred_opt_flags(Engine::Streaming))
+            .with_optimizations(deferred_opt_flags(false))
             .to_alp()
+    }
+}
+
+/// Whether an aggregation gives the same result however it splits up its rows.
+#[cfg(feature = "dynamic_group_by")]
+fn never_rounds(agg: &ExprIR, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
+    let selects_a_value = match exprs.get(agg.node()) {
+        AExpr::Len => true,
+        AExpr::Agg(
+            IRAggExpr::Min { input, .. }
+            | IRAggExpr::Max { input, .. }
+            | IRAggExpr::First(input)
+            | IRAggExpr::Last(input),
+        ) => matches!(exprs.get(*input), AExpr::Column(_)),
+        _ => false,
+    };
+    selects_a_value
+        || !has_aexpr(agg.node(), exprs, |ae| {
+            ae.to_dtype(&ToFieldContext::new(exprs, schema))
+                .map_or(true, |dtype| dtype.is_float())
+        })
+}
+
+/// Whether an expression returns distinct values in any order.
+fn has_unordered_values(ae: &AExpr) -> bool {
+    use IRFunctionExpr as F;
+    match ae {
+        AExpr::Function { function, .. } => match function {
+            F::Unique(maintain_order) => !maintain_order,
+            #[cfg(feature = "dtype-struct")]
+            F::ValueCounts { sort, .. } => !sort,
+            #[cfg(feature = "mode")]
+            F::Mode { maintain_order } => !maintain_order,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
 /// Whether the streaming engine gives the same result as the in-memory engine, which runs
 /// operations on other DataFrames.
-fn can_stream(node: &IR, exprs: &Arena<AExpr>) -> bool {
+fn can_stream(node: &IR, plan: &IRPlan) -> bool {
+    let exprs = &plan.expr_arena;
     // A user function has to get whole columns, and to be called as often as before.
     let is_user_function = |ae: &AExpr| {
         matches!(
@@ -245,10 +424,25 @@ fn can_stream(node: &IR, exprs: &Arena<AExpr>) -> bool {
             AExpr::AnonymousFunction { .. } | AExpr::AnonymousAgg { .. }
         )
     };
-    if node
-        .exprs()
-        .any(|e| has_aexpr(e.node(), exprs, is_user_function))
-    {
+    // The streaming engine returns rows with equal keys in the same order as the in-memory engine
+    // if it knows the types of all keys and can use many threads.
+    let is_unstable_sort = |ae: &AExpr| {
+        matches!(
+            ae,
+            AExpr::SortBy { by, sort_options, .. } if by.len() > 1 && !sort_options.maintain_order
+        )
+    };
+    if node.exprs().any(|e| {
+        has_aexpr(e.node(), exprs, |ae| {
+            is_user_function(ae) || is_unstable_sort(ae)
+        })
+    }) {
+        return false;
+    }
+    // The streaming engine returns the values in another order each time, but values that are
+    // computed in the same operation have to match.
+    let nodes = node.exprs().flat_map(|e| exprs.iter(e.node()));
+    if nodes.filter(|(_, ae)| has_unordered_values(ae)).count() > 1 {
         return false;
     }
     match node {
@@ -256,8 +450,40 @@ fn can_stream(node: &IR, exprs: &Arena<AExpr>) -> bool {
         // is an error in the in-memory engine.
         IR::Select { expr, .. } => expr.len() == 1 || expr.iter().all(|e| e.is_known_length(exprs)),
         IR::HStack { exprs: new, .. } => new.iter().all(|e| e.is_known_length(exprs)),
-        // The streaming engine does not check that the index is sorted.
-        IR::GroupBy { options, .. } => !options.is_dynamic(),
+        IR::Sort {
+            input,
+            by_column,
+            sort_options,
+            ..
+        } if !sorts_are_stable(node, plan) => {
+            let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
+            sort_options.multithreaded
+                && by_column.iter().all(|by| {
+                    by.dtype(&schema, exprs)
+                        .is_ok_and(|dtype| !dtype.to_storage().is_categorical() && !dtype.is_null())
+                })
+        },
+        // Overlapping windows can share the rounding errors of float sums, which then depend on
+        // how the rows are split.
+        #[cfg(feature = "dynamic_group_by")]
+        IR::GroupBy {
+            input,
+            keys,
+            aggs,
+            options,
+            ..
+        } if options.rolling.is_some() || options.dynamic.is_some() => {
+            let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
+            let is_overlapping = options
+                .dynamic
+                .as_ref()
+                .is_none_or(|o| match o.closed_window {
+                    ClosedWindow::Both => o.period >= o.every,
+                    _ => o.period > o.every,
+                });
+            keys.is_empty()
+                && (!is_overlapping || aggs.iter().all(|agg| never_rounds(agg, &schema, exprs)))
+        },
         // Other row order.
         #[cfg(feature = "pivot")]
         IR::MapFunction {
@@ -552,9 +778,13 @@ struct DerivedFrame {
     contents: Mutex<DerivedColumns>,
 }
 
+#[derive(Default)]
 struct DerivedColumns {
     height: Option<usize>,
+    /// Small results, or those that cannot be compressed.
     columns: PlHashMap<PlSmallStr, Column>,
+    /// Set once a result is large. Then `columns` is not used.
+    table: Option<CompressedTable>,
 }
 
 const DERIVED: &str = "DERIVED DATAFRAME";
@@ -567,39 +797,169 @@ fn derived<'a>(
     (options.fmt_str == DERIVED).then(|| function.as_any().downcast_ref())?
 }
 
+/// Rows of some columns.
+enum StoredRows {
+    Plain(DataFrame),
+    Compressed(CompressedTable),
+}
+
+impl StoredRows {
+    fn read(self, schema: &Schema) -> PolarsResult<DataFrame> {
+        match self {
+            Self::Plain(df) => Ok(df),
+            Self::Compressed(table) => table.read(0..table.height(), schema),
+        }
+    }
+
+    fn compress(self) -> CompressedTable {
+        match self {
+            Self::Plain(df) => {
+                let mut builder = CompressedTableBuilder::default();
+                for start in (0..df.height()).step_by(CompressedTable::BLOCK_ROWS) {
+                    builder.push(df.slice((start, CompressedTable::BLOCK_ROWS)));
+                }
+                builder.finish()
+            },
+            Self::Compressed(table) => table,
+        }
+    }
+}
+
+/// Results that take less memory than this are not compressed. `PEREGRINE_COMPRESS_MIN_MB`.
+fn min_compressed_bytes() -> usize {
+    let mb = match std::env::var("PEREGRINE_COMPRESS_MIN_MB") {
+        Ok(mb) => mb
+            .parse::<f64>()
+            .unwrap_or_else(|_| panic!("invalid value for PEREGRINE_COMPRESS_MIN_MB: {mb}")),
+        Err(_) => 16.0,
+    };
+    (mb * 1024.0 * 1024.0) as usize
+}
+
+/// Collects the result of an operation on deferred DataFrames, compressed if it is large. The
+/// rows are the same as those that `collect` returns.
+fn collect_stored(ldf: LazyFrame, schema: &Schema) -> PolarsResult<StoredRows> {
+    let has_objects = schema.iter_values().any(|dtype| dtype.contains_objects());
+    let can_stream = matches!(engine_for(&ldf)?, Some((Engine::Streaming, _)));
+    let min_compressed_bytes = min_compressed_bytes();
+    if has_objects || !can_stream {
+        let df = ldf.collect()?;
+        let is_small = df.estimated_size(false) < min_compressed_bytes;
+        let rows = StoredRows::Plain(df);
+        return Ok(if has_objects || is_small {
+            rows
+        } else {
+            StoredRows::Compressed(rows.compress())
+        });
+    }
+
+    #[derive(Default)]
+    struct Sink {
+        /// The first frames, until they are large enough.
+        frames: Vec<DataFrame>,
+        bytes: usize,
+        builder: Option<CompressedTableBuilder>,
+    }
+
+    let sink = Arc::new(Mutex::new(Sink::default()));
+    let callback = {
+        let sink = sink.clone();
+        PlanCallback::new(move |df: DataFrame| {
+            let mut sink = sink.lock().unwrap();
+            if let Some(builder) = &mut sink.builder {
+                builder.push(df);
+                return Ok(false);
+            }
+            sink.bytes += df.estimated_size(false);
+            sink.frames.push(df);
+            if sink.bytes >= min_compressed_bytes {
+                let mut builder = CompressedTableBuilder::default();
+                sink.frames.drain(..).for_each(|df| builder.push(df));
+                sink.builder = Some(builder);
+            }
+            Ok(false)
+        })
+    };
+    ldf.sink_batches(
+        callback,
+        true,
+        NonZeroUsize::new(CompressedTable::BLOCK_ROWS),
+    )?
+    .collect_with_engine(Engine::Streaming)?;
+    let sink = std::mem::take(&mut *sink.lock().unwrap());
+    Ok(match sink.builder {
+        Some(builder) => StoredRows::Compressed(builder.finish()),
+        None if sink.frames.is_empty() => StoredRows::Plain(DataFrame::empty_with_schema(schema)),
+        None => StoredRows::Plain(accumulate_dataframes_vertical(sink.frames)?),
+    })
+}
+
+impl DerivedColumns {
+    fn contains(&self, name: &str) -> bool {
+        match &self.table {
+            Some(table) => table.contains(name),
+            None => self.columns.contains_key(name),
+        }
+    }
+
+    fn insert(&mut self, rows: StoredRows) -> PolarsResult<()> {
+        match rows {
+            StoredRows::Plain(df) if self.table.is_none() => {
+                self.height = Some(df.height());
+                let columns = df.into_columns().into_iter();
+                self.columns.extend(columns.map(|c| (c.name().clone(), c)));
+            },
+            rows => {
+                let mut table = rows.compress();
+                self.height = Some(table.height());
+                if !self.columns.is_empty() {
+                    let columns = self.columns.drain().map(|(_, c)| c).collect();
+                    table.extend(
+                        StoredRows::Plain(DataFrame::new(table.height(), columns)?).compress(),
+                    );
+                }
+                match &mut self.table {
+                    Some(stored) => stored.extend(table),
+                    None => self.table = Some(table),
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn select<'a>(&self, names: impl Iterator<Item = &'a PlSmallStr>) -> PolarsResult<StoredRows> {
+        Ok(match &self.table {
+            Some(table) => StoredRows::Compressed(table.select(names)),
+            None => {
+                let columns = names.map(|name| self.columns[name].clone());
+                StoredRows::Plain(DataFrame::new(self.height.unwrap(), columns.collect())?)
+            },
+        })
+    }
+}
+
 impl DerivedFrame {
-    fn select<'a>(&self, names: impl Iterator<Item = &'a PlSmallStr>) -> PolarsResult<DataFrame> {
+    fn select(&self, schema: &Schema) -> PolarsResult<StoredRows> {
         let run = |exprs: Vec<Expr>| {
             LazyFrame::from(self.plan.clone())
                 .select(exprs)
-                .with_optimizations(deferred_opt_flags(Engine::Streaming))
-                .collect()
+                .with_optimizations(deferred_opt_flags(false))
         };
         let mut contents = self.contents.lock().unwrap();
-        let names: Vec<&PlSmallStr> = names.collect();
-        let missing = names
+        let missing: Schema = schema
             .iter()
-            .filter(|name| !contents.columns.contains_key(**name))
-            .map(|name| col((*name).clone()))
-            .collect::<Vec<_>>();
+            .filter(|(name, _)| !contents.contains(name))
+            .map(|(name, dtype)| (name.clone(), dtype.clone()))
+            .collect();
         if !missing.is_empty() {
-            let df = run(missing)?;
-            contents.height = Some(df.height());
-            let columns = df.into_columns().into_iter();
-            contents
-                .columns
-                .extend(columns.map(|c| (c.name().clone(), c)));
+            let ldf = run(missing.iter_names().map(|name| col(name.clone())).collect());
+            contents.insert(collect_stored(ldf, &missing)?)?;
         }
-        let height = match contents.height {
-            Some(height) => height,
-            None => {
-                let height = run(vec![len().cast(DataType::UInt64)])?;
-                let height = height.columns()[0].get(0)?.extract::<usize>().unwrap();
-                *contents.height.insert(height)
-            },
-        };
-        let columns = names.iter().map(|name| contents.columns[*name].clone());
-        DataFrame::new(height, columns.collect())
+        if contents.height.is_none() {
+            let height = run(vec![len().cast(DataType::UInt64)]).collect()?;
+            contents.height = Some(height.columns()[0].get(0)?.extract::<usize>().unwrap());
+        }
+        contents.select(schema.iter_names())
     }
 }
 
@@ -610,7 +970,7 @@ impl AnonymousScan for DerivedFrame {
 
     fn scan(&self, args: AnonymousScanArgs) -> PolarsResult<DataFrame> {
         let schema = args.output_schema.as_ref().unwrap_or(&self.schema);
-        self.select(schema.iter_names())
+        self.select(schema)?.read(schema)
     }
 
     fn allows_projection_pushdown(&self) -> bool {
@@ -626,7 +986,7 @@ impl AnonymousScan for DerivedFrame {
 #[derive(Default)]
 struct ColumnCache {
     bytes_read: u64,
-    columns: PlHashMap<PlSmallStr, Column>,
+    columns: Option<CompressedTable>,
 }
 
 /// Replaces the scans of deferred DataFrames whose columns are in memory, and loads those that
@@ -638,7 +998,26 @@ pub(super) fn use_stored_columns(plan: &mut IRPlan) -> PolarsResult<()> {
         .filter(|(_, ir)| matches!(ir, IR::Scan { .. }))
         .map(|(node, _)| node)
         .collect();
+    let rounds = (plan.lp_arena.iter(plan.lp_top)).any(|(_, node)| match node {
+        IR::Select { expr: exprs, .. } | IR::HStack { exprs, .. } => {
+            (exprs.iter()).any(|e| has_aexpr(e.node(), &plan.expr_arena, adds_floats))
+        },
+        _ => false,
+    });
     for node in scans {
+        if rounds
+            && let IR::Scan {
+                sources,
+                maintain_order,
+                ..
+            } = plan.lp_arena.get_mut(node)
+            && pin(sources).is_some()
+        {
+            // The rows of a DataFrame are always read in order. Otherwise the last digits would
+            // differ from one run to the next.
+            *maintain_order = true;
+        }
+
         // The same scan can be used twice, and is replaced by then.
         let IR::Scan {
             sources, scan_type, ..
@@ -674,14 +1053,15 @@ fn use_derived_columns(
     let IR::Scan { output_schema, .. } = plan.lp_arena.get(node) else {
         unreachable!()
     };
-    let output_schema = output_schema.as_ref().unwrap_or(&derived.schema);
-    let df = derived.select(output_schema.iter_names())?;
-    replace_scan(node, df, plan);
+    let output_schema = output_schema.as_ref().unwrap_or(&derived.schema).clone();
+    let rows = derived.select(&output_schema)?;
+    replace_scan(node, rows, output_schema, plan);
     Ok(())
 }
 
-/// Replaces a scan by a DataFrame, which has the columns of the scan and those of its predicate.
-fn replace_scan(node: Node, df: DataFrame, plan: &mut IRPlan) {
+/// Replaces a scan by its rows in memory, which have the columns of the scan and those of its
+/// predicate.
+fn replace_scan(node: Node, rows: StoredRows, schema: SchemaRef, plan: &mut IRPlan) {
     let IR::Scan {
         file_info,
         predicate,
@@ -694,16 +1074,34 @@ fn replace_scan(node: Node, df: DataFrame, plan: &mut IRPlan) {
     };
     let predicate = predicate.clone();
     let output_schema = output_schema.as_ref().unwrap_or(&file_info.schema).clone();
-    let has_other_columns = df.width() > output_schema.len();
+    let has_other_columns = schema.len() > output_schema.len();
 
-    let df = match unified_scan_args.pre_slice {
-        Some(slice) => df.slice(slice),
-        None => df,
+    let height = match &rows {
+        StoredRows::Plain(df) => df.height(),
+        StoredRows::Compressed(table) => table.height(),
     };
-    let mut ir = IR::DataFrameScan {
-        schema: df.schema().clone(),
-        df: Arc::new(df),
-        output_schema: None,
+    let slice = match &unified_scan_args.pre_slice {
+        Some(slice) => slice.resolve(height),
+        None => 0..height,
+    };
+    let mut ir = match rows {
+        StoredRows::Compressed(table) if !slice.is_empty() => CompressedScan {
+            table,
+            rows: slice,
+            schema,
+        }
+        .into_ir(),
+        rows => {
+            let df = match rows {
+                StoredRows::Plain(df) => df.slice((slice.start, slice.len())),
+                StoredRows::Compressed(_) => DataFrame::empty_with_schema(&schema),
+            };
+            IR::DataFrameScan {
+                schema: df.schema().clone(),
+                df: Arc::new(df),
+                output_schema: None,
+            }
+        },
     };
     if let Some(predicate) = predicate {
         let input = plan.lp_arena.add(ir);
@@ -761,9 +1159,10 @@ fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<
         .get_or_insert_with(|| Box::new(ColumnCache::default()))
         .downcast_mut::<ColumnCache>()
         .unwrap();
+    let is_stored = |name: &PlSmallStr| cache.columns.as_ref().is_some_and(|c| c.contains(name));
     let missing: Vec<PlSmallStr> = needed
         .iter()
-        .filter(|name| !cache.columns.contains_key(*name))
+        .filter(|name| !is_stored(name))
         .cloned()
         .collect();
     if !missing.is_empty() {
@@ -789,20 +1188,26 @@ fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<
             cache.bytes_read += bytes_needed;
             return Ok(());
         }
-        let df = read_columns(node, plan, missing)?;
-        let columns = df.into_columns().into_iter();
-        cache.columns.extend(columns.map(|c| (c.name().clone(), c)));
+        let columns = read_columns(node, plan, missing)?;
+        match &mut cache.columns {
+            Some(stored) => stored.extend(columns),
+            None => cache.columns = Some(columns),
+        }
     }
 
-    let columns = needed.iter().map(|name| cache.columns[name].clone());
-    let df = DataFrame::new_infer_height(columns.collect())?;
-    replace_scan(node, df, plan);
+    let schema = Arc::new(file_info.schema.try_project(&needed)?);
+    let table = cache.columns.as_ref().unwrap().select(needed.iter());
+    replace_scan(node, StoredRows::Compressed(table), schema, plan);
     Ok(())
 }
 
 /// Reads whole columns with the settings of a scan.
 #[cfg(feature = "parquet")]
-fn read_columns(scan: Node, plan: &IRPlan, names: Vec<PlSmallStr>) -> PolarsResult<DataFrame> {
+fn read_columns(
+    scan: Node,
+    plan: &IRPlan,
+    names: Vec<PlSmallStr>,
+) -> PolarsResult<CompressedTable> {
     let mut ir = plan.lp_arena.get(scan).clone();
     let IR::Scan {
         file_info,
@@ -823,16 +1228,25 @@ fn read_columns(scan: Node, plan: &IRPlan, names: Vec<PlSmallStr>) -> PolarsResu
     unified_scan_args.projection = Some(names.into());
     unified_scan_args.pre_slice = None;
 
+    let builder = Arc::new(Mutex::new(CompressedTableBuilder::default()));
+    let callback = {
+        let builder = builder.clone();
+        PlanCallback::new(move |df| {
+            builder.lock().unwrap().push(df);
+            Ok(false)
+        })
+    };
     let mut ir_arena = Arena::with_capacity(2);
     let input = ir_arena.add(ir);
-    let mut plan = IRPlan::new(input, ir_arena, Arena::new());
-    plan.ensure_root_node_is_sink();
-    run_in_memory_query(
-        plan.lp_top,
-        &mut plan.lp_arena,
-        &mut plan.expr_arena,
-        Engine::InMemory,
-        None,
-    )
-    .map(|result| result.unwrap_single())
+    let sink = ir_arena.add(IR::Sink {
+        input,
+        payload: SinkTypeIR::Callback(CallbackSinkType {
+            function: callback,
+            maintain_order: true,
+            chunk_size: NonZeroUsize::new(CompressedTable::BLOCK_ROWS),
+        }),
+    });
+    polars_stream::run_query(sink, &mut ir_arena, &mut Arena::new(), None)?;
+    let builder = std::mem::take(&mut *builder.lock().unwrap());
+    Ok(builder.finish())
 }

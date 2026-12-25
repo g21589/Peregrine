@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 
 use polars_buffer::Buffer;
@@ -30,7 +31,11 @@ use polars_plan::dsl::{
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
 use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
-use polars_plan::plans::{AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR};
+use polars_plan::plans::{
+    AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR, IRAggExpr, IRFunctionExpr,
+};
+
+use crate::compressed_table::CompressedTable;
 
 mod fmt;
 mod io;
@@ -57,6 +62,27 @@ pub use to_description::physical_plan_to_description;
 pub use to_graph::physical_plan_to_graph;
 
 pub use self::lower_ir::StreamingLowerIRContext;
+
+/// Whether this aggregates a column into a number whose last digits depend on the order in which
+/// the values are added up.
+pub fn adds_floats(expr: &AExpr) -> bool {
+    match expr {
+        AExpr::Agg(
+            IRAggExpr::Sum { .. } | IRAggExpr::Mean(_) | IRAggExpr::Std(..) | IRAggExpr::Var(..),
+        ) => true,
+        #[cfg(feature = "cov")]
+        AExpr::Function {
+            function: IRFunctionExpr::Correlation { .. },
+            ..
+        } => true,
+        #[cfg(feature = "moment")]
+        AExpr::Function {
+            function: IRFunctionExpr::Skew(_) | IRFunctionExpr::Kurtosis(..),
+            ..
+        } => true,
+        _ => false,
+    }
+}
 use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::ForbidExtraColumns;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
@@ -173,6 +199,11 @@ pub enum PhysNodeKind {
     InMemorySource {
         df: Arc<DataFrame>,
         disable_morsel_split: bool,
+    },
+
+    CompressedSource {
+        table: CompressedTable,
+        rows: Range<usize>,
     },
 
     Select {
@@ -691,6 +722,7 @@ fn _visit_nodes_impl(
     while let Some(node) = to_visit.pop() {
         match &mut phys_sm[node].kind {
             PhysNodeKind::InMemorySource { .. }
+            | PhysNodeKind::CompressedSource { .. }
             | PhysNodeKind::SpillFrameSource { .. }
             | PhysNodeKind::MultiScan { .. }
             | PhysNodeKind::InputIndependentSelect { .. } => {},
@@ -966,7 +998,9 @@ fn split_multiplexers(
     let mut split_map: SecondaryMap<PhysNodeKey, (PhysNode, Node)> = SecondaryMap::new();
     for (k, n) in phys_sm.iter() {
         if let PhysNodeKind::Multiplexer { input } = n.kind {
-            if let PhysNodeKind::InMemorySource { .. } = phys_sm[input.node].kind {
+            if let PhysNodeKind::InMemorySource { .. } | PhysNodeKind::CompressedSource { .. } =
+                phys_sm[input.node].kind
+            {
                 split_map.insert(k, (phys_sm[input.node].clone(), phys_to_ir[input.node]));
             }
         }

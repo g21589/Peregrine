@@ -77,6 +77,13 @@ pub fn phys_props(
             },
             vec![],
         ),
+        PhysNodeKind::CompressedSource { table, rows } => (
+            PhysicalPropsDescription::InMemorySource {
+                n_rows: rows.len(),
+                schema_names: table.names().map(ToString::to_string).collect(),
+            },
+            vec![],
+        ),
         PhysNodeKind::Select {
             input,
             selectors,

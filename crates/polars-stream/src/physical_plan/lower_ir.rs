@@ -45,6 +45,7 @@ use slotmap::{DenseSlotMap, SecondaryMap};
 use super::lower_expr::{build_hstack_stream, build_sort_stream};
 use super::scalar_window::is_reducible_windows;
 use super::{PhysNode, PhysNodeKey, PhysNodeKind, PhysStream};
+use crate::compressed_table::CompressedScan;
 #[cfg(feature = "python")]
 use crate::nodes::io_sources;
 use crate::nodes::io_sources::multi_scan;
@@ -843,6 +844,15 @@ fn lower_ir_inner(
             PhysNodeKind::Zip {
                 inputs,
                 zip_behavior,
+            }
+        },
+
+        IR::Scan { scan_type, .. }
+            if let Some(scan) = CompressedScan::from_scan_type(scan_type) =>
+        {
+            PhysNodeKind::CompressedSource {
+                table: scan.table.clone(),
+                rows: scan.rows.clone(),
             }
         },
 

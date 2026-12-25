@@ -118,6 +118,13 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.with_row_index("i", 5).select("i", "a"),
     lambda df: df.with_columns(x=pl.col("a") * 2, b=pl.col("c").str.len_bytes()),
     lambda df: df.with_columns(x=pl.lit(1)),
+    # Both have the same order.
+    lambda df: df.select(x=pl.col("b").unique() * 2, y=pl.col("b").unique()),
+    lambda df: df.select(
+        pl.col("b").replace(
+            pl.col("b").value_counts().struct[0], pl.col("b").value_counts().struct[1]
+        )
+    ),
     lambda df: df.with_columns(x=pl.col("a").sum()),
     lambda df: df.with_columns(x=pl.col("a").sum().over("b")),
     lambda df: df.with_columns(pl.Series("x", range(N))),
@@ -174,12 +181,51 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.sort("c", descending=True, nulls_last=True),
     lambda df: df.sort("c", "b"),
     lambda df: df.sort("b").head(20),
+    lambda df: df.sort("c", "b").head(20),
+    lambda df: df.sort("c", "b", descending=[True, False])[300:400],
+    lambda df: df.sort("c", "b").sort("b"),
+    lambda df: df.sort("c", "b").group_by("b", maintain_order=True).agg("a"),
+    lambda df: df.sort("c", "b", multithreaded=False),
+    lambda df: df.sort(pl.col("c").str.len_chars(), "c"),
+    lambda df: df.sort(pl.col("c").cast(pl.Categorical), "b"),
+    lambda df: df.sort(pl.concat_list("b"), "c"),
+    lambda df: df.sort(pl.when(pl.col("c").is_null()).then(1).otherwise(0), "b"),
+    lambda df: df.select(pl.col("a").sort_by("b")),
+    lambda df: df.select(pl.col("a").sort_by("c", "b")),
+    lambda df: df.with_columns(x=pl.col("a").sort_by("c", "b", descending=True)),
+    lambda df: df.sort("c").sort("c", descending=True),
+    lambda df: df.sort("c").sort("c", descending=True, nulls_last=True).head(50),
+    lambda df: df.sort("b").with_columns(b=-pl.col("b")).sort("b").head(300),
+    lambda df: df.sort("b", descending=True).filter(pl.col("a") > 3).sort("b"),
+    lambda df: df.with_columns(x=1).sort("x", descending=True),
+    lambda df: df.select(pl.col("a").sort_by("b", descending=True)),
     lambda df: df.top_k(20, by="b"),
     lambda df: df.bottom_k(20, by="b"),
     lambda df: df.top_k(20, by=["b", "a"]),
     # Operations that depend on the order of all rows.
     lambda df: df.group_by_dynamic("a", every="100i").agg(pl.col("b").sum()),
     lambda df: df.group_by_dynamic("b", every="2i").agg(pl.col("a").sum()),
+    lambda df: df.group_by_dynamic("c", every="2i").agg(pl.len()),
+    lambda df: df.group_by_dynamic("a", every="7i", include_boundaries=True).agg(
+        pl.col("b"),
+        (pl.col("d") / 3).sum(),
+        x=pl.col("d").first(),
+        y=(pl.col("d") / 3).std(),
+    ),
+    lambda df: df.group_by_dynamic("a", every="9i", period="18i").agg(
+        pl.col("b").sum(), pl.col("d").max()
+    ),
+    lambda df: df.group_by_dynamic("a", every="9i", period="18i").agg(
+        (pl.col("d") / 3).sum()
+    ),
+    lambda df: df.group_by_dynamic("a", every="9i", group_by="b").agg(pl.len()),
+    lambda df: (
+        df.with_columns(x=pl.when(pl.col("a") > 5).then("a"))
+        .group_by_dynamic("x", every="9i")
+        .agg(pl.len())
+    ),
+    lambda df: df.rolling("a", period="9i").agg((pl.col("d") / 3).sum()),
+    lambda df: df.rolling("a", period="9i").agg(pl.col("d").max(), n=pl.len()),
     lambda df: df.rolling("a", period="9i").agg(pl.col("b").sum()),
     lambda df: df.rolling("b", period="2i").agg(pl.col("a").sum()),
     lambda df: df.upsample("a", every="1i"),
@@ -223,6 +269,7 @@ def assert_same(actual: Any, expected: Any) -> None:
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("compress", [False, True])
 @pytest.mark.parametrize(
     "prepare",
     [
@@ -242,7 +289,12 @@ def test_same_results(
     df: pl.DataFrame,
     prepare: Callable[[pl.DataFrame], pl.DataFrame],
     operation: Callable[[pl.DataFrame], Any],
+    compress: bool,
+    plmonkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if compress:
+        plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+
     def run(df: pl.DataFrame) -> Any:
         try:
             return operation(df)
@@ -430,6 +482,56 @@ def test_many_slices(
         deferred.iter_slices(7), expected.iter_slices(7), strict=True
     ):
         assert_frame_equal(actual, part)
+
+
+def test_compressed_results(tmp_path: Path) -> None:
+    # Several compressed blocks, the last one not full.
+    n = 250_000
+    i = pl.int_range(n, eager=True)
+    df = pl.DataFrame({"i": i}).with_columns(
+        string=pl.when(i % 7 > 0).then(pl.format("value {}", i * 7919 % 1000)),
+        long=pl.format("a string that is not stored inline {}", i),
+        binary=pl.format("{}", i % 50).cast(pl.Binary),
+        float=(i * 7919 % 1000) / 7,
+        boolean=pl.when(i % 11 > 0).then(i % 3 == 0),
+        date=pl.date(2020, 1, 1) + pl.duration(days=i % 1000),
+        time=pl.datetime(2020, 1, 1, time_zone="Asia/Taipei") + pl.duration(minutes=i),
+        decimal=(i % 1000).cast(pl.Decimal(10, 2)),
+        category=pl.format("{}", i % 20).cast(pl.Categorical),
+        enum=pl.format("{}", i % 3).cast(pl.Enum(["2", "1", "0"])),
+        list=pl.concat_list(i % 5, i % 3),
+        array=pl.concat_arr(i % 5, i % 3),
+        struct=pl.struct(x=i % 5, y=pl.format("{}", i % 3)),
+        null=pl.lit(None),
+    )
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path, row_group_size=60_000)
+
+    expected = df.filter(pl.col("i") != 5)
+    actual = pl.read_parquet(path).filter(pl.col("i") != 5)
+    assert is_deferred(actual)
+    assert is_deferred(actual.sort("float"))
+    # A column at a time, so that they are not computed together.
+    for name in ["string", "category", "list", "struct"]:
+        assert_frame_equal(
+            actual.group_by(name).len().sort("len", name),
+            expected.group_by(name).len().sort("len", name),
+        )
+    for offset, length in [
+        (0, 1),
+        (98_300, 10),
+        (98_303, 98_306),
+        (196_607, 3),
+        (-5, 3),
+    ]:
+        assert_frame_equal(
+            actual.slice(offset, length).select("i", "long"),
+            expected.slice(offset, length).select("i", "long"),
+        )
+    assert_frame_equal(
+        actual.sort("float", descending=True), expected.sort("float", descending=True)
+    )
+    assert_frame_equal(actual, expected)
 
 
 def test_in_place_changes(path: Path, df: pl.DataFrame) -> None:

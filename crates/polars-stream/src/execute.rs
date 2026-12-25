@@ -291,6 +291,7 @@ pub fn execute_graph(
     metrics: Option<Arc<Mutex<GraphMetrics>>>,
     num_pipelines: usize,
 ) -> PolarsResult<SparseSecondaryMap<GraphNodeKey, DataFrame>> {
+    let _query_guard = polars_ooc::memory_manager().start_query();
     let (query_tasks_send, query_tasks_recv) = crossbeam_channel::unbounded();
     let (subphase_tasks_send, subphase_tasks_recv) = crossbeam_channel::unbounded();
 

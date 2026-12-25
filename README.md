@@ -16,7 +16,10 @@ streaming engine that Polars uses for lazy queries.
 - Filters, sorts, joins and simple column expressions run together with the first operation
   that uses their result. If a result is used again, the columns that are needed are kept.
 - Columns of a file that are read time and again stay in memory too, so many operations on
-  the same DataFrame do not become slow.
+  the same DataFrame do not become slow. All that is kept is compressed, unless it is small.
+- Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
+  that are needed next. Group-bys, joins and window functions compress what they hold once a
+  query uses more than 500 MB.
 - Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
   as much memory as Polars.
 
@@ -28,6 +31,8 @@ file in place, the next operation that reads it raises an error.
 | Environment variable | |
 |---|---|
 | `PEREGRINE_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. |
+| `PEREGRINE_COMPRESS_MIN_MB` | Keep results that take less memory than this as they are. Default 16. |
+| `POLARS_OOC_MEMORY_BUDGET_MB` | Compress intermediate data when the process uses more memory than this. If not set, when a query uses 500 MB on top of what was in use before it. |
 
 ## Using it
 
@@ -43,10 +48,13 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
 
 ## Differences from Polars
 
-- When memory runs low, Polars writes intermediate data to disk. Peregrine compresses it and
-  keeps it in memory, and ignores `POLARS_OOC_SPILL_DIR` and `POLARS_OOC_DISK_BUDGET_MB`.
+- When memory runs low, Polars writes intermediate data to disk. Peregrine never does: it
+  compresses the data and keeps it in memory. It ignores `POLARS_OOC_SPILL_DIR` and
+  `POLARS_OOC_DISK_BUDGET_MB`.
 - `df.lazy().explain()` shows a scan of the file instead of a DataFrame if `df` was not read
   into memory. Damaged data in a Parquet file is noticed by the first operation that reads it.
+- Sums, means and variances of floats can differ in the last digits, as they do between
+  Polars' own engines and numbers of threads, because the order of the additions differs.
 - Where Polars leaves the row order open, it can differ if a DataFrame was not read into
   memory. This affects rows with equal keys in `top_k` and `bottom_k`, and joins on two
   columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on

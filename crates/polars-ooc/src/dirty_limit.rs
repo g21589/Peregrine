@@ -1,4 +1,5 @@
-//! Keeps the tracked memory plus jemalloc's unused (dirty) pages under
+//! Keeps jemalloc's unused (dirty) pages under [`polars_config::get_ooc_max_dirty_bytes`],
+//! and the tracked memory plus those pages under
 //! [`polars_config::get_ooc_dirty_limit_bytes`]. jemalloc calls the hook before
 //! an allocation takes pages that are not resident, and purges the returned
 //! number of bytes of dirty pages first. The tracked memory counts a reallocation
@@ -19,7 +20,7 @@ mod jemalloc {
     use crate::estimate_memory_usage;
 
     /// Purged on top of the excess, so that the next allocations don't purge again.
-    const SLACK_BYTES: u64 = 64 << 20;
+    const SLACK_BYTES: u64 = 32 << 20;
 
     /// Fewer dirty pages than this are not worth visiting every arena for.
     const MIN_PURGE_BYTES: u64 = 16 << 20;
@@ -37,7 +38,9 @@ mod jemalloc {
     ) -> usize {
         let dirty_bytes = dirty_bytes as u64;
         let usage = estimate_memory_usage() + dirty_bytes + ralloc_move_bytes as u64;
-        let excess = usage.saturating_sub(polars_config::get_ooc_dirty_limit_bytes());
+        let excess = usage
+            .saturating_sub(polars_config::get_ooc_dirty_limit_bytes())
+            .max(dirty_bytes.saturating_sub(polars_config::get_ooc_max_dirty_bytes()));
         let purge = (excess + SLACK_BYTES).min(dirty_bytes);
         if excess == 0 || purge < MIN_PURGE_BYTES {
             return 0;

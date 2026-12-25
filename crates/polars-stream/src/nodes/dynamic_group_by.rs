@@ -4,14 +4,15 @@ use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
-    Column, GroupsType, Int64Chunked, IntoColumn, slice_groups_are_monotonic,
+    AnyValue, Column, GroupsType, Int64Chunked, IntoColumn, slice_groups_are_monotonic,
 };
 use polars_core::schema::Schema;
 use polars_core::series::IsSorted;
 use polars_defs::time::duration::ensure_duration_matches_dtype;
-use polars_defs::time::group_by::{DynamicGroupOptionsIR, Label};
+use polars_defs::time::group_by::{ClosedWindow, DynamicGroupOptionsIR, Label};
 use polars_error::{PolarsError, PolarsResult, polars_ensure};
 use polars_expr::state::ExecutionState;
+use polars_ops::series::SeriesMethods;
 use polars_time::prelude::GroupByDynamicWindower;
 use polars_time::{IndexSpace, LB_NAME, UB_NAME};
 use polars_utils::IdxSize;
@@ -35,6 +36,8 @@ pub struct DynamicGroupBy {
     /// How many `buf_df` rows did we discard of already?
     buf_df_offset: IdxSize,
     buf_index_column: Column,
+    /// The last value of the index column so far.
+    prev_max: Option<AnyValue<'static>>,
 
     seq: MorselSeq,
 
@@ -48,6 +51,8 @@ pub struct DynamicGroupBy {
     include_boundaries: bool,
     space: IndexSpace,
     windower: GroupByDynamicWindower,
+    /// Whether a row can be in more than one window. Decides how floats are summed.
+    overlapping: bool,
     aggs: Arc<[(PlSmallStr, StreamExpr)]>,
     seq_offset: Arc<RelaxedCell<u64>>,
 }
@@ -83,6 +88,10 @@ impl DynamicGroupBy {
         let buf_df = DataFrame::empty_with_arc_schema(schema.clone());
         let buf_index_column = Column::new_empty(index_column.clone(), &space.window_dtype());
 
+        let overlapping = match closed_window {
+            ClosedWindow::Both => period >= every,
+            _ => period > every,
+        };
         let windower = GroupByDynamicWindower::new(
             period,
             offset,
@@ -101,6 +110,7 @@ impl DynamicGroupBy {
 
             buf_df_offset: 0,
             buf_index_column,
+            prev_max: None,
             seq: MorselSeq::default(),
 
             slice,
@@ -112,6 +122,7 @@ impl DynamicGroupBy {
             include_boundaries,
             space,
             windower,
+            overlapping,
             aggs,
             seq_offset: Arc::default(),
         })
@@ -122,6 +133,7 @@ impl DynamicGroupBy {
         windows: Vec<[IdxSize; 2]>,
         lower_bound: Vec<i64>,
         upper_bound: Vec<i64>,
+        overlapping: bool,
         aggs: &[(PlSmallStr, StreamExpr)],
         state: &ExecutionState,
         mut df: DataFrame,
@@ -136,7 +148,7 @@ impl DynamicGroupBy {
         let height = windows.len();
         // Window ends are not necessarily non-decreasing (month clamping, DST).
         let monotonic = slice_groups_are_monotonic(&windows);
-        let groups = GroupsType::new_slice(windows, true, monotonic).into_sliceable();
+        let groups = GroupsType::new_slice(windows, overlapping, monotonic).into_sliceable();
 
         // @NOTE:
         // Rechunk so we can use specialized rolling/dynamic kernels.
@@ -327,6 +339,7 @@ impl ComputeNode for DynamicGroupBy {
                         windows,
                         lower_bound,
                         upper_bound,
+                        self.overlapping,
                         &self.aggs,
                         &state.in_memory_exec_state,
                         df,
@@ -368,6 +381,7 @@ impl ComputeNode for DynamicGroupBy {
         // These evaluate the aggregations.
         join_handles.extend(rxs.into_iter().zip(send).map(|(mut rx, mut tx)| {
             let wg = WaitGroup::default();
+            let overlapping = self.overlapping;
             let aggs = self.aggs.clone();
             let state = state.in_memory_exec_state.split();
 
@@ -386,6 +400,7 @@ impl ComputeNode for DynamicGroupBy {
                                 windows,
                                 lower_bound,
                                 upper_bound,
+                                overlapping,
                                 &aggs,
                                 &state,
                                 df,
@@ -429,9 +444,21 @@ impl ComputeNode for DynamicGroupBy {
                 }
 
                 let morsel_index_column = df.column(&self.index_column)?;
+                morsel_index_column
+                    .as_materialized_series()
+                    .ensure_sorted_arg("group_by_dynamic")?;
+                if let Some(prev_max) = &self.prev_max {
+                    polars_ensure!(*prev_max <= morsel_index_column.get(0)?,
+                        InvalidOperation: "argument in operation 'group_by_dynamic' is not sorted, please sort the 'expr/series/column' first");
+                }
                 polars_ensure!(
                     morsel_index_column.null_count() == 0,
-                    ComputeError: "null values in `group_by_dynamic` not supported, fill nulls."
+                    ComputeError: "null values in dynamic group_by not supported, fill nulls."
+                );
+                self.prev_max = Some(
+                    morsel_index_column
+                        .get(morsel_index_column.len() - 1)?
+                        .into_static(),
                 );
 
                 let morsel_index_column = self.space.cast_to_space(morsel_index_column)?;

@@ -297,6 +297,19 @@ pub fn get_optimal_row_encoding_layout(
     get_row_encoding_layout(&dtypes, &opts, RowEncodingOutput::Optimal)
 }
 
+/// Whether [`get_optimal_row_encoding_layout`] is packed for a sort of columns of these types.
+pub(crate) fn is_sort_layout_packed(
+    dtypes: &[DataType],
+    has_nulls: &[bool],
+    options: &SortMultipleOptions,
+) -> bool {
+    let mut opts = ordered_opts(&options.descending, &options.nulls_last);
+    for (opt, has_nulls) in opts.iter_mut().zip(has_nulls) {
+        opt.set(RowEncodingOptions::SKIP_NULL_ENCODING, !has_nulls);
+    }
+    get_row_encoding_layout(dtypes, &opts, RowEncodingOutput::Optimal).is_packed()
+}
+
 pub fn encode_rows_unordered(by: &[Column]) -> PolarsResult<BinaryOffsetChunked> {
     let rows = _get_rows_encoded_unordered(by, false)?;
     Ok(BinaryOffsetChunked::with_chunk(PlSmallStr::EMPTY, rows))
