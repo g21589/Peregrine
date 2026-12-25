@@ -397,6 +397,22 @@ fn never_rounds(agg: &ExprIR, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
         })
 }
 
+/// Whether an expression returns distinct values in any order.
+fn has_unordered_values(ae: &AExpr) -> bool {
+    use IRFunctionExpr as F;
+    match ae {
+        AExpr::Function { function, .. } => match function {
+            F::Unique(maintain_order) => !maintain_order,
+            #[cfg(feature = "dtype-struct")]
+            F::ValueCounts { sort, .. } => !sort,
+            #[cfg(feature = "mode")]
+            F::Mode { maintain_order } => !maintain_order,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Whether the streaming engine gives the same result as the in-memory engine, which runs
 /// operations on other DataFrames.
 fn can_stream(node: &IR, plan: &IRPlan) -> bool {
@@ -421,6 +437,12 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
             is_user_function(ae) || is_unstable_sort(ae)
         })
     }) {
+        return false;
+    }
+    // The streaming engine returns the values in another order each time, but values that are
+    // computed in the same operation have to match.
+    let nodes = node.exprs().flat_map(|e| exprs.iter(e.node()));
+    if nodes.filter(|(_, ae)| has_unordered_values(ae)).count() > 1 {
         return false;
     }
     match node {

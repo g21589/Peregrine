@@ -118,6 +118,13 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.with_row_index("i", 5).select("i", "a"),
     lambda df: df.with_columns(x=pl.col("a") * 2, b=pl.col("c").str.len_bytes()),
     lambda df: df.with_columns(x=pl.lit(1)),
+    # Both have the same order.
+    lambda df: df.select(x=pl.col("b").unique() * 2, y=pl.col("b").unique()),
+    lambda df: df.select(
+        pl.col("b").replace(
+            pl.col("b").value_counts().struct[0], pl.col("b").value_counts().struct[1]
+        )
+    ),
     lambda df: df.with_columns(x=pl.col("a").sum()),
     lambda df: df.with_columns(x=pl.col("a").sum().over("b")),
     lambda df: df.with_columns(pl.Series("x", range(N))),

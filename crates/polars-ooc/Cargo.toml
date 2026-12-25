@@ -40,7 +40,7 @@ tikv-jemallocator = { version = "0.7.0", features = ["disable_initial_exec_tls"]
 tikv-jemalloc-sys = { version = "0.7.1", optional = true }
 
 [dev-dependencies]
-polars-core = { workspace = true, features = ["dtype-date", "dtype-i128"] }
+polars-core = { workspace = true, features = ["dtype-array", "dtype-date", "dtype-i128"] }
 
 [lints]
 workspace = true

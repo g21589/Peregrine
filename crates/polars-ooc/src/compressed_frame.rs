@@ -1,6 +1,7 @@
 use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::array::{Array, BinaryViewArray, BooleanArray, PrimitiveArray, Utf8ViewArray};
 use polars_arrow::bitmap::Bitmap;
+use polars_arrow::datatypes::ArrowDataType;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, CompatLevel, DataType, IdxSize, PlSmallStr, Series};
 use polars_core::series::IsSorted;
@@ -37,7 +38,7 @@ enum Values {
     Binary(CompressedBinary),
     /// For types that have no format of their own. Only the whole column can be read.
     Ipc(Box<[u8]>),
-    /// As `Ipc`, but not compressed, so that rows can be read.
+    /// As `Ipc`, but not compressed, so that rows can be read. Also for what IPC cannot hold.
     Raw(Series),
 }
 
@@ -357,6 +358,18 @@ fn take_raw(chunks: &[&Series], rows: &[RowRef]) -> Series {
     unsafe { series.take_slice_unchecked(&position) }
 }
 
+/// Whether arrays of this type can be read back from IPC. Those with lists of width zero cannot.
+fn has_ipc_format(dtype: &ArrowDataType) -> bool {
+    match dtype {
+        ArrowDataType::FixedSizeList(field, width) => *width > 0 && has_ipc_format(field.dtype()),
+        ArrowDataType::List(field) | ArrowDataType::LargeList(field) => {
+            has_ipc_format(field.dtype())
+        },
+        ArrowDataType::Struct(fields) => fields.iter().all(|field| has_ipc_format(field.dtype())),
+        _ => true,
+    }
+}
+
 impl Values {
     fn new(column: &Column, indexable: bool) -> Self {
         let series = column.as_materialized_series().rechunk();
@@ -388,7 +401,7 @@ impl Values {
         }
         with_packable!(
             physical.dtype(),
-            if indexable {
+            if indexable || !has_ipc_format(array.dtype()) || series.dtype().contains_objects() {
                 Self::Raw(series)
             } else {
                 Self::Ipc(to_ipc(series.into()))
@@ -497,6 +510,19 @@ mod tests {
         assert_eq!(compressed.decompress().schema(), df.schema());
         let compressed = CompressedFrame::new_indexable(&df);
         assert!(compressed.decompress().equals_missing(&df));
+    }
+
+    #[test]
+    fn test_lists_of_width_zero() {
+        let dtype = DataType::Array(Box::new(DataType::Int64), 0);
+        let nested = DataType::List(Box::new(dtype.clone()));
+        for dtype in [dtype, nested] {
+            let column = Column::full_null("a".into(), 3, &dtype);
+            let df = DataFrame::new(3, vec![column]).unwrap();
+            let decompressed = CompressedFrame::new(&df).decompress();
+            assert_eq!(decompressed.schema(), df.schema());
+            assert!(decompressed.equals_missing(&df));
+        }
     }
 
     #[test]
