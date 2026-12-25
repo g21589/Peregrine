@@ -116,6 +116,22 @@ pub struct FileByteSource {
     io_metrics: OptIOMetrics,
 }
 
+/// Runs reads that block, on as many threads as there are permits.
+///
+/// The runtime for everything else starts another thread if none is idle at the moment. With many
+/// short reads that gives over a hundred threads, and each of them keeps some unused memory.
+fn read_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(polars_config::config().file_read_concurrency().max(1) as usize)
+            .thread_name("polars-file-read")
+            .build()
+            .unwrap()
+    });
+
+    &RUNTIME
+}
+
 /// Each permit pins a tokio blocking thread for the duration of a `pread`.
 pub fn global_read_permits() -> Arc<Semaphore> {
     static PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
@@ -613,7 +629,7 @@ impl ByteSource for FileByteSource {
 
         self.io_metrics()
             .record_io_read(len as u64, async move {
-                ASYNC
+                read_runtime()
                     .spawn_blocking(move || {
                         let _permit = permit;
                         read_at(&file, o_direct, offset, len, size)
