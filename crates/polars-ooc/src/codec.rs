@@ -3,8 +3,9 @@
 //! It is made for speed: most columns are integers that need far fewer bits than their type
 //! has. Integers are packed in blocks of [`BLOCK`] values as offsets from the smallest one, or
 //! from a line where they ascend or descend. Floats that are short decimals are packed as
-//! integers, as are strings that are a number behind a common prefix. Strings that repeat are
-//! packed as numbers in a dictionary, and all others are compressed with FSST.
+//! integers, as are strings that differ only in some digits, such as dates or padded numbers.
+//! Strings that repeat are packed as numbers in a dictionary, and all others are compressed with
+//! FSST.
 
 use std::mem::MaybeUninit;
 
@@ -16,6 +17,7 @@ use polars_arrow::types::NativeType;
 use polars_buffer::Buffer;
 use polars_parquet::parquet::encoding::bitpacked::{Unpackable, encode};
 use polars_utils::aliases::{InitHashMaps, PlHashMap};
+use polars_utils::mem::prefetch::prefetch_l1;
 
 const BLOCK_BITS: usize = 10;
 const BLOCK: usize = 1 << BLOCK_BITS;
@@ -23,6 +25,11 @@ const BLOCK: usize = 1 << BLOCK_BITS;
 const PACK: usize = 64;
 /// So that eight bytes can be read from the position of any value.
 const PADDING: usize = 8;
+
+/// When rows are read in no order, their values are not in the cache. These are the rows ahead to
+/// load the place of a value, and the value itself.
+const PREFETCH_PLACE: usize = 32;
+const PREFETCH_VALUE: usize = 16;
 
 /// The place of a row in a list of chunks.
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +179,24 @@ impl Ints {
         let mask = !u64::MAX.checked_shl(num_bits as u32).unwrap_or(0);
         let packed = (u64::from_le_bytes(bytes) >> (bit % 8)) & mask;
         (block.line(i).wrapping_add(packed), block.num_decimals)
+    }
+
+    /// Loads where the value is into the cache.
+    #[inline(always)]
+    fn prefetch_place(&self, i: usize) {
+        prefetch_l1(self.blocks.as_ptr().wrapping_add(i >> BLOCK_BITS).cast());
+    }
+
+    /// Loads the value into the cache.
+    ///
+    /// # Safety
+    /// `i` must be in-bounds.
+    #[inline(always)]
+    unsafe fn prefetch_value(&self, i: usize) {
+        debug_assert!(i < self.len);
+        let block = unsafe { self.blocks.get_unchecked(i >> BLOCK_BITS) };
+        let bit = (i & (BLOCK - 1)) * block.num_bits as usize;
+        prefetch_l1(self.data.as_ptr().wrapping_add(block.start + bit / 8));
     }
 
     /// Calls `f` with the values of each block.
@@ -358,6 +383,20 @@ impl Ints {
     }
 }
 
+/// Loads the values for some of the rows after row `i` into the cache.
+///
+/// # Safety
+/// The rows must be in-bounds.
+#[inline(always)]
+unsafe fn prefetch<'a>(rows: &[RowRef], i: usize, ints: impl Fn(usize) -> &'a Ints) {
+    if let Some(at) = rows.get(i + PREFETCH_PLACE) {
+        ints(at.chunk as usize).prefetch_place(at.row as usize);
+        // This one is in the list as well.
+        let at = unsafe { rows.get_unchecked(i + PREFETCH_VALUE) };
+        unsafe { ints(at.chunk as usize).prefetch_value(at.row as usize) };
+    }
+}
+
 pub struct CompressedPrimitive {
     values: Ints,
     validity: Option<Bitmap>,
@@ -391,7 +430,9 @@ impl CompressedPrimitive {
     ) -> PrimitiveArray<T> {
         let values: Vec<T> = rows
             .iter()
-            .map(|at| unsafe {
+            .enumerate()
+            .map(|(i, at)| unsafe {
+                prefetch(rows, i, |chunk| &chunks.get_unchecked(chunk).values);
                 let chunk = chunks.get_unchecked(at.chunk as usize);
                 let (bits, num_decimals) = chunk.values.get_unchecked(at.row as usize);
                 T::decode(bits, num_decimals)
@@ -445,15 +486,29 @@ pub struct CompressedBinary {
 enum BinaryValues {
     /// Positions of the values in a dictionary.
     Dictionary(Ints, BinaryViewArray),
-    /// A prefix and a number with a fixed number of digits.
+    /// Values that are the same except for some digits, which are stored as a number.
     Numbers {
-        prefix: Box<[u8]>,
-        num_digits: usize,
+        /// One of the values.
+        template: Box<[u8]>,
+        /// Where the digits are.
+        digits: Box<[u32]>,
         numbers: Ints,
     },
     /// The offset of every value and of the end, in bytes that are compressed if there are
     /// symbols.
     Bytes(Ints, Vec<u8>, Option<Box<Symbols>>),
+}
+
+impl BinaryValues {
+    /// What is read first for a value.
+    #[inline(always)]
+    fn ints(&self) -> &Ints {
+        match self {
+            Self::Dictionary(ints, _)
+            | Self::Numbers { numbers: ints, .. }
+            | Self::Bytes(ints, _, _) => ints,
+        }
+    }
 }
 
 struct Symbols {
@@ -522,17 +577,31 @@ impl CompressedBinary {
     }
 
     fn to_numbers(array: &BinaryViewArray) -> Option<BinaryValues> {
-        let first = array.iter().flatten().next()?;
-        let num_digits = first
-            .iter()
-            .rev()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        let num_digits = num_digits.min(MAX_DIGITS);
-        if num_digits == 0 {
+        let template = array.iter().flatten().next()?;
+        // The bits in which the values differ.
+        let mut differences = vec![0u8; template.len()];
+        for (i, value) in array.iter().enumerate() {
+            let Some(value) = value else {
+                continue;
+            };
+            if value.len() != template.len() {
+                return None;
+            }
+            for ((bits, a), b) in differences.iter_mut().zip(template).zip(value) {
+                *bits |= a ^ b;
+            }
+            // All digits have the same upper half.
+            if i % SAMPLE == 0 && differences.iter().any(|bits| *bits > 0xF) {
+                return None;
+            }
+        }
+        let digits: Vec<u32> = (0..template.len() as u32)
+            .filter(|i| differences[*i as usize] != 0)
+            .collect();
+        if digits.len() > MAX_DIGITS {
             return None;
         }
-        let prefix = &first[..first.len() - num_digits];
+
         let mut numbers = Vec::with_capacity(array.len());
         for i in 0..array.len() {
             if array.is_null(i) {
@@ -540,13 +609,10 @@ impl CompressedBinary {
                 continue;
             }
             let value = array.value(i);
-            if value.len() != first.len() || !value.starts_with(prefix) {
-                return None;
-            }
             let mut number = 0u64;
             let mut is_number = true;
-            for byte in &value[prefix.len()..] {
-                let digit = byte.wrapping_sub(b'0');
+            for position in &digits {
+                let digit = value[*position as usize].wrapping_sub(b'0');
                 is_number &= digit <= 9;
                 number = number.wrapping_mul(10).wrapping_add(digit as u64);
             }
@@ -556,8 +622,8 @@ impl CompressedBinary {
             numbers.push(number);
         }
         Some(BinaryValues::Numbers {
-            prefix: prefix.into(),
-            num_digits,
+            template: template.into(),
+            digits: digits.into(),
             numbers: Ints::compress(&numbers, array.validity()),
         })
     }
@@ -625,7 +691,8 @@ impl CompressedBinary {
         let mut out = ViewBuilder::new(rows.len());
         // The position in the output of the first buffer of the dictionary of a chunk.
         let mut first_buffer: Vec<Option<u32>> = vec![None; chunks.len()];
-        for at in rows {
+        for (row, at) in rows.iter().enumerate() {
+            unsafe { prefetch(rows, row, |chunk| chunks.get_unchecked(chunk).values.ints()) };
             let (chunk, i) = (at.chunk as usize, at.row as usize);
             match unsafe { &chunks.get_unchecked(chunk).values } {
                 BinaryValues::Dictionary(codes, dictionary) => unsafe {
@@ -638,19 +705,18 @@ impl CompressedBinary {
                     out.push_view(view);
                 },
                 BinaryValues::Numbers {
-                    prefix,
-                    num_digits,
+                    template,
+                    digits,
                     numbers,
                 } => {
                     let (mut number, _) = unsafe { numbers.get_unchecked(i) };
-                    out.push_with(prefix.len() + num_digits, |bytes| {
-                        let (start, digits) = bytes.split_at_mut(prefix.len());
-                        start.write_copy_of_slice(prefix);
-                        for digit in digits.iter_mut().rev() {
-                            digit.write(b'0' + (number % 10) as u8);
+                    out.push_with(template.len(), |bytes| {
+                        bytes.write_copy_of_slice(template);
+                        for position in digits.iter().rev() {
+                            bytes[*position as usize].write(b'0' + (number % 10) as u8);
                             number /= 10;
                         }
-                        prefix.len() + num_digits
+                        template.len()
                     });
                 },
                 BinaryValues::Bytes(offsets, bytes, symbols) => {
@@ -957,6 +1023,18 @@ mod tests {
                 assert!(!is_number(roundtrip_binary(values).1));
             }
         }
+
+        let time = |i: usize| {
+            let (h, m, s) = (i / 3600 % 24, i / 60 % 60, i % 60);
+            Some(format!(
+                "2025-01-{:02}T{h:02}:{m:02}:{s:02}.000000Z",
+                1 + i / 86400
+            ))
+        };
+        let (size, compressed) = roundtrip_binary((80_000..100_000).map(time).collect());
+        assert!(matches!(compressed.values, BinaryValues::Numbers { .. }));
+        assert!(compressed.size() < size / 10);
+
         let digits = (0..2000).map(|i| Some(format!("{:030}", i * 1_000_003)));
         roundtrip_binary(digits.collect());
     }

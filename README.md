@@ -19,6 +19,9 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 
 - Filters, sorts, joins and simple column expressions run together with the first operation
   that uses their result. If a result is used again, the columns that are needed are kept.
+- `read_csv`, `read_ndjson` and `read_lines` read large files at once, so that errors are
+  raised at once. They compress the contents while they arrive. `read_parquet` does the same
+  with files that it cannot keep open, such as those in a cloud.
 - `pl.concat` and `vstack` join such DataFrames without reading them, and `.lazy()` continues
   from them.
 - Columns of a file that are read time and again stay in memory too, so many operations on
@@ -74,6 +77,8 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
   DataFrames that each have one row or none left.
 - The streaming engine of Polars does not notice when `rolling` gets unsorted data from
   `pl.concat`, and gives a result. Peregrine raises the error that the other engine raises.
+- Polars takes a sorted column for sorted after `cast(..., wrap_numerical=True)`, even if values
+  wrapped around, so that a later sort does nothing. Peregrine sorts it.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
 - The installed distribution is `peregrine-df`, so `importlib.metadata.version("polars")`
   fails. `polars.__version__` gives the Polars version that Peregrine is based on.

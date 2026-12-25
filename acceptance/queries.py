@@ -173,6 +173,24 @@ def lazy_from_eager(pl, data):
     return by_user.sort("key_low").collect()
 
 
+@query()
+def csv_group(pl, data):
+    df = pl.read_csv(data / "fact.csv")
+    return df.group_by("key_low").agg(pl.col("qty").sum(), pl.len()).sort("key_low")
+
+
+@query(float_sum=True)
+def csv_session(pl, data):
+    """Read text, clean it up, and use the result a few times."""
+    df = pl.read_csv(data / "fact.csv", try_parse_dates=True)
+    df = df.filter(pl.col("qty") > 10).with_columns(total=pl.col("price") * pl.col("qty"))
+    by_day = df.group_by(pl.col("ts").dt.date().alias("day")).agg(pl.col("total").sum())
+    largest = df.sort("total", descending=True).head(1000)
+    return largest.select("id", day=pl.col("ts").dt.date()).join(
+        by_day, on="day", how="left", maintain_order="left"
+    )
+
+
 @query(ordered=False, float_sum=True)
 def session(pl, data):
     """Many operations on a table that is read once, as in a report or a notebook."""

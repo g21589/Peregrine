@@ -171,6 +171,11 @@ fn may_be_flagged_as_sorted(
             let Some(derived) = derived(options, function) else {
                 return true;
             };
+            if let Some(table) = &derived.contents.lock().unwrap().table
+                && table.contains(name)
+            {
+                return table.may_be_flagged_as_sorted(name);
+            }
             let Ok(plan) = LazyFrame::from(derived.plan.clone()).deferred_ir() else {
                 return true;
             };
@@ -280,6 +285,16 @@ pub struct Deferral {
     /// Set if the result has the rows of the file. Lists the columns that are neither in the
     /// file nor in memory.
     pub computed_columns: Option<Vec<PlSmallStr>>,
+}
+
+/// The result of [`LazyFrame::collect_compressed`].
+pub enum Collected {
+    Plain(DataFrame),
+    /// A plan that reads the compressed result.
+    Compressed {
+        scan: LazyFrame,
+        height: usize,
+    },
 }
 
 #[cfg(feature = "parquet")]
@@ -430,20 +445,66 @@ impl LazyFrame {
     /// Returns a plan that reads the result of this one, see [`DerivedFrame`].
     pub fn into_derived(mut self, height: Option<usize>) -> PolarsResult<LazyFrame> {
         let schema = self.collect_schema()?;
-        let derived = DerivedFrame {
-            plan: self.logical_plan,
-            schema: schema.clone(),
-            contents: Mutex::new(DerivedColumns {
-                height,
-                ..Default::default()
-            }),
-        };
-        let args = ScanArgsAnonymous {
-            schema: Some(schema),
-            name: DERIVED,
+        let contents = DerivedColumns {
+            height,
             ..Default::default()
         };
-        LazyFrame::anonymous_scan(Arc::new(derived), args)
+        DerivedFrame::new(self.logical_plan, schema, contents).into_scan()
+    }
+
+    /// The size of all files and buffers that this plan reads, or `None` if it is not known, as
+    /// for files that are not local.
+    pub fn source_size(&self) -> PolarsResult<Option<u64>> {
+        let plan = self.deferred_ir()?;
+        let mut size = 0;
+        for (_, node) in plan.lp_arena.iter(plan.lp_top) {
+            let IR::Scan { sources, .. } = node else {
+                continue;
+            };
+            match sources {
+                ScanSources::Paths(paths) => {
+                    for path in paths.iter() {
+                        if path.has_scheme() {
+                            return Ok(None);
+                        }
+                        size += std::fs::metadata(path.as_std_path())?.len();
+                    }
+                },
+                ScanSources::Buffers(buffers) => {
+                    size += buffers
+                        .iter()
+                        .map(|buffer| buffer.len() as u64)
+                        .sum::<u64>()
+                },
+                ScanSources::Files(_) => return Ok(None),
+            }
+        }
+        Ok(Some(size))
+    }
+
+    /// Runs this plan, and compresses the result while it arrives if it takes `min_bytes` bytes
+    /// or more.
+    pub fn collect_compressed(mut self, min_bytes: usize) -> PolarsResult<Collected> {
+        let schema = self.collect_schema()?;
+        let plan = self.deferred_ir()?;
+        let can_stream = (plan.lp_arena.iter(plan.lp_top)).all(|(_, ir)| can_stream(ir, &plan));
+        match collect_stored(self, &schema, can_stream, min_bytes)? {
+            StoredRows::Plain(df) => Ok(Collected::Plain(df)),
+            StoredRows::Compressed(table) => {
+                let height = table.height();
+                let contents = DerivedColumns {
+                    height: Some(height),
+                    table: Some(table),
+                    ..Default::default()
+                };
+                // All columns are there, so that the plan never runs. It could hold large buffers.
+                let plan = DataFrame::empty_with_schema(&schema).lazy().logical_plan;
+                Ok(Collected::Compressed {
+                    scan: DerivedFrame::new(plan, schema, contents).into_scan()?,
+                    height,
+                })
+            },
+        }
     }
 
     fn has_source(&self, f: impl Fn(&DslPlan) -> bool) -> bool {
@@ -950,12 +1011,15 @@ fn min_compressed_bytes() -> usize {
     (mb * 1024.0 * 1024.0) as usize
 }
 
-/// Collects the result of an operation on deferred DataFrames, compressed if it is large. The
-/// rows are the same as those that `collect` returns.
-fn collect_stored(ldf: LazyFrame, schema: &Schema) -> PolarsResult<StoredRows> {
+/// Collects a result, compressed if it is large. The rows are the same as those that `collect`
+/// returns.
+fn collect_stored(
+    ldf: LazyFrame,
+    schema: &Schema,
+    can_stream: bool,
+    min_compressed_bytes: usize,
+) -> PolarsResult<StoredRows> {
     let has_objects = schema.iter_values().any(|dtype| dtype.contains_objects());
-    let can_stream = matches!(engine_for(&ldf)?, Some((Engine::Streaming, _)));
-    let min_compressed_bytes = min_compressed_bytes();
     if has_objects || !can_stream {
         let df = ldf.collect()?;
         let is_small = df.estimated_size(false) < min_compressed_bytes;
@@ -1053,6 +1117,23 @@ impl DerivedColumns {
 }
 
 impl DerivedFrame {
+    fn new(plan: DslPlan, schema: SchemaRef, contents: DerivedColumns) -> Self {
+        Self {
+            plan,
+            schema,
+            contents: Mutex::new(contents),
+        }
+    }
+
+    fn into_scan(self) -> PolarsResult<LazyFrame> {
+        let args = ScanArgsAnonymous {
+            schema: Some(self.schema.clone()),
+            name: DERIVED,
+            ..Default::default()
+        };
+        LazyFrame::anonymous_scan(Arc::new(self), args)
+    }
+
     fn select(&self, schema: &Schema) -> PolarsResult<StoredRows> {
         let run = |exprs: Vec<Expr>| {
             LazyFrame::from(self.plan.clone())
@@ -1067,7 +1148,9 @@ impl DerivedFrame {
             .collect();
         if !missing.is_empty() {
             let ldf = run(missing.iter_names().map(|name| col(name.clone())).collect());
-            contents.insert(collect_stored(ldf, &missing)?)?;
+            let can_stream = matches!(engine_for(&ldf)?, Some((Engine::Streaming, _)));
+            let rows = collect_stored(ldf, &missing, can_stream, min_compressed_bytes())?;
+            contents.insert(rows)?;
         }
         if contents.height.is_none() {
             let height = run(vec![len().cast(DataType::UInt64)]).collect()?;

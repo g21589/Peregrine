@@ -17,7 +17,7 @@ pub use anonymous_scan::*;
 #[cfg(feature = "csv")]
 pub use csv::*;
 #[cfg(feature = "streaming")]
-pub use deferred::Deferral;
+pub use deferred::{Collected, Deferral};
 #[cfg(not(target_arch = "wasm32"))]
 pub use exitable::*;
 pub use file_list_reader::*;

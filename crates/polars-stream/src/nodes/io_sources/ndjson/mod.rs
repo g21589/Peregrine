@@ -364,7 +364,11 @@ impl FileReader for NDJsonFileReader {
         let reader_source = if use_async_prefetch {
             // Prepare parameters for Prefetch task.
             // TODO REFACTOR: use get_streaming_chunk_size()
-            const DEFAULT_NDJSON_CHUNK_SIZE: usize = 32 * 1024 * 1024;
+            // Several chunks are in memory at any time. Large ones only help if requests are slow.
+            let default_chunk_size = match self.byte_source_builder {
+                DynByteSourceBuilder::FilePread(_) => 2 * 1024 * 1024,
+                _ => 32 * 1024 * 1024,
+            };
             let memory_prefetch_func = get_memory_prefetch_func(verbose);
             let chunk_size = std::env::var("POLARS_NDJSON_CHUNK_SIZE")
                 .map(|x| {
@@ -374,7 +378,7 @@ impl FileReader for NDJsonFileReader {
                         })
                         .get()
                 })
-                .unwrap_or(DEFAULT_NDJSON_CHUNK_SIZE);
+                .unwrap_or(default_chunk_size);
 
             let prefetch_limit = self
                 .chunk_prefetch_sync

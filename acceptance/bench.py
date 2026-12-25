@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -113,11 +114,14 @@ def run_worker(target: Target, query: Query, data: Path, save: Path | None = Non
 def ensure_data(target: Target, rows: int, cache: Path) -> Path:
     data = cache / f"rows-{rows}"
     # The last file that is written.
-    if not (data / "fact_parts" / "7.parquet").exists():
+    if not (data / "fact.csv").exists():
         cmd = [target.python, "-m", "acceptance.datagen", str(rows), str(data)]
         subprocess.run(cmd, env=_env(), check=True)
-    for file in data.rglob("*.parquet"):
-        file.read_bytes()  # Warm the page cache, so no run pays for the disk.
+    # Warm the page cache, so no run pays for the disk.
+    for path in data.rglob("*"):
+        if path.is_file():
+            with path.open("rb") as file, open(os.devnull, "wb") as devnull:
+                shutil.copyfileobj(file, devnull, 1 << 20)
     return data
 
 

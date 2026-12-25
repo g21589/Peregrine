@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 from typing import IO, TYPE_CHECKING, Literal
 
+from polars import _deferred
 from polars._utils.unstable import unstable
 from polars._utils.wrap import wrap_ldf
 from polars.io._utils import get_sources
@@ -112,7 +113,7 @@ def read_lines(
     │ world │
     └───────┘
     """
-    return scan_lines(
+    lf = scan_lines(
         source,
         name=name,
         n_rows=n_rows,
@@ -122,7 +123,8 @@ def read_lines(
         storage_options=storage_options,
         credential_provider=credential_provider,
         include_file_paths=include_file_paths,
-    )._collect_eager()
+    )
+    return _deferred.read(lf)
 
 
 @unstable()

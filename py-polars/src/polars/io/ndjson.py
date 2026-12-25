@@ -4,6 +4,7 @@ import contextlib
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Literal
 
+from polars import _deferred
 from polars._utils.expired import RemovedParameter, RenamedParameter, removed_parameters
 from polars._utils.various import is_path_or_str_sequence, normalize_filepath
 from polars._utils.wrap import wrap_ldf
@@ -168,7 +169,7 @@ def read_ndjson(
 
     del credential_provider
 
-    return scan_ndjson(
+    lf = scan_ndjson(
         source,
         schema=schema,
         schema_overrides=schema_overrides,
@@ -182,7 +183,8 @@ def read_ndjson(
         include_file_paths=include_file_paths,
         storage_options=storage_options,
         credential_provider=credential_provider_builder,  # type: ignore[arg-type]
-    )._collect_eager()
+    )
+    return _deferred.read(lf)
 
 
 @removed_parameters(

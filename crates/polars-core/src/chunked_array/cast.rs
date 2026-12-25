@@ -10,6 +10,7 @@ use super::flags::StatisticsFlags;
 #[cfg(feature = "dtype-datetime")]
 use crate::prelude::DataType::Datetime;
 use crate::prelude::*;
+use crate::series::IsSorted;
 use crate::utils::{handle_array_casting_failures, handle_casting_failures};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Hash, Eq)]
@@ -165,6 +166,22 @@ impl<T> ChunkedArray<T>
 where
     T: PolarsNumericType,
 {
+    /// Whether the first or last value does not fit in `dtype`. If the values are sorted and these
+    /// two fit, all do.
+    fn ends_overflow(&self, dtype: &DataType) -> bool {
+        let ends = [self.first_non_null(), self.last_non_null()];
+        ends.into_iter().flatten().any(|i| {
+            let end = self.slice((i as i64, 1));
+            cast_impl_inner(
+                PlSmallStr::EMPTY,
+                end.chunks(),
+                dtype,
+                CastOptions::NonStrict,
+            )
+            .map_or(true, |s| s.null_count() > 0)
+        })
+    }
+
     fn cast_impl(&self, dtype: &DataType, options: CastOptions) -> PolarsResult<Series> {
         if self.dtype() == dtype {
             // SAFETY: chunks are correct dtype
@@ -209,7 +226,11 @@ where
                     || (self.dtype().to_physical() == dtype.to_physical())
                 {
                     let is_sorted = self.is_sorted_flag();
-                    s.set_sorted_flag(is_sorted)
+                    if is_sorted != IsSorted::Not
+                        && !(options == CastOptions::Overflowing && self.ends_overflow(dtype))
+                    {
+                        s.set_sorted_flag(is_sorted)
+                    }
                 }
                 s
             }),
