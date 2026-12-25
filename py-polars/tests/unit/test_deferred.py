@@ -268,6 +268,20 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.join(df.head(20), on="b", how="inner"),
     lambda df: df.head(20).join(df, on="b", how="inner"),
     lambda df: df.join(df.select("a", x="d"), on="a", how="left"),
+    lambda df: df.join(df.filter(pl.col("b") > 4), on="a", how="left"),
+    lambda df: df.join(df.group_by("b").agg(x=pl.len()), on="b", how="left").filter(
+        pl.col("x") > pl.col("a").min()
+    ),
+    lambda df: df.join(
+        df.select(x="a", y="d", z="c")[::2], left_on="a", right_on="x", how="left"
+    ).with_columns(y=pl.col("y").rank(), b=pl.col("b") + 1),
+    lambda df: df.join(
+        df.select("b", x="d").head(30), on="b", how="left", coalesce=False
+    ).with_columns(y=pl.col("x").rank()),
+    lambda df: df.join(df.head(7), on=["a", "c"], how="left", nulls_equal=True)[1:],
+    lambda df: df.update(df.select("a", d=pl.col("d") + 1).head(40), on="a"),
+    lambda df: df.update(df.select("b", d=pl.col("d") + 1).head(3), on="b"),
+    lambda df: df.update(df.select("a", "c").head(40), on="a", include_nulls=True),
     lambda df: df.join(df, how="cross", on=None).height,
     lambda df: df.head(30).join(df.head(20), how="cross"),
     # Operations that take rows, columns or groups out of a DataFrame.
@@ -390,6 +404,12 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.rolling("b", period="2i").agg(pl.col("a").sum()),
     lambda df: df.upsample("a", every="1i"),
     lambda df: df.join_asof(df.select("a", x="d").head(50), on="a"),
+    lambda df: df.sort("d", "a").join_asof(
+        df.select("d", "b", x="a")[5::3], on="d", by="b", strategy="nearest"
+    ),
+    lambda df: df.with_columns(x=pl.col("a").cum_sum()).join_asof(
+        df.select("a", x="d"), on="a", tolerance=3
+    ),
     lambda df: df.with_columns(x=pl.col("a").cum_sum().over("b")),
     # User functions get whole columns.
     lambda df: df.select(pl.col("a").map_batches(lambda s: s.head(1))),
@@ -439,6 +459,9 @@ def assert_same(actual: Any, expected: Any) -> None:
         lambda df: df.with_columns(b=pl.col("a").shift(1).over("b")),
         lambda df: df.filter(pl.col("d") > 1),
         lambda df: df.sort("c", "d"),
+        lambda df: df.with_columns(e="a").join(
+            pl.DataFrame({"e": range(500), "x": range(500)}), on="e", how="left"
+        ),
         lambda df: df.join(
             pl.DataFrame({"b": [3, 4, 3]}), on="b", how="semi", maintain_order="left"
         ),
