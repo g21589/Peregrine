@@ -21,9 +21,11 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   that uses their result. If a result is used again, the columns that are needed are kept,
   unless it takes hardly any time to compute them again. The other columns are computed once
   something needs them.
-- `read_csv`, `read_ipc`, `read_ndjson`, `read_lines` and `read_delta` read large files at once,
-  so that errors are raised at once. They compress the contents while they arrive.
-  `read_parquet` does the same with files that it cannot keep open, such as those in a cloud.
+- `read_ipc` leaves a single Arrow or Feather file where it is as well, unless it has categorical
+  columns or more than 500,000 rows in a record batch.
+- `read_csv`, `read_ndjson`, `read_lines` and `read_delta` read large files at once, so that errors
+  are raised at once. They compress the contents while they arrive. `read_parquet` and `read_ipc` do
+  the same with files that they cannot leave where they are, such as those in a cloud.
 - `pl.concat` and `vstack` join such DataFrames without reading them, and `.lazy()` continues
   from them.
 - Columns of a file that are read time and again stay in memory too, so many operations on

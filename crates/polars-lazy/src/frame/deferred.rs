@@ -10,7 +10,7 @@ use std::any::Any;
 #[cfg(feature = "parquet")]
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(feature = "parquet")]
 use polars_arrow::array::Array;
@@ -170,19 +170,16 @@ fn may_be_flagged_as_sorted(
             hive_parts: Some(hive_parts),
             ..
         } if hive_parts.schema().contains(name) => return true,
-        IR::Scan { scan_type, .. } => {
+        IR::Scan {
+            sources, scan_type, ..
+        } => {
             let (options, function) = match scan_type.as_ref() {
                 FileScanIR::Anonymous { options, function } => (options, function),
                 // Files are read without flags, but single rows count as sorted.
-                #[cfg(feature = "parquet")]
-                FileScanIR::Parquet {
-                    metadata_per_source,
-                    ..
-                } => {
-                    let mut files = metadata_per_source.resolved_metadata().iter();
-                    return files.all(|file| file.row_groups.iter().all(|rg| rg.num_rows() <= 1));
+                _ => {
+                    return chunks_of_files(sources, scan_type)
+                        .is_none_or(|lengths| lengths.iter().all(|n| *n <= 1));
                 },
-                _ => return true,
             };
             let Some(derived) = derived(options, function) else {
                 return true;
@@ -379,18 +376,34 @@ impl LazyFrame {
         });
 
         let plan = scan.deferred_ir()?;
-        let IR::Scan { scan_type, .. } = plan.lp_arena.get(plan.lp_top) else {
-            return Ok(None);
-        };
-        let FileScanIR::Parquet {
-            metadata_per_source,
-            ..
-        } = scan_type.as_ref()
+        let IR::Scan {
+            sources, scan_type, ..
+        } = plan.lp_arena.get(plan.lp_top)
         else {
             return Ok(None);
         };
-        // Reading files with other columns can fail.
-        Ok((metadata_per_source.have_same_schema()?).then_some((scan, bytes)))
+        let can_defer = match scan_type.as_ref() {
+            // Reading files with other columns can fail.
+            #[cfg(feature = "parquet")]
+            FileScanIR::Parquet {
+                metadata_per_source,
+                ..
+            } => metadata_per_source.have_same_schema()?,
+            #[cfg(feature = "ipc")]
+            FileScanIR::Ipc {
+                options,
+                metadata: Some(metadata),
+            } => match deferrable_record_batches(sources, options, metadata)? {
+                Some(lengths) => {
+                    let cache = sources.file_cache().unwrap();
+                    ColumnCache::lock(cache).record_batches = Some(lengths);
+                    true
+                },
+                None => false,
+            },
+            _ => false,
+        };
+        Ok(can_defer.then_some((scan, bytes)))
     }
 }
 
@@ -1197,6 +1210,11 @@ impl LazyFrame {
         }
     }
 
+    /// See [`LazyFrame::match_chunks`], for the whole result.
+    pub fn match_all_chunks(&self, df: DataFrame) -> PolarsResult<DataFrame> {
+        match_all_chunks(df, &self.chunks()?)
+    }
+
     fn chunks(&self) -> PolarsResult<PlHashMap<PlSmallStr, Arc<[usize]>>> {
         let plan = self.deferred_ir()?;
         Ok(chunks(plan.lp_top, &plan.lp_arena, &plan.expr_arena))
@@ -1895,31 +1913,120 @@ fn stored_columns(
     }
 }
 
+/// The number of rows of each row group or record batch of files that can be deferred. Polars reads
+/// each of them as one chunk.
+fn chunks_of_files(sources: &ScanSources, scan_type: &FileScanIR) -> Option<Arc<[usize]>> {
+    match scan_type {
+        #[cfg(feature = "parquet")]
+        FileScanIR::Parquet {
+            metadata_per_source,
+            ..
+        } => {
+            metadata_per_source.num_rows()?;
+            let files = metadata_per_source.resolved_metadata().iter();
+            let row_groups = files.flat_map(|file| &file.row_groups);
+            Some(row_groups.map(|row_group| row_group.num_rows()).collect())
+        },
+        #[cfg(feature = "ipc")]
+        FileScanIR::Ipc { .. } => (ColumnCache::lock(sources.file_cache()?).record_batches).clone(),
+        _ => None,
+    }
+}
+
+/// The most rows of a record batch of a deferred file. The decoder reads a whole one at a time.
+#[cfg(feature = "ipc")]
+const MAX_RECORD_BATCH_ROWS: usize = 1 << 19;
+
+/// Returns the number of rows of each record batch of an IPC file that can be deferred.
+#[cfg(feature = "ipc")]
+fn deferrable_record_batches(
+    sources: &ScanSources,
+    options: &polars_io::ipc::IpcScanOptions,
+    metadata: &polars_arrow::io::ipc::read::FileMetadata,
+) -> PolarsResult<Option<Arc<[usize]>>> {
+    // Every scan would have to read all dictionaries.
+    let has_dictionaries =
+        (metadata.dictionaries.as_ref()).is_some_and(|blocks| !blocks.is_empty());
+    if options.record_batch_statistics || has_dictionaries {
+        return Ok(None);
+    }
+    let lengths = record_batch_lengths(sources, metadata)?;
+    Ok(lengths.filter(|lengths| lengths.iter().all(|n| *n <= MAX_RECORD_BATCH_ROWS)))
+}
+
+/// The number of rows of each record batch, if this is one file that is not remote.
+#[cfg(feature = "ipc")]
+fn record_batch_lengths(
+    sources: &ScanSources,
+    metadata: &polars_arrow::io::ipc::read::FileMetadata,
+) -> PolarsResult<Option<Arc<[usize]>>> {
+    use std::io::{BufReader, Cursor};
+
+    use polars_arrow::io::ipc::read::{ReadSeek, get_row_count_from_blocks};
+    use polars_io::ipc::pl_ipc_metadata::PlIpcMetadata;
+    use polars_plan::dsl::ScanSourceRef;
+    use polars_utils::source_file::Contents;
+
+    if sources.len() != 1 || sources.is_cloud_url() {
+        return Ok(None);
+    }
+    // Polars writes them to the footer.
+    if let Some(metadata) = PlIpcMetadata::from_ipc_footer(metadata) {
+        let ends = metadata.record_batch_cum_len.iter().map(|n| *n as usize);
+        let mut start = 0;
+        let lengths = ends.map(|end| end - std::mem::replace(&mut start, end));
+        return Ok(Some(lengths.collect()));
+    }
+
+    let count = |reader: &mut dyn ReadSeek| -> PolarsResult<_> {
+        let blocks = metadata.blocks.chunks(1);
+        let rows = blocks.map(|block| get_row_count_from_blocks(&mut *reader, block));
+        rows.map(|n| Ok(n? as usize)).collect()
+    };
+    let lengths = match sources.at(0) {
+        ScanSourceRef::File(file) => file.read(|contents| match contents {
+            Contents::File(file) => count(&mut BufReader::new(file)),
+            Contents::Memory(bytes) => count(&mut Cursor::new(bytes)),
+        })?,
+        source => count(&mut Cursor::new(source.to_memslice()?))?,
+    };
+    Ok(Some(lengths))
+}
+
 /// The lengths of the chunks that the columns of a result have in Polars, as far as they are known:
-/// for columns of Parquet files and of DataFrames, and those that are computed from them row by row.
+/// for columns of files and of DataFrames, and those that are computed from them row by row.
 fn chunks(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> PlHashMap<PlSmallStr, Arc<[usize]>> {
     match ir.get(node) {
         IR::Scan {
+            sources,
             file_info,
             scan_type,
+            unified_scan_args,
             ..
-        } => match scan_type.as_ref() {
-            #[cfg(feature = "parquet")]
-            FileScanIR::Parquet {
-                metadata_per_source,
-                ..
-            } => {
-                let files = metadata_per_source.resolved_metadata().iter();
-                let row_groups = files.flat_map(|file| &file.row_groups);
-                let lengths = row_groups.map(|row_group| row_group.num_rows());
-                let lengths: Arc<[usize]> = lengths.filter(|n| *n > 0).collect();
-                let names = file_info.schema.iter_names_cloned();
-                names.map(|name| (name, lengths.clone())).collect()
-            },
-            FileScanIR::Anonymous { options, function } => {
-                derived(options, function).map_or_else(Default::default, DerivedFrame::chunks)
-            },
-            _ => Default::default(),
+        } => {
+            let lengths = match scan_type.as_ref() {
+                FileScanIR::Anonymous { options, function } => {
+                    return derived(options, function)
+                        .map_or_else(Default::default, DerivedFrame::chunks);
+                },
+                #[cfg(feature = "ipc")]
+                FileScanIR::Ipc {
+                    metadata: Some(metadata),
+                    ..
+                } if !sources.is_pinned() => record_batch_lengths(sources, metadata).ok().flatten(),
+                _ => chunks_of_files(sources, scan_type),
+            };
+            let Some(lengths) = lengths else {
+                return Default::default();
+            };
+            let all = Slice::Positive {
+                offset: 0,
+                len: usize::MAX,
+            };
+            let slice = unified_scan_args.pre_slice.as_ref().unwrap_or(&all);
+            let lengths = slice_chunks(&lengths, slice);
+            let names = file_info.schema.iter_names_cloned();
+            names.map(|name| (name, lengths.clone())).collect()
         },
         IR::DataFrameScan { df, .. } => (df.columns().iter())
             .filter_map(|c| Some((c.name().clone(), chunk_lengths(c)?)))
@@ -1958,20 +2065,24 @@ fn chunks(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> PlHashMap<PlSmall
         IR::Slice { input, slice } => {
             let mut output = chunks(*input, ir, exprs);
             for lengths in output.values_mut() {
-                let height = lengths.iter().sum();
-                let kept = slice.clone().resolve(height);
-                let mut first = 0;
-                let sliced = lengths.iter().map(|n| {
-                    let rows = first.max(kept.start)..(first + n).min(kept.end);
-                    first += n;
-                    rows.len()
-                });
-                *lengths = sliced.filter(|n| *n > 0).collect();
+                *lengths = slice_chunks(lengths, slice);
             }
             output
         },
         _ => Default::default(),
     }
+}
+
+/// The lengths of the chunks, without empty ones, of a slice of a column.
+fn slice_chunks(lengths: &[usize], slice: &Slice) -> Arc<[usize]> {
+    let kept = slice.clone().resolve(lengths.iter().sum());
+    let mut first = 0;
+    let sliced = lengths.iter().map(|n| {
+        let rows = first.max(kept.start)..(first + n).min(kept.end);
+        first += n;
+        rows.len()
+    });
+    sliced.filter(|n| *n > 0).collect()
 }
 
 /// See [`chunks`], for a column that is computed from others.
@@ -2153,11 +2264,10 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
             FileScanIR::Anonymous { options, function } => {
                 Some(derived(options, function)?.contents.lock().unwrap().height)
             },
-            #[cfg(feature = "parquet")]
-            FileScanIR::Parquet {
-                metadata_per_source,
-                ..
-            } if sources.is_pinned() => metadata_per_source.num_rows().map(Some),
+            _ if sources.is_pinned() => {
+                let lengths = chunks_of_files(sources, scan_type)?;
+                Some(Some(lengths.iter().sum()))
+            },
             _ => None,
         },
         IR::DataFrameScan { df, .. } => Some(Some(df.height())),
@@ -2631,20 +2741,25 @@ fn collect_stored(
             }
             Ok(Collected::Compressed(table))
         },
-        Collected::Plain(df) => {
-            let height = df.height();
-            let columns = df.into_columns().into_iter();
-            let columns = columns.map(|c| match chunks.get(c.name()) {
-                Some(lengths) => {
-                    let s = with_chunk_lengths(c.take_materialized_series(), lengths)?;
-                    Ok(s.into_column())
-                },
-                None => Ok(c),
-            });
-            let columns = columns.collect::<PolarsResult<_>>()?;
-            Ok(Collected::Plain(DataFrame::new(height, columns)?))
-        },
+        Collected::Plain(df) => Ok(Collected::Plain(match_all_chunks(df, &chunks)?)),
     }
+}
+
+fn match_all_chunks(
+    df: DataFrame,
+    chunks: &PlHashMap<PlSmallStr, Arc<[usize]>>,
+) -> PolarsResult<DataFrame> {
+    let height = df.height();
+    let columns = df.into_columns().into_iter();
+    let columns = columns.map(|c| match chunks.get(c.name()) {
+        Some(lengths) => {
+            let s = with_chunk_lengths(c.take_materialized_series(), lengths)?;
+            Ok(s.into_column())
+        },
+        None => Ok(c),
+    });
+    let columns = columns.collect::<PolarsResult<_>>()?;
+    DataFrame::new(height, columns)
 }
 
 fn can_compress(schema: &Schema) -> bool {
@@ -2855,12 +2970,25 @@ impl AnonymousScan for DerivedFrame {
 /// Reading a column for every operation would be slow. Without deferral, every column is decoded
 /// once. So columns are read from the file until that much was decoded, and kept from then on if
 /// most of what an operation needs was read before.
-#[cfg(feature = "parquet")]
 #[derive(Default)]
 struct ColumnCache {
     /// The bytes that were read of each column.
     bytes_read: PlHashMap<PlSmallStr, u64>,
     columns: Option<CompressedTable>,
+    /// The number of rows of each record batch if this is an IPC file.
+    #[cfg(feature = "ipc")]
+    record_batches: Option<Arc<[usize]>>,
+}
+
+impl ColumnCache {
+    fn lock(cache: &FileCache) -> MutexGuard<'_, Self> {
+        cache
+            .get_or_init(|| Box::new(Mutex::new(Self::default())))
+            .downcast_ref::<Mutex<Self>>()
+            .unwrap()
+            .lock()
+            .unwrap()
+    }
 }
 
 /// Replaces the scans of deferred DataFrames whose columns are in memory, and loads those that
@@ -2906,13 +3034,11 @@ pub(super) fn use_stored_columns(plan: &mut IRPlan) -> PolarsResult<()> {
                     use_derived_columns(node, &function, plan)?;
                 }
             },
-            #[cfg(feature = "parquet")]
-            FileScanIR::Parquet { .. } => {
+            _ => {
                 if let Some(cache) = sources.file_cache().cloned() {
                     use_cached_columns(node, &cache, plan)?;
                 }
             },
-            _ => {},
         }
     }
     Ok(())
@@ -2991,9 +3117,9 @@ fn replace_scan(node: Node, rows: Collected, schema: SchemaRef, plan: &mut IRPla
     plan.lp_arena.replace(node, ir);
 }
 
-#[cfg(feature = "parquet")]
 fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> PolarsResult<()> {
     let IR::Scan {
+        sources,
         file_info,
         predicate,
         output_schema,
@@ -3004,16 +3130,10 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
     else {
         unreachable!()
     };
-    let FileScanIR::Parquet {
-        metadata_per_source,
-        ..
-    } = scan_type.as_ref()
-    else {
-        unreachable!()
-    };
-    let Some(num_rows) = metadata_per_source.num_rows() else {
+    let Some(chunks) = chunks_of_files(sources, scan_type) else {
         return Ok(());
     };
+    let num_rows: usize = chunks.iter().sum();
     // The cache holds whole columns.
     if unified_scan_args.row_index.is_some() || unified_scan_args.field_selection.is_some() {
         return Ok(());
@@ -3028,12 +3148,7 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
         return Ok(());
     }
 
-    let mut cache = cache
-        .get_or_init(|| Box::new(Mutex::new(ColumnCache::default())))
-        .downcast_ref::<Mutex<ColumnCache>>()
-        .unwrap()
-        .lock()
-        .unwrap();
+    let mut cache = ColumnCache::lock(cache);
     let is_stored = |name: &PlSmallStr| cache.columns.as_ref().is_some_and(|c| c.contains(name));
     let missing: Vec<PlSmallStr> = needed
         .iter()
@@ -3048,21 +3163,38 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
         let mut bytes_total = 0;
         let mut bytes_needed: PlHashMap<PlSmallStr, u64> = PlHashMap::new();
         let mut first_row = 0;
-        let metadata = metadata_per_source.resolved_metadata().iter();
-        for row_group in metadata.flat_map(|metadata| &metadata.row_groups) {
-            let n_rows = row_group.num_rows();
+        let mut add_column = |name: &str, bytes: u64, n_rows: usize, first_row: usize| {
             let last_row = first_row + n_rows;
             let n_read = (rows.end.min(last_row)).saturating_sub(rows.start.max(first_row));
-            first_row = last_row;
-            for column in row_group.parquet_columns() {
-                let bytes = column.uncompressed_size()?.max(0) as u64;
-                bytes_total += bytes;
-                let name = column.descriptor().path_in_schema[0].as_str();
-                if n_read > 0 && needed.contains(name) {
-                    *bytes_needed.entry(name.into()).or_default() +=
-                        (bytes as f64 * n_read as f64 / n_rows as f64) as u64;
-                }
+            bytes_total += bytes;
+            if n_read > 0 && needed.contains(name) {
+                *bytes_needed.entry(name.into()).or_default() +=
+                    (bytes as f64 * n_read as f64 / n_rows as f64) as u64;
             }
+        };
+        match scan_type.as_ref() {
+            #[cfg(feature = "parquet")]
+            FileScanIR::Parquet {
+                metadata_per_source,
+                ..
+            } => {
+                let metadata = metadata_per_source.resolved_metadata().iter();
+                for row_group in metadata.flat_map(|metadata| &metadata.row_groups) {
+                    let n_rows = row_group.num_rows();
+                    for column in row_group.parquet_columns() {
+                        let bytes = column.uncompressed_size()?.max(0) as u64;
+                        let name = column.descriptor().path_in_schema[0].as_str();
+                        add_column(name, bytes, n_rows, first_row);
+                    }
+                    first_row += n_rows;
+                }
+            },
+            _ => {
+                for (name, dtype) in file_info.schema.iter() {
+                    let bytes = (width(dtype) * num_rows as f64) as u64;
+                    add_column(name, bytes, num_rows, first_row);
+                }
+            },
         }
         let bytes_read = |name: &PlSmallStr| cache.bytes_read.get(name).copied().unwrap_or(0);
         let n_bytes: u64 = bytes_needed.values().sum();
@@ -3091,7 +3223,6 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
 }
 
 /// Reads whole columns with the settings of a scan.
-#[cfg(feature = "parquet")]
 fn read_columns(
     scan: Node,
     plan: &IRPlan,

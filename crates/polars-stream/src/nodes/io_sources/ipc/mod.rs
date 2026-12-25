@@ -50,6 +50,7 @@ use crate::nodes::io_sources::shared::morsels::split_to_morsels;
 use crate::nodes::io_sources::shared::pipeline_budget::PipelineBudget;
 use crate::utils::tokio_handle_ext::AbortOnDropHandle;
 
+mod block_bytes;
 pub mod builder;
 mod metadata;
 mod record_batch_data_fetch;

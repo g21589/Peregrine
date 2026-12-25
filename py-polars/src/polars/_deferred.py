@@ -187,11 +187,15 @@ class Deferred:
                 if self._contents is not None:
                     return self._contents
                 if self._computed_columns is None:
-                    self._contents = run(self._plan)._df
+                    contents = run(self._plan)._df
                 else:
-                    self._contents = _collect_in_memory(self._plan)._df
+                    contents = _collect_in_memory(self._plan)._df
                 if self._rechunk:
-                    self._contents = self._contents.rechunk()
+                    contents = contents.rechunk()
+                else:
+                    # See `match_chunks`.
+                    self._plan._ldf.match_all_chunks(contents)
+                self._contents = contents
                 self._window = None
                 self._last_part = None
                 self._columns.clear()

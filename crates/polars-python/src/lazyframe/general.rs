@@ -798,6 +798,17 @@ impl PyLazyFrame {
             .map(Into::into)
     }
 
+    /// See [`LazyFrame::match_all_chunks`]. Replaces the columns of `df`, so that they are not in
+    /// memory twice.
+    #[cfg(feature = "streaming")]
+    fn match_all_chunks(&self, py: Python<'_>, df: &PyDataFrame) -> PyResult<()> {
+        py.enter_polars(|| {
+            let mut df = df.df.write();
+            *df = (self.ldf.read()).match_all_chunks(std::mem::take(&mut *df))?;
+            PolarsResult::Ok(())
+        })
+    }
+
     /// Returns a plan that reads the result of this one and keeps the columns that it computed.
     #[cfg(feature = "streaming")]
     fn into_derived(&self, py: Python<'_>, height: Option<usize>) -> PyResult<Self> {
