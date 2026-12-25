@@ -1,0 +1,173 @@
+"""Benchmark queries, written the way users write Polars code.
+
+Every query takes the module under test as ``pl`` and must not import Polars itself.
+Eager queries carry the 80% memory target. Lazy queries already run on the Polars
+streaming engine, so they only guard against regressions.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Query:
+    name: str
+    run: Callable[[Any, Path], Any]
+    eager: bool
+    ordered: bool
+    """Whether Polars documents the row order of the result."""
+    float_sum: bool
+    """Whether the result adds up floats. Polars does so in parallel, and the rounding
+    depends on scheduling: two runs of Polars itself can differ in the last bits."""
+
+
+QUERIES: dict[str, Query] = {}
+
+
+def query(*, eager: bool = True, ordered: bool = True, float_sum: bool = False):
+    def register(fn: Callable[[Any, Path], Any]) -> Callable[[Any, Path], Any]:
+        QUERIES[fn.__name__] = Query(fn.__name__, fn, eager, ordered, float_sum)
+        return fn
+
+    return register
+
+
+def _fact(pl: Any, data: Path) -> Any:
+    return pl.read_parquet(data / "fact.parquet")
+
+
+def _dim(pl: Any, data: Path) -> Any:
+    return pl.read_parquet(data / "dim.parquet")
+
+
+@query()
+def read_all(pl, data):
+    return _fact(pl, data)
+
+
+@query(float_sum=True)
+def filter_sum(pl, data):
+    df = _fact(pl, data)
+    return df.filter(pl.col("qty") < 50).select(pl.col("price").sum(), pl.len())
+
+
+@query()
+def filter_rows(pl, data):
+    df = _fact(pl, data)
+    return df.filter((pl.col("price") > 50) & (pl.col("key_low") < 100))
+
+
+@query()
+def with_columns(pl, data):
+    df = _fact(pl, data)
+    return df.with_columns(
+        total=pl.col("price") * pl.col("qty"),
+        month=pl.col("ts").dt.month(),
+        upper=pl.col("category").str.to_uppercase(),
+    ).select("id", "total", "month", "upper")
+
+
+@query(ordered=False, float_sum=True)
+def group_low(pl, data):
+    df = _fact(pl, data)
+    return df.group_by("category").agg(
+        pl.col("price").mean(),
+        pl.col("qty").sum(),
+        pl.col("price").max().alias("top"),
+        pl.len(),
+    )
+
+
+@query(ordered=False, float_sum=True)
+def group_high(pl, data):
+    df = _fact(pl, data)
+    return df.group_by("key_high").agg(pl.col("price").sum(), pl.col("qty").max())
+
+
+@query(ordered=False)
+def group_high_string(pl, data):
+    df = _fact(pl, data)
+    return df.group_by("user").agg(pl.col("qty").sum(), pl.col("ts").max())
+
+
+@query()
+def group_median(pl, data):
+    df = _fact(pl, data)
+    return df.group_by("key_low").agg(pl.col("price").median()).sort("key_low")
+
+
+@query()
+def sort_float(pl, data):
+    df = _fact(pl, data)
+    return df.sort("price", "id")
+
+
+@query()
+def sort_string(pl, data):
+    df = _fact(pl, data)
+    return df.sort("user", "id", descending=[True, False])
+
+
+@query()
+def top_k(pl, data):
+    df = _fact(pl, data)
+    return df.sort("price", "id", descending=[True, False], nulls_last=True).head(100)
+
+
+@query()
+def join_group(pl, data):
+    joined = _fact(pl, data).join(_dim(pl, data), on="key_high", how="inner")
+    return joined.group_by("segment").agg(pl.col("qty").sum(), pl.len()).sort("segment")
+
+
+@query(ordered=False)
+def join_left(pl, data):
+    return _fact(pl, data).join(_dim(pl, data), on="key_high", how="left")
+
+
+@query()
+def window_mean(pl, data):
+    df = _fact(pl, data)
+    return df.select("id", pl.col("qty").mean().over("key_low").alias("mean_qty"))
+
+
+@query(ordered=False)
+def unique(pl, data):
+    df = _fact(pl, data)
+    return df.select("key_low", "category").unique()
+
+
+@query()
+def by_day(pl, data):
+    df = _fact(pl, data)
+    return df.group_by_dynamic("ts", every="1d").agg(pl.col("qty").sum(), pl.col("price").max())
+
+
+@query(eager=False, float_sum=True)
+def lazy_filter_sum(pl, data):
+    lf = pl.scan_parquet(data / "fact.parquet")
+    return lf.filter(pl.col("qty") < 50).select(pl.col("price").sum(), pl.len()).collect()
+
+
+@query(eager=False, ordered=False, float_sum=True)
+def lazy_group_high(pl, data):
+    lf = pl.scan_parquet(data / "fact.parquet")
+    return lf.group_by("key_high").agg(pl.col("price").sum(), pl.col("qty").max()).collect()
+
+
+@query(eager=False)
+def lazy_sort(pl, data):
+    lf = pl.scan_parquet(data / "fact.parquet")
+    return lf.sort("price", "id").collect()
+
+
+@query(eager=False)
+def lazy_join_group(pl, data):
+    fact = pl.scan_parquet(data / "fact.parquet")
+    dim = pl.scan_parquet(data / "dim.parquet")
+    joined = fact.join(dim, on="key_high", how="inner")
+    return joined.group_by("segment").agg(pl.col("qty").sum(), pl.len()).sort("segment").collect()

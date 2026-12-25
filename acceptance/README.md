@@ -1,0 +1,55 @@
+# Acceptance criteria
+
+Peregrine is accepted when it beats these limits against Polars 2.2.0 on the same machine.
+
+| | Limit |
+|---|---|
+| Memory, eager queries | peak at most 20% of eager Polars |
+| Memory, lazy queries | peak at most 105% of lazy Polars, which already streams |
+| Speed | median at most 110% of Polars, plus 50 ms for noise |
+| Output | bit-identical values, types, column order and documented row order |
+| External storage | at most 1 MB written, tmpfs included |
+| Compatibility | passes every Polars unit test that Polars passes in the same environment |
+
+Two details affect how to read the results:
+
+- **Float sums.** Polars adds floats in parallel, so two runs of Polars itself can differ in
+  the last bits. Queries marked `float_sum` may differ by a relative 1e-12, and the report
+  then says `float noise`. All other queries must be bit-identical.
+- **Large results.** A query that returns most of its input has to hold that result. The
+  "Most possible" column shows the saving if nothing else took memory. Where it is below
+  80%, the limit can only be met by keeping the result compressed.
+
+## Running
+
+Linux only, because the measurements come from `/proc`. The baseline needs Polars 2.2.0:
+
+```sh
+python -m venv .venv
+.venv/bin/pip install -r acceptance/requirements.txt
+```
+
+Memory, speed and output. `peregrine` is the module to import from the candidate interpreter:
+
+```sh
+.venv/bin/python -m acceptance bench --candidate-python path/to/python --candidate-module peregrine
+```
+
+The default of 20 million rows needs about 8 GB of free RAM. Use `--rows` for a smaller
+run, and name queries to run only those.
+
+The Polars unit tests need its development requirements in both environments, from
+`py-polars/requirements-dev.txt` at the tag `py-2.2.0`:
+
+```sh
+.venv/bin/python -m acceptance upstream --candidate-python path/to/python --candidate-module peregrine
+```
+
+If the candidate has another name than `polars`, a pytest plugin makes `import polars` load
+it. The plugin does not reach the few tests that start their own Python process.
+
+Tests of the harness itself:
+
+```sh
+.venv/bin/python -m pytest acceptance/tests
+```
