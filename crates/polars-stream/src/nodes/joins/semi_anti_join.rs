@@ -278,6 +278,9 @@ impl SampleState {
                         || (params.estimated_rows).is_some_and(|[left_rows, _]| {
                             is_estimated_shorter(len as u64, left_rows)
                         }));
+                if is_smaller && config::verbose() {
+                    eprintln!("semi/anti-join build side chosen: right");
+                }
                 if len == 0 || is_smaller {
                     return Ok(Some(self.start_build(left, params, state, spill_ctx)?));
                 }

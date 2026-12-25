@@ -380,6 +380,9 @@ impl SampleState {
                     && (params.planned_build_left() == Some(left)
                         || (params.estimated_rows)
                             .is_some_and(|rows| is_estimated_shorter(len as u64, rows[1 - idx])));
+                if is_smaller && config::verbose() {
+                    eprintln!("build side chosen: {}", if left { "left" } else { "right" });
+                }
                 if len == 0 || is_smaller {
                     return Ok(Some(self.start_build(left, params, state, spill_ctx)?));
                 }

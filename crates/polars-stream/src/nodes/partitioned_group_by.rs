@@ -277,12 +277,18 @@ impl Params {
 
     fn finish_sink(&self, sink: Sink, state: &ExecutionState) -> PolarsResult<State> {
         let mut whole = std::mem::take(&mut *sink.whole.lock());
+        // Keeps the order of morsels with the same sequence number: they come from one pipeline.
+        whole.sort_by_key(|(seq, _)| *seq);
         if sink.bytes.load(Ordering::Relaxed) > self.min_bytes {
             RAYON.install(|| {
                 whole
-                    .into_par_iter()
-                    .try_for_each(|(seq, df)| sink.insert(seq, df, self))
+                    .par_chunk_by(|(seq, _), (next_seq, _)| seq == next_seq)
+                    .try_for_each(|morsels| {
+                        let mut morsels = morsels.iter();
+                        morsels.try_for_each(|(seq, df)| sink.insert(*seq, df.clone(), self))
+                    })
             })?;
+            drop(whole);
             let partitions = sink.into_partitions();
             if polars_core::config::verbose() {
                 eprintln!("group-by: aggregating {} partitions", partitions.len());
@@ -296,7 +302,6 @@ impl Params {
             }));
         }
 
-        whole.sort_by_key(|(seq, _)| *seq);
         let df = if whole.is_empty() {
             DataFrame::empty_with_schema(&self.input_schema)
         } else {
