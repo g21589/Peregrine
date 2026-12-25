@@ -36,6 +36,7 @@ impl NodeStyle {
             | K::ColumnarFunction { .. }
             | K::Recursive { .. } => Self::InMemoryFallback,
             K::InMemorySource { .. }
+            | K::CompressedSource { .. }
             | K::SpillFrameSource { .. }
             | K::InputIndependentSelect { .. }
             | K::NegativeSlice { .. }
@@ -202,6 +203,13 @@ fn visualize_plan_rec(
             format!(
                 "in-memory-source\\ncols: {}",
                 df.get_column_names_owned().join(", ")
+            ),
+            &[][..],
+        ),
+        PhysNodeKind::CompressedSource { table, .. } => (
+            format!(
+                "compressed-source\\ncols: {}",
+                table.names().cloned().collect::<Vec<_>>().join(", ")
             ),
             &[][..],
         ),

@@ -846,6 +846,13 @@ fn lower_ir_inner(
             }
         },
 
+        IR::Scan { scan_type, .. } if let Some(scan) = CompressedScan::from_scan_type(scan_type) => {
+            PhysNodeKind::CompressedSource {
+                table: scan.table.clone(),
+                rows: scan.rows.clone(),
+            }
+        },
+
         v @ IR::Scan { .. } => {
             let IR::Scan {
                 sources: scan_sources,

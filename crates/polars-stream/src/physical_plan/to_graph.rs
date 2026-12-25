@@ -161,6 +161,10 @@ fn to_graph_rec<'a>(
             },
             [],
         ),
+        CompressedSource { table, rows } => ctx.graph.add_node(
+            nodes::compressed_source::CompressedSourceNode::new(table.clone(), rows.clone()),
+            [],
+        ),
         SinkMultiple { sinks } => {
             // @NOTE: This is always the root node and gets ignored by the physical_plan anyway so
             // we give one of the inputs back.

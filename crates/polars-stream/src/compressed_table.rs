@@ -1,0 +1,235 @@
+//! Columns that stay in memory compressed.
+
+use std::any::Any;
+use std::ops::Range;
+use std::sync::Arc;
+
+use polars_core::prelude::*;
+use polars_core::runtime::RAYON;
+use polars_core::utils::accumulate_dataframes_vertical;
+use polars_ooc::CompressedFrame;
+use polars_plan::dsl::{FileScanIR, ScanSources};
+use polars_plan::plans::{AnonymousScan, AnonymousScanArgs, FileInfo, IR, ScanStats};
+use polars_plan::prelude::{AnonymousScanOptions, UnifiedScanArgs};
+use polars_utils::aliases::PlIndexMap;
+use rayon::prelude::*;
+
+
+/// Compresses frames that follow each other into the blocks of a [`CompressedTable`].
+#[derive(Default)]
+pub struct CompressedTableBuilder {
+    /// Frames that are not compressed yet.
+    pending: Vec<DataFrame>,
+    names: Vec<PlSmallStr>,
+    columns: Vec<Vec<CompressedFrame>>,
+    height: usize,
+}
+
+impl CompressedTableBuilder {
+    /// Adds the next [`CompressedTable::BLOCK_ROWS`] rows. Only the last frame can have fewer.
+    pub fn push(&mut self, df: DataFrame) {
+        assert!(self.height.is_multiple_of(CompressedTable::BLOCK_ROWS));
+        self.height += df.height();
+        self.pending.push(df);
+        if self.pending.len() >= 2 * RAYON.current_num_threads() {
+            self.compress();
+        }
+    }
+
+    fn compress(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        let Some(first) = pending.first() else {
+            return;
+        };
+        if self.columns.is_empty() {
+            self.names = first.get_column_names_owned();
+            self.columns.resize_with(first.width(), Vec::new);
+        }
+        let (n_columns, n_frames) = (first.width(), pending.len());
+        let compressed: Vec<CompressedFrame> = RAYON.install(|| {
+            (0..n_columns * n_frames)
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|i| {
+                    let df = &pending[i % n_frames];
+                    let column = df.columns()[i / n_frames].clone();
+                    // SAFETY: the height is that of the column.
+                    let df = unsafe { DataFrame::new_unchecked(df.height(), vec![column]) };
+                    CompressedFrame::new(&df)
+                })
+                .collect()
+        });
+        let mut compressed = compressed.into_iter();
+        for column in &mut self.columns {
+            column.extend(compressed.by_ref().take(n_frames));
+        }
+    }
+
+    pub fn finish(mut self) -> CompressedTable {
+        self.compress();
+        let blocks = self.columns.into_iter().map(Arc::from);
+        CompressedTable {
+            columns: self.names.into_iter().zip(blocks).collect(),
+            height: self.height,
+        }
+    }
+}
+
+/// Columns that are kept compressed, in blocks that can be read one at a time.
+///
+/// All columns have the same blocks, so columns can be added later.
+#[derive(Clone, Default)]
+pub struct CompressedTable {
+    /// The blocks of every column.
+    columns: PlIndexMap<PlSmallStr, Arc<[CompressedFrame]>>,
+    height: usize,
+}
+
+impl CompressedTable {
+    /// The number of rows of every block except the last.
+    pub const BLOCK_ROWS: usize = 96 * 1024;
+
+    /// A table without columns.
+    pub fn new(height: usize) -> Self {
+        Self {
+            columns: Default::default(),
+            height,
+        }
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The number of bytes the columns take up in memory.
+    pub fn size(&self) -> usize {
+        let blocks = self.columns.values().flat_map(|blocks| blocks.iter());
+        blocks.map(|block| block.size()).sum()
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &PlSmallStr> {
+        self.columns.keys()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.columns.contains_key(name)
+    }
+
+    /// Adds the columns of a table with as many rows.
+    pub fn extend(&mut self, other: CompressedTable) {
+        assert_eq!(other.height, self.height);
+        self.columns.extend(other.columns);
+    }
+
+    /// The table with some of its columns only. Panics if one is missing.
+    pub fn select<'a>(&self, names: impl Iterator<Item = &'a PlSmallStr>) -> Self {
+        let columns = names.map(|name| (name.clone(), self.columns[name].clone()));
+        Self {
+            columns: columns.collect(),
+            height: self.height,
+        }
+    }
+
+    /// Decompresses the rows of one block that are in `rows`.
+    pub fn read_block(&self, block: usize, rows: &Range<usize>) -> DataFrame {
+        let first = block * Self::BLOCK_ROWS;
+        let last = (first + Self::BLOCK_ROWS).min(self.height);
+        let start = rows.start.clamp(first, last);
+        let end = rows.end.clamp(start, last);
+        let columns = self
+            .columns
+            .values()
+            .map(|blocks| blocks[block].decompress().into_columns().pop().unwrap())
+            .collect();
+        // SAFETY: all columns have the same blocks.
+        let df = unsafe { DataFrame::new_unchecked(last - first, columns) };
+        if end - start == df.height() {
+            df
+        } else {
+            df.slice((start - first, end - start))
+        }
+    }
+
+    /// The blocks that hold `rows`.
+    pub fn blocks_of(&self, rows: &Range<usize>) -> Range<usize> {
+        let start = rows.start / Self::BLOCK_ROWS;
+        start..rows.end.div_ceil(Self::BLOCK_ROWS).max(start)
+    }
+
+    /// Decompresses some rows of all columns, given the schema of the table.
+    pub fn read(&self, rows: Range<usize>, schema: &Schema) -> PolarsResult<DataFrame> {
+        let blocks: Vec<DataFrame> = RAYON.install(|| {
+            self.blocks_of(&rows)
+                .into_par_iter()
+                .map(|block| self.read_block(block, &rows))
+                .collect()
+        });
+        if blocks.is_empty() {
+            return DataFrame::new(0, DataFrame::empty_with_schema(schema).into_columns());
+        }
+        accumulate_dataframes_vertical(blocks)
+    }
+}
+
+impl std::fmt::Debug for CompressedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompressedTable")
+            .field("columns", &self.columns.keys())
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+/// Reads some rows of a [`CompressedTable`].
+pub struct CompressedScan {
+    pub table: CompressedTable,
+    pub rows: Range<usize>,
+    pub schema: SchemaRef,
+}
+
+const COMPRESSED: &str = "COMPRESSED COLUMNS";
+
+impl CompressedScan {
+    pub fn into_ir(self) -> IR {
+        let mut unified_scan_args = UnifiedScanArgs::default();
+        unified_scan_args.rechunk = false;
+        IR::Scan {
+            sources: ScanSources::default(),
+            file_info: FileInfo::new(self.schema.clone(), None, ScanStats::unknown()),
+            hive_parts: None,
+            predicate: None,
+            predicate_file_skip_applied: None,
+            output_schema: None,
+            scan_type: Box::new(FileScanIR::Anonymous {
+                options: Arc::new(AnonymousScanOptions {
+                    skip_rows: None,
+                    fmt_str: COMPRESSED,
+                }),
+                function: Arc::new(self),
+            }),
+            unified_scan_args: Box::new(unified_scan_args),
+            maintain_order: true,
+        }
+    }
+
+    /// Returns `None` if this is another scan.
+    pub fn from_scan_type(scan_type: &FileScanIR) -> Option<&Self> {
+        match scan_type {
+            // Not all implementations support `as_any`.
+            FileScanIR::Anonymous { options, function } if options.fmt_str == COMPRESSED => {
+                function.as_any().downcast_ref()
+            },
+            _ => None,
+        }
+    }
+}
+
+impl AnonymousScan for CompressedScan {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn scan(&self, _args: AnonymousScanArgs) -> PolarsResult<DataFrame> {
+        self.table.read(self.rows.clone(), &self.schema)
+    }
+}

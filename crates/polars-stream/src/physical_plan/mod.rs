@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 
 use polars_buffer::Buffer;
@@ -31,6 +32,8 @@ use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
 use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
 use polars_plan::plans::{AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR};
+
+use crate::compressed_table::CompressedTable;
 
 mod fmt;
 mod io;
@@ -173,6 +176,11 @@ pub enum PhysNodeKind {
     InMemorySource {
         df: Arc<DataFrame>,
         disable_morsel_split: bool,
+    },
+
+    CompressedSource {
+        table: CompressedTable,
+        rows: Range<usize>,
     },
 
     Select {
@@ -691,6 +699,7 @@ fn _visit_nodes_impl(
     while let Some(node) = to_visit.pop() {
         match &mut phys_sm[node].kind {
             PhysNodeKind::InMemorySource { .. }
+            | PhysNodeKind::CompressedSource { .. }
             | PhysNodeKind::SpillFrameSource { .. }
             | PhysNodeKind::MultiScan { .. }
             | PhysNodeKind::InputIndependentSelect { .. } => {},
@@ -966,7 +975,9 @@ fn split_multiplexers(
     let mut split_map: SecondaryMap<PhysNodeKey, (PhysNode, Node)> = SecondaryMap::new();
     for (k, n) in phys_sm.iter() {
         if let PhysNodeKind::Multiplexer { input } = n.kind {
-            if let PhysNodeKind::InMemorySource { .. } = phys_sm[input.node].kind {
+            if let PhysNodeKind::InMemorySource { .. } | PhysNodeKind::CompressedSource { .. } =
+                phys_sm[input.node].kind
+            {
                 split_map.insert(k, (phys_sm[input.node].clone(), phys_to_ir[input.node]));
             }
         }
