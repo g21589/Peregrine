@@ -16,6 +16,11 @@ import pytest
 import polars as pl
 from polars import _deferred
 from polars import selectors as cs
+from polars.datatypes.group import (
+    FLOAT_DTYPES,
+    INTEGER_DTYPES,
+    SIGNED_INTEGER_DTYPES,
+)
 from polars.exceptions import (
     ColumnNotFoundError,
     ComputeError,
@@ -29,7 +34,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import ConcatMethod, EngineType, JoinStrategy
+    from polars._typing import (
+        ConcatMethod,
+        EngineType,
+        JoinStrategy,
+        MaintainOrderJoin,
+    )
 
 N = 1000
 
@@ -603,6 +613,83 @@ def test_join_order(
     assert_frame_equal(joined, expected)
 
 
+@pytest.mark.parametrize(
+    "maintain_order", [None, "left", "right", "left_right", "right_left"]
+)
+@pytest.mark.parametrize("how", ["inner", "left", "right"])
+@pytest.mark.parametrize("small_side", ["left", "right"])
+def test_order_of_joins_with_a_small_input(
+    tmp_path: Path,
+    how: JoinStrategy,
+    maintain_order: MaintainOrderJoin | None,
+    small_side: str,
+) -> None:
+    # Keys without a match, keys that repeat, and nulls.
+    small = pl.DataFrame({"k": [5, 900, 3, 5, None, 7, 3], "x": range(7), "z": "small"})
+    large = pl.DataFrame(
+        {"k": np.arange(20 * N) % 50, "y": range(20 * N), "z": "large"}
+    )
+    small.write_parquet(tmp_path / "small.parquet")
+    large.write_parquet(tmp_path / "large.parquet")
+    dfs = [small, large] if small_side == "left" else [large, small]
+    paths = [
+        tmp_path / ("small.parquet" if df is small else "large.parquet") for df in dfs
+    ]
+
+    left, right = (pl.read_parquet(path) for path in paths)
+    actual = left.join(right, on="k", how=how, maintain_order=maintain_order)
+    expected = dfs[0].join(dfs[1], on="k", how=how, maintain_order=maintain_order)
+    if maintain_order in ("left", "right"):
+        # The order of rows that match the same row is not defined.
+        kept = "x" if maintain_order == small_side else "y"
+        assert_series_equal(actual[kept], expected[kept])
+        actual, expected = (df.sort(df.columns) for df in (actual, expected))
+    assert_frame_equal(actual, expected)
+    # A filter on the other side turns this into an inner join.
+    joined = left.join(right, on="k", how=how)
+    condition = pl.all_horizontal(pl.col("x", "y").is_not_null())
+    assert_frame_equal(
+        joined.filter(condition).select(pl.exclude("k")),
+        dfs[0].join(dfs[1], on="k", how=how).filter(condition).select(pl.exclude("k")),
+    )
+
+    if maintain_order in ("left_right", "right_left") and how == small_side:
+        plan = pl.scan_parquet(paths[0]).join(
+            pl.scan_parquet(paths[1]), on="k", how=how, maintain_order=maintain_order
+        )
+        keeps_small = maintain_order.startswith(small_side)
+        assert ("SORT BY" in plan.explain(engine="streaming")) == keeps_small
+
+
+def test_results_with_many_columns(tmp_path: Path) -> None:
+    # Each step uses other columns of a join, and some can fail.
+    names = [f"c{i}" for i in range(30)]
+    df = pl.DataFrame({"k": np.arange(N) % 100} | {c: np.arange(N) for c in names})
+    other = pl.DataFrame({"k": range(100), "x": [f"{i}" for i in range(100)]})
+    df.write_parquet(tmp_path / "data.parquet")
+    other.write_parquet(tmp_path / "other.parquet")
+
+    def steps(df: pl.DataFrame, other: pl.DataFrame) -> list[pl.DataFrame]:
+        joined = df.join(other, on="k").filter(pl.col("c1") > 5)
+        added = joined.with_columns(y=pl.col("x").cast(pl.Int32) + pl.col("c2"))
+        results = [added.group_by("x").agg(pl.sum("y", "c3")).sort("x")]
+        results += [added.select(pl.col(c, "y").sum()) for c in names[4:20]]
+        results += [
+            added.filter(pl.col("y") > 100),
+            added,
+            joined.select(pl.col("x").cast(pl.Int32) + pl.col("c2"), "c5"),
+            joined.select(pl.lit(1).alias("one"), "x"),
+            joined.with_columns(one=pl.lit(1), z=pl.col("x").str.to_integer()),
+        ]
+        return results
+
+    deferred = (
+        pl.read_parquet(tmp_path / f"{name}.parquet") for name in ("data", "other")
+    )
+    for actual, expected in zip(steps(*deferred), steps(df, other), strict=True):
+        assert_frame_equal(actual, expected)
+
+
 def test_operations_that_can_fail_run_at_once(path: Path) -> None:
     df = pl.read_parquet(path)
     with pytest.raises(InvalidOperationError):
@@ -641,6 +728,11 @@ def test_operations_that_can_fail_run_at_once(path: Path) -> None:
         pl.col("s").str.contains("[", literal=True),
         pl.col("f").is_nan() | pl.col("f").is_finite(),
         pl.col("f").round(1).fill_null(1.0) == 1.0,
+        pl.col("a").cast(pl.Float64) > 1.5,
+        pl.col("a").cast(pl.Int64).cast(pl.String) == "1",
+        pl.col("decimal") > 1,
+        pl.col("decimal") * 1.5 < pl.col("decimal").cast(pl.Float64) + 1,
+        pl.col("decimal").is_between(1, 2),
     ],
 )
 def test_common_filters_are_deferred(
@@ -667,6 +759,7 @@ def dtypes() -> pl.DataFrame:
             "date": [date(2020, 1, 1), None, date(2021, 1, 1)],
             "time": [datetime(2020, 1, 1), None, datetime(2021, 1, 1)],
             "duration": [timedelta(hours=1), None, timedelta(hours=2)],
+            "decimal": pl.Series(["1.50", None, "7.25"]).cast(pl.Decimal(5, 2)),
         }
     )
 
@@ -688,6 +781,8 @@ def dtypes() -> pl.DataFrame:
         pl.col("s").str.slice(0, 1) + pl.col("s").str.head(1),
         pl.concat_str("s", "s", separator="-", ignore_nulls=True),
         pl.when(pl.col("s").str.contains("x")).then(1).otherwise("a"),
+        pl.col("a").cast(pl.Float64),
+        pl.col("a").cast(pl.Int16) * 1000,
     ],
 )
 def test_common_columns_are_deferred(
@@ -710,6 +805,8 @@ def test_common_columns_are_deferred(
         pl.col("s").str.to_integer(),
         pl.col("time").dt.truncate("x"),
         pl.col("a") + pl.Series([1, 2, 3, 4]),
+        pl.col("a").cast(pl.Int16).cast(pl.UInt8) - pl.col("s").cast(pl.UInt8),
+        pl.col("decimal").cast(pl.Decimal(3, 3)),
     ],
 )
 def test_expressions_that_fail_are_not_deferred(
@@ -722,6 +819,31 @@ def test_expressions_that_fail_are_not_deferred(
     with pytest.raises(PolarsError) as actual:
         pl.read_parquet(path).with_columns(x=expr)
     assert str(actual.value) == str(expected.value)
+
+
+NUMBERS = sorted(FLOAT_DTYPES | INTEGER_DTYPES, key=str)
+
+
+@pytest.mark.parametrize("to", [*NUMBERS, pl.Decimal(10, 2), pl.String])
+@pytest.mark.parametrize("dtype", [*NUMBERS, pl.Boolean])
+def test_casts_fail_at_once(
+    tmp_path: Path, dtype: pl.DataType, to: pl.DataType
+) -> None:
+    limits = pl.select(pl.lit(True) if dtype == pl.Boolean else dtype.max())
+    values = [None, 0, 1, limits.item()]
+    if dtype in (*SIGNED_INTEGER_DTYPES, *FLOAT_DTYPES):
+        values += [-1, pl.select(dtype.min()).item()]
+    df = pl.DataFrame({"a": pl.Series(values, dtype=dtype, strict=False)})
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path)
+    predicate = pl.col("a").cast(to).is_not_null()
+    expected = outcome(lambda: df.filter(predicate))
+    # The error is not raised later, when the result is used.
+    deferred = outcome(lambda: pl.read_parquet(path).filter(predicate))
+    if isinstance(expected, pl.DataFrame):
+        assert_frame_equal(deferred, expected)
+    else:
+        assert deferred == expected
 
 
 def test_unsupported_operations_fail_at_once(tmp_path: Path) -> None:

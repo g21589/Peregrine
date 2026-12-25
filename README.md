@@ -19,7 +19,8 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 
 - Filters, sorts, joins and simple column expressions run together with the first operation
   that uses their result. If a result is used again, the columns that are needed are kept,
-  unless it takes hardly any time to compute them again.
+  unless it takes hardly any time to compute them again. The other columns are computed once
+  something needs them.
 - `read_csv`, `read_ipc`, `read_ndjson`, `read_lines` and `read_delta` read large files at once,
   so that errors are raised at once. They compress the contents while they arrive.
   `read_parquet` does the same with files that it cannot keep open, such as those in a cloud.
@@ -47,8 +48,9 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 - Aggregations that need all values of a group, such as a median, split the rows into parts by
   key, hold the parts compressed, and aggregate a few of them at a time.
 - Window functions that give one value per group, such as `mean().over()`, aggregate the rows
-  as they arrive and keep only the columns of the result. Joins read the smaller table first.
-  Tables with many columns are processed in smaller pieces.
+  as they arrive and keep only the columns of the result. Joins read the smaller table first,
+  also if the result has the order of its rows. Tables with many columns are processed in
+  smaller pieces.
 - Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
   as much memory as Polars.
 

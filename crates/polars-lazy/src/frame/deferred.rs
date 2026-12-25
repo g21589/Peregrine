@@ -287,6 +287,11 @@ const MAX_CONCATENATED: usize = 4096;
 /// loop.
 const MAX_DEFERRED_NODES: usize = 32;
 
+/// How often a plan that takes long runs for some of its columns before it runs for all others, if
+/// these are more or less than a quarter of all columns.
+const MAX_RUNS_FOR_MOST_COLUMNS: usize = 2;
+const MAX_RUNS_FOR_ANY_COLUMNS: usize = 8;
+
 /// Columns that are computed from whole columns are computed in groups that take up to this many
 /// bytes.
 const MAX_COMPUTED_TOGETHER: usize = 64 << 20;
@@ -619,7 +624,7 @@ impl LazyFrame {
     /// stored result of that one. Then the other columns need not be computed at once. Returns
     /// `None` for all other plans.
     pub fn with_stored_input(&self) -> PolarsResult<Option<LazyFrame>> {
-        let Some(input) = self.projection_input() else {
+        let Some(mut input) = self.projection_input() else {
             return Ok(None);
         };
         let Some(deferral) = input.deferral()? else {
@@ -636,8 +641,30 @@ impl LazyFrame {
         if !keeps_rows || !deferral.can_defer || deferral.computed_columns.is_some() {
             return Ok(None);
         }
-        let input = if input.height_if_cheap()?.is_some() {
+        let schema = input.collect_schema()?;
+        let needed: PlIndexSet<PlSmallStr> = (plan.lp_arena.get(plan.lp_top).exprs())
+            .flat_map(|e| aexpr_to_leaf_names_iter(e.node(), &plan.expr_arena).cloned())
+            .filter(|name| schema.contains(name))
+            .collect();
+        let n_needed = needed.len();
+        if matches!(plan.lp_arena.get(plan.lp_top), IR::Select { .. }) && n_needed > 0 {
+            input = input.select(needed.iter().cloned().map(col).collect::<Vec<_>>());
+        }
+        let is_cheap = input.height_if_cheap()?.is_some();
+        let schema = input.collect_schema()?;
+        let input = if is_cheap {
             input.into_derived(deferral.height)?
+        } else if 2 * n_needed < schema.len() {
+            // Computes all that is needed in one run, and the number of rows too.
+            let needed = schema.iter().filter(|(name, _)| needed.contains(*name));
+            let needed = needed.map(|(name, dtype)| (name.clone(), dtype.clone()));
+            let contents = DerivedColumns {
+                height: deferral.height,
+                ..Default::default()
+            };
+            let derived = DerivedFrame::new(input.logical_plan, schema.clone(), contents);
+            derived.select(&needed.collect())?;
+            scan_derived(Arc::new(derived), schema)?
         } else {
             // Computing its columns one after another would take long.
             input.collect_compressed(None)?.into_lazy()?
@@ -1627,15 +1654,20 @@ fn is_simple(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
                 // Other combinations can turn out not to be supported.
                 (left.is_primitive_numeric() && right.is_primitive_numeric())
                     || (!op.is_arithmetic() && left == right && !left.is_nested())
+                    || (op.is_comparison() && left.is_decimal() && right.is_decimal())
             },
             AExpr::Cast {
                 expr,
                 dtype: to,
-                options: CastOptions::NonStrict,
+                options,
             } => dtype(*expr).is_some_and(|from| {
                 // Some casts are not supported, even if they are not strict.
                 let is_supported = |dtype: &DataType| is_plain(dtype) && !dtype.is_temporal();
-                is_supported(&from) && is_supported(to) && !(from.is_string() && to.is_bool())
+                keeps_all_values(&from, to)
+                    || (matches!(options, CastOptions::NonStrict)
+                        && is_supported(&from)
+                        && is_supported(to)
+                        && !(from.is_string() && to.is_bool()))
             }),
             AExpr::Function {
                 input, function, ..
@@ -1722,6 +1754,41 @@ fn cheap_operations(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> Option
         n_operations += 1;
     }
     Some(n_operations)
+}
+
+/// Whether every value of a type can be cast to the other type, if only approximately, so that a
+/// strict cast cannot fail either.
+fn keeps_all_values(from: &DataType, to: &DataType) -> bool {
+    if from.is_integer() && to.is_integer() {
+        let grows = to.byte_width() > from.byte_width();
+        return match (from.is_signed_integer(), to.is_signed_integer()) {
+            (false, true) => grows,
+            (from_signed, to_signed) => {
+                from_signed == to_signed && (grows || to.byte_width() == from.byte_width())
+            },
+        };
+    }
+    match to {
+        DataType::Float32 | DataType::Float64 => {
+            from.is_primitive_numeric() || from.is_decimal() || from.is_bool()
+        },
+        DataType::Decimal(precision, scale) => {
+            // The most digits before the decimal point.
+            let n_digits = match from {
+                DataType::Decimal(precision, from_scale) if from_scale <= scale => {
+                    precision - from_scale
+                },
+                DataType::Int8 | DataType::UInt8 => 3,
+                DataType::Int16 | DataType::UInt16 => 5,
+                DataType::Int32 | DataType::UInt32 => 10,
+                DataType::Int64 | DataType::UInt64 => 20,
+                _ => return false,
+            };
+            n_digits <= precision - scale
+        },
+        DataType::String => from.is_primitive_numeric() || from.is_bool() || from.is_string(),
+        _ => from.is_bool() && to.is_integer(),
+    }
 }
 
 /// Whether this is a number, boolean, string, date or time.
@@ -1839,6 +1906,8 @@ struct DerivedFrame {
 #[derive(Default)]
 struct DerivedColumns {
     height: Option<usize>,
+    /// How often the plan ran to compute columns.
+    n_runs: usize,
     /// Small results, or those that cannot be compressed.
     columns: PlHashMap<PlSmallStr, Column>,
     /// Set once a result is large. Then `columns` is not used.
@@ -2123,12 +2192,26 @@ impl DerivedFrame {
                 .with_optimizations(deferred_opt_flags(false))
         };
         let mut contents = self.contents.lock().unwrap();
-        let missing: Schema = schema
-            .iter()
-            .filter(|(name, _)| !contents.contains(name))
-            .map(|(name, dtype)| (name.clone(), dtype.clone()))
-            .collect();
+        let missing_in = |schema: &Schema, contents: &DerivedColumns| -> Schema {
+            let missing = schema.iter().filter(|(name, _)| !contents.contains(name));
+            missing
+                .map(|(name, dtype)| (name.clone(), dtype.clone()))
+                .collect()
+        };
+        let mut missing = missing_in(schema, &contents);
         if !missing.is_empty() {
+            contents.n_runs += 1;
+            let others = missing_in(&self.schema, &contents);
+            let n_wanted = self.schema.len() - others.len() + missing.len();
+            if contents.n_runs > MAX_RUNS_FOR_ANY_COLUMNS
+                || (contents.n_runs > MAX_RUNS_FOR_MOST_COLUMNS && 4 * n_wanted > self.schema.len())
+            {
+                let plan = LazyFrame::from(self.plan.clone());
+                if plan.height_if_cheap()?.is_none() {
+                    // One more run for each of the other columns could take long.
+                    missing = others;
+                }
+            }
             let ldf = run(missing.iter_names().map(|name| col(name.clone())).collect());
             let can_stream = matches!(engine_for(&ldf)?, Some((Engine::Streaming, _)));
             let rows = collect_stored(ldf, &missing, can_stream, min_compressed_bytes())?;
@@ -2169,11 +2252,13 @@ impl AnonymousScan for DerivedFrame {
 /// The columns of pinned files that are kept in memory.
 ///
 /// Reading a column for every operation would be slow. Without deferral, every column is decoded
-/// once. So columns are read from the file until that much was decoded, and kept from then on.
+/// once. So columns are read from the file until that much was decoded, and kept from then on if
+/// most of what an operation needs was read before.
 #[cfg(feature = "parquet")]
 #[derive(Default)]
 struct ColumnCache {
-    bytes_read: u64,
+    /// The bytes that were read of each column.
+    bytes_read: PlHashMap<PlSmallStr, u64>,
     columns: Option<CompressedTable>,
 }
 
@@ -2360,7 +2445,7 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
             None => 0..num_rows,
         };
         let mut bytes_total = 0;
-        let mut bytes_needed = 0;
+        let mut bytes_needed: PlHashMap<PlSmallStr, u64> = PlHashMap::new();
         let mut first_row = 0;
         let metadata = metadata_per_source.resolved_metadata().iter();
         for row_group in metadata.flat_map(|metadata| &metadata.row_groups) {
@@ -2373,13 +2458,22 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
                 bytes_total += bytes;
                 let name = column.descriptor().path_in_schema[0].as_str();
                 if n_read > 0 && needed.contains(name) {
-                    bytes_needed += (bytes as f64 * n_read as f64 / n_rows as f64) as u64;
+                    *bytes_needed.entry(name.into()).or_default() +=
+                        (bytes as f64 * n_read as f64 / n_rows as f64) as u64;
                 }
             }
         }
+        let bytes_read = |name: &PlSmallStr| cache.bytes_read.get(name).copied().unwrap_or(0);
+        let n_bytes: u64 = bytes_needed.values().sum();
+        let n_bytes_again: u64 = (bytes_needed.iter())
+            .map(|(name, bytes)| bytes_read(name).min(*bytes))
+            .sum();
         // A program that goes through the rows once can look at some of them before.
-        if cache.bytes_read + bytes_needed <= bytes_total + bytes_total / 8 {
-            cache.bytes_read += bytes_needed;
+        let is_much = cache.bytes_read.values().sum::<u64>() + n_bytes > bytes_total / 8 * 9;
+        if !is_much || 2 * n_bytes_again < n_bytes {
+            for (name, bytes) in bytes_needed {
+                *cache.bytes_read.entry(name).or_default() += bytes;
+            }
             return Ok(());
         }
         let columns = read_columns(node, plan, missing)?;

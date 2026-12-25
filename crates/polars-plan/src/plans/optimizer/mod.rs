@@ -336,6 +336,9 @@ pub fn optimize(
 
     // Needs the final join order and the pushed-down projections.
     if opt_flags.contains(OptFlags::ROW_ESTIMATE) && get_or_init_members!().has_joins {
+        if opt_flags.streaming() {
+            join_build_side::sort_joins_of_small_inputs(root, ir_arena, expr_arena)?;
+        }
         join_build_side::set_join_build_sides(root, ir_arena, expr_arena);
         if opt_flags.streaming() {
             join_runtime_filter::attach_join_runtime_filters(root, ir_arena, expr_arena);

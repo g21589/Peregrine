@@ -889,8 +889,22 @@ def join_order(
     if how in ("semi", "anti"):
         return "left"
     if how == "inner":
-        return "left_right" if left.height >= right.height else "right_left"
+        if right._deferred is not None and right._deferred._height is None:
+            is_shorter = _has_rows(right, left.height + 1)
+        else:
+            is_shorter = not _has_rows(left, right.height)
+        return "right_left" if is_shorter else "left_right"
     return None
+
+
+def _has_rows(df: DataFrame, n: int) -> bool:
+    """Return whether there are at least so many rows, without counting all of them."""
+    if (deferred := df._deferred) is None or deferred._height is not None:
+        return df.height >= n
+    n_rows: int = run(deferred._plan.head(n).select(F.len())).item()
+    if n_rows < n:
+        deferred._height = n_rows
+    return n_rows >= n
 
 
 def read_files(

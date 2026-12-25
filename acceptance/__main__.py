@@ -6,6 +6,7 @@ from pathlib import Path
 
 from acceptance import bench, upstream
 from acceptance.queries import QUERIES
+from acceptance.tpch import TPCH_QUERIES
 
 
 def main() -> int:
@@ -22,6 +23,12 @@ def main() -> int:
     b.add_argument("--rows", type=int, default=20_000_000)
     b.add_argument("--repeats", type=int, default=3)
     b.add_argument("--out", type=Path, help="write a JSON report here")
+    b.add_argument(
+        "--tpch",
+        type=Path,
+        metavar="DIR",
+        help="run the TPC-H queries instead, on the Parquet files in this directory",
+    )
     b.add_argument("queries", nargs="*", metavar="QUERY", help="default: all")
 
     u = commands.add_parser("upstream", parents=[common], help="the tests of Polars itself")
@@ -33,11 +40,14 @@ def main() -> int:
     candidate = bench.Target(args.candidate_python, args.candidate_module)
     cache = args.cache.resolve()
     if args.command == "bench":
-        if unknown := set(args.queries) - set(QUERIES):
+        known = TPCH_QUERIES if args.tpch else QUERIES
+        if unknown := set(args.queries) - set(known):
             parser.error(f"unknown queries: {', '.join(sorted(unknown))}")
+        queries = [known[name] for name in args.queries or known]
     bench.check_targets(baseline, candidate)
     if args.command == "bench":
-        ok = bench.run(baseline, candidate, args.queries, args.rows, args.repeats, cache, args.out)
+        data = args.tpch.resolve() if args.tpch else bench.ensure_data(baseline, args.rows, cache)
+        ok = bench.run(baseline, candidate, queries, data, args.repeats, args.out)
     else:
         ok = upstream.run(baseline, candidate, cache, args.out, args.pytest_args)
     return 0 if ok else 1
