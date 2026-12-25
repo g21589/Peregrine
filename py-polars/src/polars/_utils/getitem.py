@@ -266,7 +266,10 @@ def _select_columns_by_index(df: DataFrame, key: Iterable[int]) -> DataFrame:
 
 
 def _select_columns_by_name(df: DataFrame, key: Iterable[str]) -> DataFrame:
-    return df._from_pydf(df._df.select(list(key)))
+    names = list(key)
+    if df._deferred is not None and set(names) <= set(df.columns):
+        return df.select(names)
+    return df._from_pydf(df._df.select(names))
 
 
 def _select_columns_by_mask(

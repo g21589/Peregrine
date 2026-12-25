@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
 import polars.functions as F
+from polars import _deferred
 from polars import concat as plconcat
 from polars._dependencies import import_optional
 from polars._utils.expired import RemovedParameter, RenamedParameter, removed_parameters
@@ -288,31 +289,47 @@ def read_parquet(
         return df
 
     # For other inputs, defer to `scan_parquet`
-    lf = scan_parquet(
-        source,
-        n_rows=n_rows,
-        parallel=parallel,
-        use_statistics=use_statistics,
-        hive_partitioning=hive_partitioning,
-        schema=schema,
-        hive_schema=hive_schema,
-        try_parse_hive_dates=try_parse_hive_dates,
-        low_memory=low_memory,
-        cache=False,
-        storage_options=storage_options,
-        credential_provider=credential_provider,
-        glob=glob,
-        include_file_paths=include_file_paths,
-        missing_columns=missing_columns,
-        decryption=decryption,
-        _expand_paths=_expand_paths,
-    )
+    def scan(source: FileSource) -> LazyFrame:
+        lf = scan_parquet(
+            source,
+            n_rows=n_rows,
+            parallel=parallel,
+            use_statistics=use_statistics,
+            hive_partitioning=hive_partitioning,
+            schema=schema,
+            hive_schema=hive_schema,
+            try_parse_hive_dates=try_parse_hive_dates,
+            low_memory=low_memory,
+            cache=False,
+            storage_options=storage_options,
+            credential_provider=credential_provider,
+            glob=glob,
+            include_file_paths=include_file_paths,
+            missing_columns=missing_columns,
+            decryption=decryption,
+            _expand_paths=_expand_paths,
+        )
 
-    if columns is not None:
-        if is_int_sequence(columns):
-            lf = lf.select(F.nth(columns))
+        if columns is None:
+            return lf
+        elif is_int_sequence(columns):
+            return lf.select(F.nth(columns))
         else:
-            lf = lf.select(columns)
+            return lf.select(columns)
+
+    if (
+        n_rows is None
+        and row_index is None
+        and include_file_paths is None
+        and not hive_partitioning
+        and hive_schema is None
+        and storage_options is None
+        and decryption is None
+        and (df := _deferred.read_file(source, scan, glob=glob)) is not None
+    ):
+        return df
+
+    lf = scan(source)
 
     if row_index is not None:
         name, offset = row_index

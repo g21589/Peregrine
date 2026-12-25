@@ -47,6 +47,9 @@ tokio = { workspace = true, optional = true, features = ["rt", "sync"] }
 uuid = { workspace = true }
 zstd = { workspace = true, optional = true }
 
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
+
 [dev-dependencies]
 proptest = { workspace = true }
 rand = { workspace = true }

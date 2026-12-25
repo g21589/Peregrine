@@ -15,6 +15,7 @@ use polars_utils::aliases::InitHashMaps;
 use polars_utils::io::_limit_path_len_io_err;
 use polars_utils::mmap::MMapSemaphore;
 use polars_utils::pl_path::PlRefPath;
+use polars_utils::source_file::SourceFile;
 use tokio::sync::Semaphore;
 
 #[cfg(feature = "cloud")]
@@ -104,7 +105,7 @@ impl ByteSource for BufferByteSource {
 
 /// Byte source backed by a `File`.
 pub struct FileByteSource {
-    file: Arc<std::fs::File>,
+    file: Arc<SourceFile>,
     // Alignment for O_DIRECT, if supported.
     o_direct_align: Option<DioAlign>,
     // Manage concurrency.
@@ -334,7 +335,7 @@ impl FileByteSource {
             f.map_err(|e| _limit_path_len_io_err(path, e))?
         };
 
-        let file = Arc::new(file);
+        let file = Arc::new(SourceFile::from(file));
 
         #[cfg(target_os = "linux")]
         let o_direct_align =
@@ -388,10 +389,11 @@ impl FileByteSource {
     }
 
     pub fn try_new_from_std(
-        file: std::fs::File,
+        file: impl Into<SourceFile>,
         read_context: FileReadContext,
         io_metrics: Option<Arc<IOMetrics>>,
     ) -> PolarsResult<Self> {
+        let file = file.into();
         let size = file.metadata()?.len();
 
         #[cfg(target_os = "linux")]
@@ -464,13 +466,15 @@ impl FileByteSource {
 
         self.io_metrics()
             .record_io_read_blocking(range.len() as u64, || {
-                read_at(
+                let bytes = read_at(
                     &self.file,
                     self.o_direct_align,
                     range.start as u64,
                     range.len(),
                     self.size,
-                )
+                )?;
+                self.file.check_unchanged()?;
+                Ok(bytes)
             })
     }
 }
@@ -599,7 +603,9 @@ impl ByteSource for FileByteSource {
                 ASYNC
                     .spawn_blocking(move || {
                         let _permit = permit;
-                        read_at(&file, o_direct, offset, len, size)
+                        let bytes = read_at(&file, o_direct, offset, len, size)?;
+                        file.check_unchanged()?;
+                        Ok(bytes)
                     })
                     .await
             })

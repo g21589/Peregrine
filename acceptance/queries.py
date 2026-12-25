@@ -147,6 +147,42 @@ def by_day(pl, data):
     return df.group_by_dynamic("ts", every="1d").agg(pl.col("qty").sum(), pl.col("price").max())
 
 
+@query(ordered=False, float_sum=True)
+def session(pl, data):
+    """Many operations on a table that is read once, as in a report or a notebook."""
+    df = _fact(pl, data)
+    results = [
+        df.group_by("category").agg(pl.col("price").mean().alias("value")),
+        df.group_by("category").agg(pl.col("price").max().alias("value")),
+        df.group_by("category").agg(pl.col("qty").mean().alias("value")),
+        df.filter(pl.col("price") > 50).group_by("category").agg(value=pl.col("qty").mean()),
+        df.filter(pl.col("price") < 10).group_by("category").agg(value=pl.col("qty").mean()),
+        df.with_columns(value=pl.col("price") * pl.col("qty"))
+        .group_by("category")
+        .agg(pl.col("value").sum()),
+        df.group_by("category").agg(pl.col("key_low").n_unique().cast(pl.Float64).alias("value")),
+        df.select("category", value=pl.col("price")).group_by("category").agg(pl.median("value")),
+        pl.DataFrame({"category": ["all"], "value": [df["price"].max()]}),
+        pl.DataFrame({"category": ["rows"], "value": [float(df.height)]}),
+    ]
+    return pl.concat([r.with_columns(step=pl.lit(i)) for i, r in enumerate(results)])
+
+
+@query(ordered=False, float_sum=True)
+def session_derived(pl, data):
+    """Many operations on a table that is derived from the one that is read."""
+    clean = _fact(pl, data).filter(pl.col("qty") < 50)
+    clean = clean.with_columns(total=pl.col("price") * pl.col("qty"))
+    results = [
+        clean.group_by("category").agg(value=pl.col("total").sum()),
+        clean.group_by("category").agg(value=pl.col("price").max()),
+        clean.group_by("category").agg(value=pl.col("qty").mean()),
+        clean.sort("price", "id").group_by("category").agg(value=pl.col("total").first()),
+        pl.DataFrame({"category": ["rows"], "value": [float(clean.height)]}),
+    ]
+    return pl.concat([r.with_columns(step=pl.lit(i)) for i, r in enumerate(results)])
+
+
 @query(eager=False, float_sum=True)
 def lazy_filter_sum(pl, data):
     lf = pl.scan_parquet(data / "fact.parquet")

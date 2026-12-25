@@ -1239,7 +1239,7 @@ pub(super) async fn ipc_file_info(
                 )?))?
             }
         },
-        ScanSourceRef::File(file) => ipc_metadata_and_rows(std::io::BufReader::new(file))?,
+        ScanSourceRef::File(file) => ipc_metadata_and_rows(std::io::BufReader::new(&**file))?,
         ScanSourceRef::Buffer(buff) => ipc_metadata_and_rows(std::io::Cursor::new(buff))?,
     };
 

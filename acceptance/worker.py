@@ -37,6 +37,9 @@ def main(module: str, name: str, data: str, save: str) -> None:
     written_before = _bytes_written()
     start = time.perf_counter()
     df = q.run(pl, Path(data))
+    # Read every value of the result, so that a result that is not computed yet cannot hide its
+    # cost.
+    column_hashes = df.select(pl.all().hash().max()).row(0)
     seconds = time.perf_counter() - start
     peak_kb = _status_kb("VmHWM") - rss_before
     written = _bytes_written() - written_before
@@ -53,7 +56,7 @@ def main(module: str, name: str, data: str, save: str) -> None:
                 "written_mb": written / 2**20,
                 "result_mb": df.estimated_size("mb"),
                 "rows": df.height,
-                "digest": digest(df, ordered=q.ordered),
+                "digest": f"{digest(df, ordered=q.ordered)} {column_hashes}",
             }
         )
     )

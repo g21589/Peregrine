@@ -1,5 +1,4 @@
 use std::fmt::{Debug, Formatter};
-use std::fs::File;
 use std::sync::Arc;
 
 use polars_buffer::Buffer;
@@ -17,15 +16,11 @@ use polars_io::{
 use polars_utils::mmap::MMapSemaphore;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
+use polars_utils::source_file::SourceFile;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::UnifiedScanArgs;
-
-#[cfg(feature = "serde")]
-fn serialize_paths<S: Serializer>(paths: &Buffer<PlRefPath>, s: S) -> Result<S::Ok, S::Error> {
-    paths.as_slice().serialize(s)
-}
 
 #[cfg(feature = "serde")]
 fn deserialize_paths<'de, D: Deserializer<'de>>(d: D) -> Result<Buffer<PlRefPath>, D::Error> {
@@ -37,22 +32,47 @@ fn deserialize_paths<'de, D: Deserializer<'de>>(d: D) -> Result<Buffer<PlRefPath
 ///
 /// This can either be a list of paths to files, opened files or in-memory buffers. Mixing of
 /// buffers is not currently possible.
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 #[derive(Clone)]
 pub enum ScanSources {
-    #[cfg_attr(
-        feature = "serde",
-        serde(
-            serialize_with = "serialize_paths",
-            deserialize_with = "deserialize_paths"
-        )
-    )]
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_paths"))]
     #[cfg_attr(feature = "dsl-schema", schemars(with = "Vec<PlRefPath>"))]
     Paths(Buffer<PlRefPath>),
     #[cfg_attr(any(feature = "serde", feature = "dsl-schema"), serde(skip))]
-    Files(Arc<[File]>),
+    Files(Arc<[SourceFile]>),
     Buffers(Arc<[Buffer<u8>]>),
+}
+
+#[cfg(feature = "serde")]
+impl Serialize for ScanSources {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+
+        // The indices must match those that `Deserialize` derives.
+        const NAME: &str = "ScanSources";
+        let buffers =
+            |s: S, buffers: &[Buffer<u8>]| s.serialize_newtype_variant(NAME, 2, "Buffers", buffers);
+        match self {
+            Self::Paths(paths) => s.serialize_newtype_variant(NAME, 0, "Paths", paths.as_slice()),
+            // A deferred DataFrame is serialized with its data, as any DataFrame is.
+            Self::Files(files) if files.iter().all(|file| file.pin().is_some()) => {
+                let contents: PolarsResult<Vec<_>> = files
+                    .iter()
+                    .map(|file| {
+                        let mmap = MMapSemaphore::new_from_file(file)?;
+                        file.check_unchanged()?;
+                        Ok(Buffer::from_owner(mmap))
+                    })
+                    .collect();
+                buffers(s, &contents.map_err(S::Error::custom)?)
+            },
+            Self::Files(_) => Err(S::Error::custom(
+                "the enum variant ScanSources::Files cannot be serialized",
+            )),
+            Self::Buffers(b) => buffers(s, b),
+        }
+    }
 }
 
 impl Debug for ScanSources {
@@ -69,7 +89,7 @@ impl Debug for ScanSources {
 #[derive(Debug, Clone, Copy)]
 pub enum ScanSourceRef<'a> {
     Path(&'a PlRefPath),
-    File(&'a File),
+    File(&'a SourceFile),
     Buffer(&'a Buffer<u8>),
 }
 
@@ -77,7 +97,7 @@ pub enum ScanSourceRef<'a> {
 #[derive(Debug, Clone)]
 pub enum ScanSource {
     Path(PlRefPath),
-    File(Arc<File>),
+    File(Arc<SourceFile>),
     Buffer(Buffer<u8>),
 }
 
@@ -88,9 +108,9 @@ impl ScanSource {
                 ScanSources::Paths(ps) => Ok(Self::Path(ps.as_ref()[0].clone())),
                 ScanSources::Files(fs) => {
                     assert_eq!(fs.len(), 1);
-                    let ptr: *const File = Arc::into_raw(fs) as *const File;
+                    let ptr: *const SourceFile = Arc::into_raw(fs) as *const SourceFile;
                     // SAFETY: A [T] with length 1 can be interpreted as T
-                    let f: Arc<File> = unsafe { Arc::from_raw(ptr) };
+                    let f: Arc<SourceFile> = unsafe { Arc::from_raw(ptr) };
 
                     Ok(Self::File(f))
                 },
@@ -105,9 +125,9 @@ impl ScanSource {
         match self {
             ScanSource::Path(p) => ScanSources::Paths(Buffer::from_iter([p])),
             ScanSource::File(f) => {
-                let ptr: *const [File] = std::ptr::slice_from_raw_parts(Arc::into_raw(f), 1);
+                let ptr: *const [SourceFile] = std::ptr::slice_from_raw_parts(Arc::into_raw(f), 1);
                 // SAFETY: A T can be interpreted as [T] with length 1.
-                let fs: Arc<[File]> = unsafe { Arc::from_raw(ptr) };
+                let fs: Arc<[SourceFile]> = unsafe { Arc::from_raw(ptr) };
                 ScanSources::Files(fs)
             },
             ScanSource::Buffer(m) => ScanSources::Buffers([m].into()),

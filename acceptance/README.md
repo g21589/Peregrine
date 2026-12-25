@@ -11,14 +11,16 @@ Peregrine is accepted when it beats these limits against Polars 2.2.0 on the sam
 | External storage | at most 1 MB written, tmpfs included |
 | Compatibility | passes every Polars unit test that Polars passes in the same environment, except those in `KNOWN_DIFFERENCES` |
 
-Two details affect how to read the results:
+Three details affect how to read the results:
 
+- **Unused results.** After each query, the benchmark reads every value of the result once.
+  Peregrine can put off work until a result is used, and this makes it count.
 - **Float sums.** Polars adds floats in parallel, so two runs of Polars itself can differ in
   the last bits. Queries marked `float_sum` may differ by a relative 1e-12, and the report
   then says `float noise`. All other queries must be bit-identical.
 - **Large results.** A query that returns most of its input has to hold that result. The
-  "Most possible" column shows the saving if nothing else took memory. Where it is below
-  80%, the limit can only be met by keeping the result compressed.
+  "Most possible" column shows the saving if nothing but the uncompressed result took
+  memory. Where it is below 80%, the result has to be compressed or put off.
 
 ## Running
 

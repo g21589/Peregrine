@@ -5,7 +5,6 @@ mod datetime;
 
 use std::convert::Infallible;
 use std::fmt::{Display, Formatter};
-use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
@@ -39,6 +38,7 @@ use polars_plan::plans::RowEncodingOutputType;
 use polars_utils::compression::{BrotliLevel, GzipLevel, ZstdLevel};
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::python_function::PythonObject;
+use polars_utils::source_file::SourceFile;
 use polars_utils::total_ord::{TotalEq, TotalHash};
 use pyo3::basic::CompareOp;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
@@ -695,7 +695,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<ScanSources> {
 
         enum MutableSources {
             Paths(Vec<PlRefPath>),
-            Files(Vec<File>),
+            Files(Vec<SourceFile>),
             Buffers(Vec<Buffer<u8>>),
         }
 
@@ -716,7 +716,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<ScanSources> {
             },
             PythonScanSourceInput::File(file) => {
                 let mut sources = Vec::with_capacity(num_items);
-                sources.push(file.into());
+                sources.push(file);
                 MutableSources::Files(sources)
             },
             PythonScanSourceInput::Buffer(buffer) => {
@@ -729,7 +729,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<ScanSources> {
         for source in iter {
             match (&mut sources, source?) {
                 (MutableSources::Paths(v), PythonScanSourceInput::Path(p)) => v.push(p),
-                (MutableSources::Files(v), PythonScanSourceInput::File(f)) => v.push(f.into()),
+                (MutableSources::Files(v), PythonScanSourceInput::File(f)) => v.push(f),
                 (MutableSources::Buffers(v), PythonScanSourceInput::Buffer(f)) => v.push(f),
                 _ => {
                     return Err(PyTypeError::new_err(

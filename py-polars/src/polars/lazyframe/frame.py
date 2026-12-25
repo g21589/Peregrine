@@ -21,6 +21,7 @@ from typing import (
 
 import polars._reexport as pl
 import polars.selectors as cs
+from polars import _deferred
 from polars import functions as F
 from polars._dependencies import (
     _PYARROW_AVAILABLE,
@@ -1951,6 +1952,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         self, *, optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS
     ) -> DataFrame:
         """Collect an internal eager operation locally."""
+        if _deferred.in_use() and (df := _deferred.collect(self)) is not None:
+            return df
         return _eager_engine().collect(
             self, optimizations=optimizations, background=False
         )

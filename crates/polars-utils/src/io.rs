@@ -4,6 +4,8 @@ use std::{fmt, io};
 
 use polars_error::*;
 
+use crate::source_file::replace_if_pinned;
+
 /// An IO error together with the full path it occurred on.
 ///
 /// The `Display` output truncates long paths so they stay readable in error messages, but
@@ -64,16 +66,17 @@ pub fn open_file(path: &Path) -> PolarsResult<File> {
 }
 
 pub fn open_file_write(path: &Path) -> PolarsResult<File> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|err| _limit_path_len_io_err(path, err))
+    create_file(path)
 }
 
 pub fn create_file(path: &Path) -> PolarsResult<File> {
-    File::create(path).map_err(|err| _limit_path_len_io_err(path, err))
+    let create = || {
+        let replaced = replace_if_pinned(path)?;
+        let file = File::create(path)?;
+        replaced.restore_permissions(&file)?;
+        Ok(file)
+    };
+    create().map_err(|err| _limit_path_len_io_err(path, err))
 }
 
 #[cfg(test)]

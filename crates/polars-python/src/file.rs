@@ -13,6 +13,7 @@ use polars::prelude::PlRefPath;
 use polars::prelude::file::{Writable, WritableTrait};
 use polars_buffer::{Buffer, SharedStorage};
 use polars_error::polars_err;
+use polars_utils::source_file::SourceFile;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
@@ -298,7 +299,7 @@ impl EitherRustPythonFile {
     fn into_scan_source_input(self) -> PythonScanSourceInput {
         match self {
             EitherRustPythonFile::Py(f) => PythonScanSourceInput::Buffer(f.to_buffer()),
-            EitherRustPythonFile::Rust(f) => PythonScanSourceInput::File(f),
+            EitherRustPythonFile::Rust(f) => PythonScanSourceInput::File(f.into()),
         }
     }
 
@@ -313,7 +314,20 @@ impl EitherRustPythonFile {
 pub(crate) enum PythonScanSourceInput {
     Buffer(Buffer<u8>),
     Path(PlRefPath),
-    File(std::fs::File),
+    File(SourceFile),
+}
+
+/// A file that scans can read later, with the contents it has now.
+#[pyclass(frozen)]
+pub struct PyPinnedFile(SourceFile);
+
+#[pymethods]
+impl PyPinnedFile {
+    #[new]
+    fn new(path: PathBuf) -> PyResult<Self> {
+        let path = resolve_homedir(&path);
+        Ok(Self(SourceFile::open_pinned(&path).map_err(to_py_err)?))
+    }
 }
 
 pub(crate) fn try_get_pyfile(
@@ -440,6 +454,11 @@ pub(crate) fn get_python_scan_source_input(
             let ss = unsafe { SharedStorage::from_slice_with_owner(slice, owner) };
             let buffer = Buffer::from_storage(ss);
             return Ok(PythonScanSourceInput::Buffer(buffer));
+        }
+
+        if let Ok(file) = py_f.cast::<PyPinnedFile>() {
+            let file = file.get().0.try_clone()?;
+            return Ok(PythonScanSourceInput::File(file));
         }
 
         if let Ok(s) = py_f.extract::<Cow<str>>() {
