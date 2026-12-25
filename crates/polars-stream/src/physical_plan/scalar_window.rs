@@ -80,10 +80,21 @@ pub fn scalar_window_params(
         });
     }
 
+    let is_window = |name: &str| windows.iter().any(|window| window.name == name);
+    let output_columns: Vec<_> = output_schema
+        .iter_names()
+        .filter(|name| !is_window(name))
+        .cloned()
+        .collect();
+    let mut input_columns: PlIndexSet<_> = output_columns.iter().cloned().collect();
+    input_columns.extend(windows.iter().map(|window| window.input.clone()));
+
     Ok(ScalarWindowParams {
         windows,
         read_schema: Arc::new(read_schema),
         key_encoder: KeyEncoder::new(Arc::new(key_schema), true, &[]),
         output_schema,
+        output_columns,
+        input_columns: input_columns.into_iter().collect(),
     })
 }

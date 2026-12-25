@@ -10,7 +10,9 @@ use polars_core::frame::DataFrame;
     feature = "dtype-time"
 ))]
 use polars_core::prelude::DataType;
-use polars_core::prelude::{IdxSize, InitHashMaps, PlHashMap, PlIndexMap, SortMultipleOptions};
+use polars_core::prelude::{
+    IdxSize, InitHashMaps, PlHashMap, PlHashSet, PlIndexMap, SortMultipleOptions,
+};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_defs::join::JoinArgs;
 use polars_error::PolarsResult;
@@ -34,6 +36,7 @@ use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
 use polars_plan::plans::{
     AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR, IRAggExpr, IRFunctionExpr,
 };
+use polars_plan::utils::aexpr_to_leaf_names_iter;
 
 use crate::compressed_table::CompressedTable;
 
@@ -1151,6 +1154,45 @@ fn fuse_drops(
     }
 }
 
+/// Drops the columns of scalar windows that the next node, a selection, does not use. The windows
+/// then need not keep them.
+fn drop_unused_window_columns(
+    roots: Vec<PhysNodeKey>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+    expr_arena: &Arena<AExpr>,
+) {
+    visit_nodes_mut(roots, phys_sm, |key, phys_sm| {
+        let mut used = PlHashSet::new();
+        let input = match phys_sm[key].kind() {
+            PhysNodeKind::Select {
+                input,
+                selectors,
+                extend_original: false,
+                ..
+            } => {
+                for selector in selectors {
+                    used.extend(aexpr_to_leaf_names_iter(selector.node(), expr_arena).cloned());
+                }
+                input.node
+            },
+            PhysNodeKind::SimpleProjection { input, columns } => {
+                used.extend(columns.values().cloned());
+                input.node
+            },
+            _ => return,
+        };
+        let input = &mut phys_sm[input];
+        if used.is_empty() || !matches!(input.kind(), PhysNodeKind::Window { scalar: true, .. }) {
+            return;
+        }
+        let schema = input.output_schema_mut(0);
+        if used.len() < schema.len() {
+            let columns = schema.iter_names().filter(|name| used.contains(*name));
+            *schema = Arc::new(schema.try_project(columns).unwrap());
+        }
+    });
+}
+
 /// Sets `rechunk_input` on any `Select` node directly feeding into a `GroupBy`.
 ///
 /// The group-by consumes the selected key/aggregation columns in bulk, so it is
@@ -1202,6 +1244,7 @@ pub fn build_physical_plan(
     insert_multiplexers(vec![phys_root.node], phys_sm, &mut phys_to_ir);
     split_multiplexers(vec![phys_root.node], phys_sm, &mut phys_to_ir);
     fuse_drops(vec![phys_root.node], phys_sm, &mut phys_to_ir);
+    drop_unused_window_columns(vec![phys_root.node], phys_sm, expr_arena);
 
     // TODO: remove this after fusing pre-select into group-by node.
     rechunk_group_by_inputs(vec![phys_root.node], phys_sm);
