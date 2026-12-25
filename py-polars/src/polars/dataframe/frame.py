@@ -10661,6 +10661,8 @@ class DataFrame:
             )
 
         if self._deferred is not None:
+            if (mask := _deferred.is_unique(self)) is not None:
+                return ~mask
             return self.select((F.len().over(self.columns) > 1).alias("")).to_series()
         return wrap_s(self._df.is_duplicated())
 
@@ -10706,6 +10708,8 @@ class DataFrame:
             )
 
         if self._deferred is not None:
+            if (mask := _deferred.is_unique(self)) is not None:
+                return mask
             return self.select((F.len().over(self.columns) == 1).alias("")).to_series()
         return wrap_s(self._df.is_unique())
 
@@ -11776,6 +11780,8 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        if (df := _deferred.unique(self, subset, keep)) is not None:
+            return df
         return (
             self._lazy()
             .unique(subset=subset, keep=keep, maintain_order=maintain_order)
@@ -11839,6 +11845,8 @@ class DataFrame:
         ... )
         3
         """
+        if (count := _deferred.n_unique(self, subset)) is not None:
+            return count
         parsed_subset = (
             None
             if subset is None

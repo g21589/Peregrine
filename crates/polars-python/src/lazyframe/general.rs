@@ -823,6 +823,25 @@ impl PyLazyFrame {
         })
     }
 
+    /// Returns the number of rows that `unique` keeps, and which they are, unless it keeps all. See
+    /// [`LazyFrame::distinct_rows`].
+    #[cfg(feature = "streaming")]
+    fn distinct_rows(
+        &self,
+        py: Python<'_>,
+        keys: Vec<PyBackedStr>,
+        keep: Wrap<UniqueKeepStrategy>,
+        height: usize,
+    ) -> PyResult<Option<(usize, Option<PySeries>)>> {
+        let ldf = self.ldf.read().clone();
+        let keys = keys.iter().map(|key| (&**key).into()).collect();
+        let rows = py.enter_polars(|| ldf.distinct_rows(keys, keep.0, height))?;
+        Ok(rows.map(|rows| {
+            let mask = rows.mask.map(|mask| mask.take_materialized_series().into());
+            (rows.count, mask)
+        }))
+    }
+
     #[pyo3(signature = (engine, lambda_post_opt))]
     fn collect(
         &self,

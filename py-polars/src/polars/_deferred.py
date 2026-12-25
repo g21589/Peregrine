@@ -30,8 +30,11 @@ import polars._plr as plr
 import polars._reexport as pl
 from polars import functions as F
 from polars import selectors as cs
-from polars._utils.parse.expr import parse_list_into_selector
-from polars._utils.wrap import wrap_df, wrap_ldf, wrap_s
+from polars._utils.parse.expr import (
+    parse_into_list_of_expressions_require_selectors,
+    parse_list_into_selector,
+)
+from polars._utils.wrap import wrap_df, wrap_expr, wrap_ldf, wrap_s
 from polars.datatypes import (
     Array,
     Boolean,
@@ -49,11 +52,16 @@ from polars.meta import get_index_type
 from polars.selectors import expand_selector
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterator, Sequence
 
     from polars import DataFrame, DataType, Expr, LazyFrame, Schema, Series
     from polars._plr import PyDataFrame, PyLazyFrame
-    from polars._typing import JoinStrategy, MaintainOrderJoin
+    from polars._typing import (
+        IntoExpr,
+        JoinStrategy,
+        MaintainOrderJoin,
+        UniqueKeepStrategy,
+    )
 
 DEFAULT_MIN_MB = 64
 
@@ -748,6 +756,92 @@ def parts(df: DataFrame, lengths: Series) -> Iterator[DataFrame]:
         else:
             yield df._deferred.part(offset, length)
         offset += length
+
+
+def _distinct_rows(
+    df: DataFrame,
+    subset: IntoExpr | Collection[IntoExpr] | None,
+    keep: UniqueKeepStrategy,
+) -> tuple[int, Series | None] | None:
+    """
+    Find the rows that `unique` keeps.
+
+    Returns their number and a mask, or no mask if these are all rows. Returns `None` if
+    the caller has to find them.
+    """
+    if (deferred := df._deferred) is None or deferred._contents is not None:
+        return None
+    keys = None
+    if subset is not None:
+        parsed = parse_into_list_of_expressions_require_selectors(subset)
+        keys = [wrap_expr(e) for e in parsed]
+        if not all(e.meta.is_column_selection() for e in keys):
+            return None
+    try:
+        # This can read the keys twice.
+        deferred._is_used = True
+        plan = deferred.plan()
+        if keys is not None:
+            plan = plan.select(keys)
+        names = plan.collect_schema().names()
+        rows = plan._ldf.distinct_rows(names, keep, df.height)
+    except PolarsError:
+        # The caller raises the usual error.
+        return None
+    if rows is None:
+        return None
+    count, mask = rows
+    return count, None if mask is None else wrap_s(mask)
+
+
+def unique(
+    df: DataFrame,
+    subset: IntoExpr | Collection[IntoExpr] | None,
+    keep: UniqueKeepStrategy,
+) -> DataFrame | None:
+    """
+    Drop duplicate rows of a deferred DataFrame, storing only which rows are kept.
+
+    The rows stay in order. Returns `None` if the caller has to do this.
+    """
+    if (rows := _distinct_rows(df, subset, keep)) is None:
+        return None
+    count, mask = rows
+    if mask is None:
+        return df.rechunk()
+    result = df.with_columns(mask.alias(ROW_INDEX)).filter(ROW_INDEX).drop(ROW_INDEX)
+    if (deferred := result._deferred) is None:
+        return result
+    deferred._height = count
+    if deferred._size() < min_size():
+        return run(deferred._plan)
+    return result
+
+
+def n_unique(
+    df: DataFrame, subset: IntoExpr | Collection[IntoExpr] | None
+) -> int | None:
+    """
+    Count the unique rows of a deferred DataFrame.
+
+    Returns `None` if the caller has to do this.
+    """
+    rows = _distinct_rows(df, subset, "any")
+    return None if rows is None else rows[0]
+
+
+def is_unique(df: DataFrame) -> Series | None:
+    """
+    Return which rows of a deferred DataFrame have no duplicate.
+
+    Returns `None` if the caller has to do this.
+    """
+    if (rows := _distinct_rows(df, None, "none")) is None:
+        return None
+    _, mask = rows
+    if mask is None:
+        return F.repeat(True, df.height, dtype=Boolean, eager=True).alias("")
+    return mask
 
 
 def pivot_cells(

@@ -880,7 +880,7 @@ impl LazyFrame {
     }
 
     /// Prepares this plan to run. Returns whether the streaming engine can run it.
-    fn set_flags_for_engine(&mut self) -> PolarsResult<bool> {
+    pub(super) fn set_flags_for_engine(&mut self) -> PolarsResult<bool> {
         let eager = self.clone().with_optimizations(deferred_opt_flags(false));
         if let Some((engine, _)) = engine_for(&eager)? {
             *self = eager;
@@ -1228,6 +1228,10 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
                 });
             keys.is_empty()
                 && (!is_overlapping || aggs.iter().all(|agg| never_rounds(agg, &schema, exprs)))
+        },
+        // The in-memory engine raises an error if there are no keys.
+        IR::Distinct { options, .. } => {
+            (options.subset.as_ref()).is_none_or(|subset| !subset.is_empty())
         },
         // Other row order.
         #[cfg(feature = "pivot")]

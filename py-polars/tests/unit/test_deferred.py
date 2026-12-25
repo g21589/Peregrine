@@ -183,6 +183,11 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: [(k, g) for k, g in df.group_by("b", maintain_order=True)],
     lambda df: df.partition_by("b"),
     lambda df: df.unique("b", keep="first", maintain_order=True),
+    lambda df: df.unique("b", keep="last", maintain_order=True),
+    lambda df: df.unique(["b", "c"], keep="none"),
+    lambda df: df.unique(pl.col("a") % 3, maintain_order=True),
+    lambda df: df.unique([]).height,
+    lambda df: df.unique("x"),
     lambda df: df.unpivot(index="a", on=["b", "d"]),
     lambda df: df.pivot("b", index="c", values="a", aggregate_function="sum"),
     lambda df: df.null_count(),
@@ -443,6 +448,8 @@ def test_same_results(
         lambda df: df.estimated_size(),
         lambda df: df.n_unique("b"),
         lambda df: df.is_duplicated(),
+        lambda df: df.unique("b"),
+        lambda df: df.unique(),
         lambda df: df.unpivot(on=["a", "b"], index="c"),
         lambda df: df.to_dummies("c"),
         lambda df: df.partition_by("b"),
@@ -993,6 +1000,100 @@ def test_large_results_stay_compressed(
         assert actual._deferred._contents is None
         assert_frame_equal(actual.select(pl.all()), expected)
     assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        ["int"],
+        ["float"],
+        ["string"],
+        ["bool", "category"],
+        ["int", "float", "string", "date"],
+        ["list"],
+        ["struct", "null"],
+        None,
+    ],
+)
+@pytest.mark.parametrize("n_rows", [0, 1, 500])
+def test_distinct_rows(tmp_path: Path, columns: list[str] | None, n_rows: int) -> None:
+    rng = np.random.default_rng(1)
+
+    def pick(values: list[Any], n: int = 6) -> list[Any]:
+        # Some of these are rare, so that some rows have no duplicate.
+        p = np.arange(1, len(values) + 1) ** 3
+        return [values[i] for i in rng.choice(len(values), n_rows, p=p / p.sum())]
+
+    df = pl.DataFrame(
+        {
+            "row": range(n_rows),
+            "int": pick([*range(20), None]),
+            "float": pick([1.5, -math.nan, None, -0.0, 0.0, math.nan]),
+            "string": pick([None, "", "a", "b", "longer than twelve bytes"]),
+            "bool": pick([True, None, False]),
+            "category": pick(["x", None, "y"]),
+            "date": pick([None, date(2020, 1, 1), date(2020, 1, 2)]),
+            "list": pick([[1], [2, 3], [], None, [2, None], [2]]),
+            "struct": pick([{"a": 1, "b": "x"}, {"a": 1, "b": None}, None]),
+            "null": [None] * n_rows,
+        },
+        schema={
+            "row": pl.Int64,
+            "int": pl.Int32,
+            "float": pl.Float64,
+            "string": pl.String,
+            "bool": pl.Boolean,
+            "category": pl.Categorical,
+            "date": pl.Date,
+            "list": pl.List(pl.Int64),
+            "struct": pl.Struct({"a": pl.Int64, "b": pl.String}),
+            "null": pl.Null,
+        },
+    )
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path, row_group_size=70)
+    keep: Any
+    for change in (
+        lambda df: df,
+        # Such a row has no duplicate if all columns are compared.
+        lambda df: df.drop("row"),
+        lambda df: df.filter(pl.col("row") % 3 > 0),
+        lambda df: df.sort("int", maintain_order=True),
+    ):
+        expected = change(df)
+        actual = change(pl.read_parquet(path))
+        for keep in ("first", "last", "none", "any"):
+            # Of several rows, Polars keeps the first for `any` too.
+            rows = expected.unique(
+                columns, keep="first" if keep == "any" else keep, maintain_order=True
+            )
+            for maintain_order in (True, False):
+                result = actual.unique(
+                    columns, keep=keep, maintain_order=maintain_order
+                )
+                assert is_deferred(result)
+                assert result.height == rows.height
+                assert_frame_equal(result, rows)
+        assert actual.n_unique(columns) == expected.n_unique(columns)
+        if columns is None:
+            assert_series_equal(actual.is_unique(), expected.is_unique())
+            assert_series_equal(actual.is_duplicated(), expected.is_duplicated())
+        assert actual._deferred is not None
+        assert actual._deferred._contents is None
+
+
+@pytest.mark.parametrize("n_keys", [100, 600_000, 1 << 60])
+def test_distinct_rows_of_many(tmp_path: Path, n_keys: int) -> None:
+    # Whether rows have duplicates is estimated from the first million.
+    keys = np.random.default_rng(1).integers(0, n_keys, 1_100_000)
+    df = pl.DataFrame({"key": keys}).with_row_index()
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path)
+    actual = pl.read_parquet(path)
+    for keep in ("first", "last", "none"):
+        expected = df.unique("key", keep=keep, maintain_order=True)
+        assert_frame_equal(actual.unique("key", keep=keep), expected)
+    assert actual.n_unique("key") == df.n_unique("key")
 
 
 @pytest.mark.parametrize("n_rows", [0, 1, N])
