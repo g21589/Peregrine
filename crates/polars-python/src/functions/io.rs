@@ -91,7 +91,13 @@ pub fn read_parquet_metadata(
             }
         },
         PythonScanSourceInput::File(f) => {
-            read_metadata(&mut BufReader::new(&*f)).map_err(PyPolarsErr::from)?
+            use polars_utils::source_file::Contents;
+
+            f.read(|contents| match contents {
+                Contents::File(file) => Ok(read_metadata(&mut BufReader::new(file))?),
+                Contents::Memory(bytes) => Ok(read_metadata(&mut std::io::Cursor::new(bytes))?),
+            })
+            .map_err(PyPolarsErr::from)?
         },
     };
 

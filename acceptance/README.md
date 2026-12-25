@@ -25,7 +25,7 @@ Three details affect how to read the results:
 
 ## Running
 
-Linux only, because the measurements come from `/proc`. The baseline needs Polars 2.2.0:
+This runs on Linux and Windows. The baseline needs Polars 2.2.0:
 
 ```sh
 python -m venv .venv

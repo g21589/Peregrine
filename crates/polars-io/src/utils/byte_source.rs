@@ -15,7 +15,7 @@ use polars_utils::aliases::InitHashMaps;
 use polars_utils::io::_limit_path_len_io_err;
 use polars_utils::mmap::MMapSemaphore;
 use polars_utils::pl_path::PlRefPath;
-use polars_utils::source_file::SourceFile;
+use polars_utils::source_file::{Contents, SourceFile};
 use tokio::sync::Semaphore;
 
 #[cfg(feature = "cloud")]
@@ -272,8 +272,24 @@ fn read_buffered(file: &std::fs::File, offset: u64, len: usize) -> PolarsResult<
 
 /// Read `len` bytes at `offset`, through direct I/O when `align` says the file
 /// supports it and through the page cache otherwise.
-#[cfg(target_os = "linux")]
 fn read_at(
+    file: &SourceFile,
+    align: Option<DioAlign>,
+    offset: u64,
+    len: usize,
+    size: u64,
+) -> PolarsResult<Buffer<u8>> {
+    file.read(|contents| match contents {
+        Contents::File(file) => read_file_at(file, align, offset, len, size),
+        Contents::Memory(bytes) => {
+            let start = offset as usize;
+            Ok(Buffer::from_owner(bytes.slice(start..start + len)))
+        },
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_file_at(
     file: &std::fs::File,
     align: Option<DioAlign>,
     offset: u64,
@@ -287,7 +303,7 @@ fn read_at(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_at(
+fn read_file_at(
     file: &std::fs::File,
     _align: Option<DioAlign>,
     offset: u64,
@@ -335,6 +351,10 @@ impl FileByteSource {
             f.map_err(|e| _limit_path_len_io_err(path, e))?
         };
 
+        let size = file
+            .metadata()
+            .map_err(|e| _limit_path_len_io_err(path, e))?
+            .len();
         let file = Arc::new(SourceFile::from(file));
 
         #[cfg(target_os = "linux")]
@@ -352,11 +372,6 @@ impl FileByteSource {
 
         let concurrency = read_context.concurrency;
         let permits = read_context.permits;
-
-        let size = file
-            .metadata()
-            .map_err(|e| _limit_path_len_io_err(path, e))?
-            .len();
 
         if polars_config::config().verbose() {
             let name = if polars_config::config().verbose_sensitive() {
@@ -394,7 +409,7 @@ impl FileByteSource {
         io_metrics: Option<Arc<IOMetrics>>,
     ) -> PolarsResult<Self> {
         let file = file.into();
-        let size = file.metadata()?.len();
+        let size = file.size()?;
 
         #[cfg(target_os = "linux")]
         let o_direct_align = direct_io::probe_or_disable(&file)?;
@@ -466,15 +481,13 @@ impl FileByteSource {
 
         self.io_metrics()
             .record_io_read_blocking(range.len() as u64, || {
-                let bytes = read_at(
+                read_at(
                     &self.file,
                     self.o_direct_align,
                     range.start as u64,
                     range.len(),
                     self.size,
-                )?;
-                self.file.check_unchanged()?;
-                Ok(bytes)
+                )
             })
     }
 }
@@ -603,9 +616,7 @@ impl ByteSource for FileByteSource {
                 ASYNC
                     .spawn_blocking(move || {
                         let _permit = permit;
-                        let bytes = read_at(&file, o_direct, offset, len, size)?;
-                        file.check_unchanged()?;
-                        Ok(bytes)
+                        read_at(&file, o_direct, offset, len, size)
                     })
                     .await
             })

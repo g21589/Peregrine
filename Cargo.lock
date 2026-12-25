@@ -3985,7 +3985,6 @@ dependencies = [
  "regex",
  "regex-syntax",
  "rmp-serde",
- "same-file",
  "schemars",
  "serde",
  "serde_json",
@@ -3996,6 +3995,7 @@ dependencies = [
  "tokio",
  "uuid",
  "version_check",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

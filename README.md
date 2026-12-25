@@ -57,7 +57,9 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 Results do not depend on this. An operation that can fail runs right away, so errors are
 raised where Polars raises them. The DataFrame keeps its contents when the file is deleted,
 renamed, or overwritten by Peregrine or by replacing the file. If another program changes the
-file in place, the next operation that reads it raises an error.
+file in place, the next operation that reads it raises an error. Windows does not let programs
+replace a file that is open, so Peregrine reads the file into memory and closes it when a program
+is about to do that. Files on Windows network drives are read at once for the same reason.
 
 | Environment variable | |
 |---|---|
@@ -102,6 +104,16 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
 - The installed distribution is `peregrine-df`, so `importlib.metadata.version("polars")`
   fails. `polars.__version__` gives the Polars version that Peregrine is based on.
 - The GPU engine and Polars Cloud are not available. Their packages depend on Polars itself.
+
+## Installing on Windows
+
+The workflow [Windows](https://github.com/g21589/Peregrine/actions/workflows/windows.yml) builds
+wheels for 64-bit Windows and Python 3.11 or later, runs the tests of Polars with them, and keeps
+them as `wheels-windows-x64` with each run. In an environment without Polars:
+
+```sh
+pip install peregrine_runtime-2.2.0-cp311-abi3-win_amd64.whl peregrine_df-2.2.0-py3-none-any.whl
+```
 
 ## Building
 

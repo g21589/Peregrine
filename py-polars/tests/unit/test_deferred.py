@@ -7,6 +7,7 @@ import io
 import math
 import os
 import pickle
+import shutil
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -1122,7 +1123,40 @@ def test_file_is_replaced_or_deleted(path: Path, df: pl.DataFrame) -> None:
     assert deferred["x"].to_list() == [1]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows does not allow this write")
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda path, new: new.replace(path),
+        lambda path, new: path.rename(path.with_suffix(".old")),
+        lambda path, new: (path.unlink(), new.rename(path)),
+        lambda path, new: (path.unlink(), path.write_bytes(b"other data")),
+        lambda path, new: shutil.rmtree(path.parent),
+        lambda path, new: path.parent.rename(path.parent.with_name("renamed")),
+    ],
+)
+@pytest.mark.parametrize("is_used_before", [False, True])
+def test_program_replaces_or_moves_the_file(
+    path: Path,
+    df: pl.DataFrame,
+    tmp_path: Path,
+    change: Callable[[Path, Path], Any],
+    is_used_before: bool,
+) -> None:
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    path = path.rename(directory / path.name)
+    new = tmp_path / "new.parquet"
+    df.head(10).write_parquet(new)
+
+    deferred = pl.read_parquet(path)
+    if is_used_before:
+        # Texts can refer to memory that is mapped to the file.
+        text = deferred.filter(pl.col("a") > 500)["c"]
+        assert_series_equal(text, df["c"][501:])
+    change(path, new)
+    assert_frame_equal(deferred, df)
+
+
 def test_file_is_changed_by_another_program(path: Path) -> None:
     df = pl.read_parquet(path)
     content = path.read_bytes()

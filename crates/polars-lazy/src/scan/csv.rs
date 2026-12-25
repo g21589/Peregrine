@@ -337,8 +337,7 @@ impl LazyCsvReader {
                     polars_bail!(ComputeError: "no buffers specified for this reader");
                 };
 
-                let mmap = MMapSemaphore::new_from_file(file)?;
-                infer_schema(Buffer::from_owner(mmap))?
+                infer_schema(file_to_buffer(file)?)?
             },
             ScanSources::Buffers(buffers) => {
                 let Some(buffer) = buffers.first() else {

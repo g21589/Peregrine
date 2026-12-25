@@ -16,7 +16,7 @@ use polars_io::{
 use polars_utils::mmap::MMapSemaphore;
 use polars_utils::pl_path::PlRefPath;
 use polars_utils::pl_str::PlSmallStr;
-use polars_utils::source_file::{FileCache, SourceFile};
+use polars_utils::source_file::{Contents, FileCache, SourceFile};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -44,6 +44,16 @@ pub enum ScanSources {
     Buffers(Arc<[Buffer<u8>]>),
 }
 
+/// Maps the file, unless it is in memory already.
+pub fn file_to_buffer(file: &SourceFile) -> PolarsResult<Buffer<u8>> {
+    file.read(|contents| {
+        Ok(match contents {
+            Contents::File(file) => Buffer::from_owner(MMapSemaphore::new_from_file(file)?),
+            Contents::Memory(bytes) => Buffer::from_owner(bytes.clone()),
+        })
+    })
+}
+
 #[cfg(feature = "serde")]
 impl Serialize for ScanSources {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -57,14 +67,7 @@ impl Serialize for ScanSources {
             Self::Paths(paths) => s.serialize_newtype_variant(NAME, 0, "Paths", paths.as_slice()),
             // A deferred DataFrame is serialized with its data, as any DataFrame is.
             Self::Files(files) if self.is_pinned() => {
-                let contents: PolarsResult<Vec<_>> = files
-                    .iter()
-                    .map(|file| {
-                        let mmap = MMapSemaphore::new_from_file(file)?;
-                        file.check_unchanged()?;
-                        Ok(Buffer::from_owner(mmap))
-                    })
-                    .collect();
+                let contents: PolarsResult<Vec<_>> = files.iter().map(file_to_buffer).collect();
                 buffers(s, &contents.map_err(S::Error::custom)?)
             },
             Self::Files(_) => Err(S::Error::custom(
@@ -494,9 +497,7 @@ impl ScanSourceRef<'_> {
 
                 Ok(Buffer::from_owner(MMapSemaphore::new_from_file(&file)?))
             },
-            ScanSourceRef::File(file) => {
-                Ok(Buffer::from_owner(MMapSemaphore::new_from_file(file)?))
-            },
+            ScanSourceRef::File(file) => file_to_buffer(file),
             ScanSourceRef::Buffer(buff) => Ok((*buff).clone()),
         }
     }
@@ -519,9 +520,7 @@ impl ScanSourceRef<'_> {
                 let file = polars_utils::io::open_file(path.as_std_path())?;
                 Ok(Buffer::from_owner(MMapSemaphore::new_from_file(&file)?))
             },
-            ScanSourceRef::File(file) => {
-                Ok(Buffer::from_owner(MMapSemaphore::new_from_file(file)?))
-            },
+            ScanSourceRef::File(file) => file_to_buffer(file),
             ScanSourceRef::Buffer(buff) => Ok((*buff).clone()),
         }
     }
@@ -557,7 +556,7 @@ impl ScanSourceRef<'_> {
 
                 Ok(Buffer::from_owner(MMapSemaphore::new_from_file(&file)?))
             },
-            Self::File(file) => Ok(Buffer::from_owner(MMapSemaphore::new_from_file(file)?)),
+            Self::File(file) => file_to_buffer(file),
             Self::Buffer(buff) => Ok((*buff).clone()),
         }
     }
@@ -583,9 +582,7 @@ impl ScanSourceRef<'_> {
                     )?
                     .into())
                 },
-                _ => Ok(DynByteSource::from(Buffer::from_owner(
-                    MMapSemaphore::new_from_file(file)?,
-                ))),
+                _ => Ok(DynByteSource::from(file_to_buffer(file)?)),
             },
             Self::Buffer(buff) => Ok(DynByteSource::from((*buff).clone())),
         }

@@ -93,7 +93,7 @@ mod file_scan;
 pub use file_scan::*;
 pub mod dsl_resolver;
 use functions::lit;
-pub use scan_sources::{ScanSource, ScanSourceIter, ScanSourceRef, ScanSources};
+pub use scan_sources::{ScanSource, ScanSourceIter, ScanSourceRef, ScanSources, file_to_buffer};
 
 use crate::prelude::*;
 
