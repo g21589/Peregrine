@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        delays: ['0 10 1000', '10 100 1000']
+        delay: [10]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -38,4 +38,8 @@ jobs:
           uv pip uninstall --python candidate polars polars-runtime-32
           uv pip install --python candidate --no-deps dist/*.whl
       - run: |
-          baseline/Scripts/python -m acceptance.delays ${{ matrix.delays }}
+          baseline/Scripts/python -m acceptance.datagen 20000000 data
+          for m in series session; do
+            MIMALLOC_PURGE_DELAY=10 candidate/Scripts/python -m acceptance.steps data $m
+          done
+          MIMALLOC_SHOW_STATS=1 candidate/Scripts/python -m acceptance.steps data series
