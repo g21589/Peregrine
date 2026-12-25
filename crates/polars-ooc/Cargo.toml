@@ -11,12 +11,16 @@ description = "Out-of-core processing support for Polars"
 [dependencies]
 async-trait = { workspace = true }
 boxcar = { workspace = true }
+fsst-rs = { workspace = true }
 libc = { workspace = true }
+polars-arrow = { workspace = true }
 polars-async = { workspace = true }
+polars-buffer = { workspace = true }
 polars-config = { workspace = true }
 polars-core = { workspace = true, features = ["algorithm_group_by"] }
 polars-error = { workspace = true }
 polars-io = { workspace = true, features = ["ipc", "ipc_streaming"] }
+polars-parquet = { workspace = true }
 polars-utils = { workspace = true, features = ["sysinfo"] }
 rand = { workspace = true }
 rand_distr = { workspace = true }
@@ -34,6 +38,9 @@ tikv-jemalloc-sys = { version = "0.7.1", optional = true }
 [target.'cfg(all(target_family = "unix", target_os = "macos"))'.dependencies]
 tikv-jemallocator = { version = "0.7.0", features = ["disable_initial_exec_tls"], optional = true }
 tikv-jemalloc-sys = { version = "0.7.1", optional = true }
+
+[dev-dependencies]
+polars-core = { workspace = true, features = ["dtype-date", "dtype-i128"] }
 
 [lints]
 workspace = true

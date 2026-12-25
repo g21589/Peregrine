@@ -4,7 +4,7 @@ use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{
-    Column, GroupsType, Int64Chunked, IntoColumn, slice_groups_are_monotonic,
+    AnyValue, Column, GroupsType, Int64Chunked, IntoColumn, slice_groups_are_monotonic,
 };
 use polars_core::schema::Schema;
 use polars_core::series::IsSorted;
@@ -12,6 +12,7 @@ use polars_defs::time::duration::ensure_duration_matches_dtype;
 use polars_defs::time::group_by::{DynamicGroupOptionsIR, Label};
 use polars_error::{PolarsError, PolarsResult, polars_ensure};
 use polars_expr::state::ExecutionState;
+use polars_ops::series::SeriesMethods;
 use polars_time::prelude::GroupByDynamicWindower;
 use polars_time::{IndexSpace, LB_NAME, UB_NAME};
 use polars_utils::IdxSize;
@@ -35,6 +36,8 @@ pub struct DynamicGroupBy {
     /// How many `buf_df` rows did we discard of already?
     buf_df_offset: IdxSize,
     buf_index_column: Column,
+    /// The last value of the index column so far.
+    prev_max: Option<AnyValue<'static>>,
 
     seq: MorselSeq,
 
@@ -101,6 +104,7 @@ impl DynamicGroupBy {
 
             buf_df_offset: 0,
             buf_index_column,
+            prev_max: None,
             seq: MorselSeq::default(),
 
             slice,
@@ -429,9 +433,21 @@ impl ComputeNode for DynamicGroupBy {
                 }
 
                 let morsel_index_column = df.column(&self.index_column)?;
+                morsel_index_column
+                    .as_materialized_series()
+                    .ensure_sorted_arg("group_by_dynamic")?;
+                if let Some(prev_max) = &self.prev_max {
+                    polars_ensure!(*prev_max <= morsel_index_column.get(0)?,
+                        InvalidOperation: "argument in operation 'group_by_dynamic' is not sorted, please sort the 'expr/series/column' first");
+                }
                 polars_ensure!(
                     morsel_index_column.null_count() == 0,
-                    ComputeError: "null values in `group_by_dynamic` not supported, fill nulls."
+                    ComputeError: "null values in dynamic group_by not supported, fill nulls."
+                );
+                self.prev_max = Some(
+                    morsel_index_column
+                        .get(morsel_index_column.len() - 1)?
+                        .into_static(),
                 );
 
                 let morsel_index_column = self.space.cast_to_space(morsel_index_column)?;

@@ -797,26 +797,23 @@ fn to_graph_rec<'a>(
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let projection = projection.as_ref().map(|(names, _)| names.to_vec());
-            let [by] = by_column.as_slice() else {
-                unreachable!()
-            };
-            let AExpr::Column(key) = ctx.expr_arena.get(by.node()) else {
-                unreachable!()
-            };
-            let key = key.clone();
+            let keys = by_column
+                .iter()
+                .map(|by| match ctx.expr_arena.get(by.node()) {
+                    AExpr::Column(name) => name.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
 
             let input_key = to_graph_rec(input.node, ctx)?;
-            ctx.add_node_with_metrics(
-                |registry| {
-                    nodes::sort::SortNode::new(
-                        key,
-                        input_schema,
-                        projection,
-                        *slice,
-                        sort_options.clone(),
-                        registry.task_metrics(),
-                    )
-                },
+            ctx.graph.add_node(
+                nodes::sort::SortNode::new(
+                    keys,
+                    input_schema,
+                    projection,
+                    *slice,
+                    sort_options.clone(),
+                ),
                 [(input_key, input.port)],
             )
         },

@@ -83,7 +83,9 @@ const OOC_MEMORY_BUDGET_FRACTION: &str = "POLARS_OOC_MEMORY_BUDGET_FRACTION";
 const DEFAULT_OOC_MEMORY_BUDGET_FRACTION: f64 = 0.8;
 
 const OOC_MEMORY_BUDGET_MB: &str = "POLARS_OOC_MEMORY_BUDGET_MB";
-const DEFAULT_OOC_MEMORY_BUDGET_MB: u64 = u64::MAX;
+// Peregrine keeps what is over the budget compressed in memory, which is cheap, so the
+// budget is small. If it isn't set, it only covers the memory taken since the query began.
+const DEFAULT_OOC_MEMORY_BUDGET_MB: u64 = 500;
 
 const OOC_MEMORY_PREFETCH_FRACTION: &str = "POLARS_OOC_MEMORY_PREFETCH_FRACTION";
 const DEFAULT_OOC_MEMORY_PREFETCH_FRACTION: f64 = 0.5;
@@ -109,6 +111,9 @@ const DEFAULT_OOC_LOG_METRICS: bool = false;
 
 const OOC_DIRTY_LIMIT_FRACTION: &str = "POLARS_OOC_DIRTY_LIMIT_FRACTION";
 const DEFAULT_OOC_DIRTY_LIMIT_FRACTION: f64 = 0.8;
+
+const OOC_MAX_DIRTY_MB: &str = "POLARS_OOC_MAX_DIRTY_MB";
+const DEFAULT_OOC_MAX_DIRTY_MB: u64 = 128;
 
 const OOMKILL_THRESHOLD_FRACTION: &str = "POLARS_OOMKILL_THRESHOLD_FRACTION";
 const DEFAULT_OOMKILL_THRESHOLD_FRACTION: f64 = f64::INFINITY;
@@ -239,6 +244,7 @@ static KNOWN_OPTIONS: &[&str] = &[
     OOC_MAX_PARALLEL_PREFETCH_TASKS,
     OOC_LOG_METRICS,
     OOC_DIRTY_LIMIT_FRACTION,
+    OOC_MAX_DIRTY_MB,
     OOMKILL_THRESHOLD_FRACTION,
     OOMKILL_THRESHOLD_MB,
     JOIN_SAMPLE_LIMIT,
@@ -284,6 +290,7 @@ pub struct Config {
     ooc_spill_compression_level: AtomicU64,
     ooc_memory_budget_fraction: AtomicU64,
     ooc_memory_budget_bytes: AtomicU64,
+    ooc_memory_budget_is_set: AtomicBool,
     ooc_memory_prefetch_fraction: AtomicU64,
     ooc_memory_grant_fraction: AtomicU64,
     ooc_disk_budget_bytes: AtomicU64,
@@ -349,6 +356,7 @@ impl Config {
             ooc_memory_budget_bytes: AtomicU64::new(
                 DEFAULT_OOC_MEMORY_BUDGET_MB.saturating_mul(1_000_000),
             ),
+            ooc_memory_budget_is_set: AtomicBool::new(false),
             ooc_memory_prefetch_fraction: AtomicU64::new(
                 DEFAULT_OOC_MEMORY_PREFETCH_FRACTION.to_bits(),
             ),
@@ -573,12 +581,17 @@ impl Config {
                     .to_bits(),
                 Ordering::Relaxed,
             ),
-            OOC_MEMORY_BUDGET_MB => self.ooc_memory_budget_bytes.store(
-                val.and_then(|x| parse::parse_u64(var, x))
-                    .unwrap_or(DEFAULT_OOC_MEMORY_BUDGET_MB)
-                    .saturating_mul(1_000_000),
-                Ordering::Relaxed,
-            ),
+            OOC_MEMORY_BUDGET_MB => {
+                let budget = val.and_then(|x| parse::parse_u64(var, x));
+                self.ooc_memory_budget_is_set
+                    .store(budget.is_some(), Ordering::Relaxed);
+                self.ooc_memory_budget_bytes.store(
+                    budget
+                        .unwrap_or(DEFAULT_OOC_MEMORY_BUDGET_MB)
+                        .saturating_mul(1_000_000),
+                    Ordering::Relaxed,
+                )
+            },
             OOC_MEMORY_PREFETCH_FRACTION => self.ooc_memory_prefetch_fraction.store(
                 val.and_then(|x| parse::parse_f64_with_limits(var, x, 0.0, 0.99))
                     .unwrap_or(DEFAULT_OOC_MEMORY_PREFETCH_FRACTION)
@@ -623,6 +636,12 @@ impl Config {
                 val.and_then(|x| parse::parse_f64(var, x))
                     .unwrap_or(DEFAULT_OOC_DIRTY_LIMIT_FRACTION)
                     .to_bits(),
+                Ordering::Relaxed,
+            ),
+            OOC_MAX_DIRTY_MB => OOC_MAX_DIRTY_BYTES_ATOMIC.store(
+                val.and_then(|x| parse::parse_u64(var, x))
+                    .unwrap_or(DEFAULT_OOC_MAX_DIRTY_MB)
+                    .saturating_mul(1_000_000),
                 Ordering::Relaxed,
             ),
             OOMKILL_THRESHOLD_FRACTION => self.oomkill_threshold_fraction.store(
@@ -863,6 +882,13 @@ impl Config {
             .load(Ordering::Relaxed)
     }
 
+    /// Whether `POLARS_OOC_MEMORY_BUDGET_MB` is set. If so, the budget limits all memory of the
+    /// process, otherwise only the memory taken since the query began.
+    #[inline(always)]
+    pub fn ooc_memory_budget_is_set(&self) -> bool {
+        self.ooc_memory_budget_is_set.load(Ordering::Relaxed)
+    }
+
     #[inline(always)]
     pub fn ooc_memory_prefetch_fraction(&self) -> f64 {
         f64::from_bits(self.ooc_memory_prefetch_fraction.load(Ordering::Relaxed))
@@ -1059,6 +1085,8 @@ static OOC_DRIFT_THRESHOLD_ATOMIC: AtomicU64 = AtomicU64::new(DEFAULT_OOC_DRIFT_
 static OOMKILL_THRESHOLD_BYTES_ATOMIC: AtomicU64 =
     AtomicU64::new(DEFAULT_OOMKILL_THRESHOLD_MB.saturating_mul(1_000_000));
 static OOC_DIRTY_LIMIT_BYTES_ATOMIC: AtomicU64 = AtomicU64::new(u64::MAX);
+static OOC_MAX_DIRTY_BYTES_ATOMIC: AtomicU64 =
+    AtomicU64::new(DEFAULT_OOC_MAX_DIRTY_MB.saturating_mul(1_000_000));
 
 #[inline(always)]
 pub fn get_ooc_drift_threshold() -> u64 {
@@ -1075,4 +1103,11 @@ pub fn get_oomkill_threshold_bytes() -> u64 {
 #[inline(always)]
 pub fn get_ooc_dirty_limit_bytes() -> u64 {
     OOC_DIRTY_LIMIT_BYTES_ATOMIC.load(Ordering::Relaxed)
+}
+
+/// `POLARS_OOC_MAX_DIRTY_MB`: the allocator frees unused pages over this limit before it takes
+/// new ones.
+#[inline(always)]
+pub fn get_ooc_max_dirty_bytes() -> u64 {
+    OOC_MAX_DIRTY_BYTES_ATOMIC.load(Ordering::Relaxed)
 }

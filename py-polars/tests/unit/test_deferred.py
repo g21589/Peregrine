@@ -174,12 +174,44 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.sort("c", descending=True, nulls_last=True),
     lambda df: df.sort("c", "b"),
     lambda df: df.sort("b").head(20),
+    lambda df: df.sort("c", "b").head(20),
+    lambda df: df.sort("c", "b", descending=[True, False])[300:400],
+    lambda df: df.sort("c", "b").sort("b"),
+    lambda df: df.sort("c", "b").group_by("b", maintain_order=True).agg("a"),
+    lambda df: df.sort("c", "b", multithreaded=False),
+    lambda df: df.sort(pl.col("c").str.len_chars(), "c"),
+    lambda df: df.sort(pl.col("c").cast(pl.Categorical), "b"),
+    lambda df: df.sort(pl.concat_list("b"), "c"),
+    lambda df: df.select(pl.col("a").sort_by("b")),
+    lambda df: df.select(pl.col("a").sort_by("c", "b")),
+    lambda df: df.with_columns(x=pl.col("a").sort_by("c", "b", descending=True)),
     lambda df: df.top_k(20, by="b"),
     lambda df: df.bottom_k(20, by="b"),
     lambda df: df.top_k(20, by=["b", "a"]),
     # Operations that depend on the order of all rows.
     lambda df: df.group_by_dynamic("a", every="100i").agg(pl.col("b").sum()),
     lambda df: df.group_by_dynamic("b", every="2i").agg(pl.col("a").sum()),
+    lambda df: df.group_by_dynamic("c", every="2i").agg(pl.len()),
+    lambda df: df.group_by_dynamic("a", every="7i", include_boundaries=True).agg(
+        pl.col("b"),
+        (pl.col("d") / 3).sum(),
+        x=pl.col("d").first(),
+        y=(pl.col("d") / 3).std(),
+    ),
+    lambda df: df.group_by_dynamic("a", every="9i", period="18i").agg(
+        pl.col("b").sum(), pl.col("d").max()
+    ),
+    lambda df: df.group_by_dynamic("a", every="9i", period="18i").agg(
+        (pl.col("d") / 3).sum()
+    ),
+    lambda df: df.group_by_dynamic("a", every="9i", group_by="b").agg(pl.len()),
+    lambda df: (
+        df.with_columns(x=pl.when(pl.col("a") > 5).then("a"))
+        .group_by_dynamic("x", every="9i")
+        .agg(pl.len())
+    ),
+    lambda df: df.rolling("a", period="9i").agg((pl.col("d") / 3).sum()),
+    lambda df: df.rolling("a", period="9i").agg(pl.col("d").max(), n=pl.len()),
     lambda df: df.rolling("a", period="9i").agg(pl.col("b").sum()),
     lambda df: df.rolling("b", period="2i").agg(pl.col("a").sum()),
     lambda df: df.upsample("a", every="1i"),

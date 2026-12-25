@@ -1,6 +1,13 @@
-mod flush;
-mod sample;
-mod split_tree;
+//! A sort that keeps its data in memory in a compressed form.
+//!
+//! 1. The input is compressed as it arrives.
+//! 2. The keys are packed into one integer per row, which are sorted. This gives the row of the
+//!    input for every row of the output.
+//! 3. The output is read from the compressed input.
+//!
+//! Rows with equal keys are returned in the same order as by the in-memory engine.
+
+mod keys;
 mod tuning;
 
 use std::ops::Range;
@@ -8,98 +15,161 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use polars_arrow::array::builder::ShareStrategy;
-use polars_async::executor::{self, JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
+use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::chunked_array::ops::sort::options::SortMultipleOptions;
-use polars_core::datatypes::DataType;
 use polars_core::frame::DataFrame;
-use polars_core::frame::builder::DataFrameBuilder;
-use polars_core::runtime::{ASYNC, RAYON};
+use polars_core::prelude::Column;
+use polars_core::runtime::RAYON;
 use polars_core::schema::Schema;
-use polars_core::series::{IntoSeries, Series};
+use polars_core::series::IsSorted;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_error::PolarsResult;
-use polars_ooc::{
-    LeastRecentSpillContext, MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame,
-    memory_manager,
-};
+use polars_ooc::{CompressedChunks, CompressedFrame};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::slice_enum::Slice;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use rayon::prelude::*;
 
-use self::flush::{FlushState, PendingBucket, sort_index_row_bytes};
-use self::sample::{KeySample, split_keys};
-use self::split_tree::BucketClassifier;
+pub use self::keys::is_sortable;
+use self::keys::{KeyBlocks, KeyPart, PartRange, SortKey, TieOrder, sort_rows};
 use self::tuning::SortTuning;
-use super::in_memory_source::InMemorySourceNode;
+use super::in_memory_source::{InMemorySourceNode, in_memory_morsel_size, spawn_in_memory_senders};
 use super::{ComputeNode, NodeMemoryUsage};
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
-use crate::morsel::{Morsel, MorselSeq, get_ideal_morsel_size};
+use crate::morsel::MorselSeq;
 use crate::pipe::{RecvPort, SendPort};
-use crate::utils::in_memory_linearize::linearize;
 
-struct BufferAndSampleState {
-    /// The buffered morsels, one list per pipe per phase.
-    morsels: Mutex<Vec<Vec<Morsel>>>,
-    /// The key sample of each pipe, kept across phases.
-    samples: Vec<KeySample>,
+enum BlockData {
+    Raw(DataFrame),
+    Compressed(CompressedFrame),
+}
+
+impl BlockData {
+    fn height(&self) -> usize {
+        match self {
+            Self::Raw(df) => df.height(),
+            Self::Compressed(df) => df.height(),
+        }
+    }
+
+    fn column(&self, name: &str) -> Column {
+        match self {
+            Self::Raw(df) => df.column(name).unwrap().clone(),
+            Self::Compressed(df) => df.decompress_column(name).unwrap(),
+        }
+    }
+
+    fn compress(self) -> CompressedFrame {
+        match self {
+            Self::Raw(df) => CompressedFrame::new_indexable(&df),
+            Self::Compressed(df) => df,
+        }
+    }
+}
+
+/// A part of the input.
+struct Block {
+    seq: MorselSeq,
+    data: BlockData,
+    key_ranges: Vec<PartRange>,
+}
+
+#[derive(Default)]
+struct Buffer {
+    blocks: Mutex<Vec<Block>>,
+    /// The size of the input before compression.
     bytes: AtomicU64,
-    spill_ctx: LeastRecentSpillContext,
+}
+
+/// The input and the order to return it in.
+struct SortedChunks {
+    chunks: CompressedChunks,
+    /// The rows of the output, by their number in the input.
+    rows: Vec<IdxSize>,
+    morsel_size: usize,
+    /// The next morsel to send.
+    seq: AtomicU64,
 }
 
 enum SortState {
-    BufferAndSample(BufferAndSampleState),
+    Buffer(Buffer),
+    /// The rows of a small input, sorted by the in-memory engine.
     Source(InMemorySourceNode),
-    Flush(FlushState),
+    Sorted(SortedChunks),
     Done,
 }
 
-/// Sorts its input on a single directly sortable key column.
+/// Sorts its input by columns of which [`is_sortable`] holds.
 pub struct SortNode {
     state: SortState,
-    key: PlSmallStr,
-    key_dtype: DataType,
+    keys: Vec<SortKey>,
     input_schema: Arc<Schema>,
-    projection: Option<Vec<PlSmallStr>>,
+    /// The names of the output columns.
+    output: Vec<PlSmallStr>,
     slice: Option<Slice>,
-    limit: Option<IdxSize>,
     sort_options: SortMultipleOptions,
+    limit: Option<IdxSize>,
     tuning: SortTuning,
+}
+
+struct Blocks<'a> {
+    keys: &'a [SortKey],
+    blocks: &'a [BlockData],
+}
+
+impl KeyBlocks for Blocks<'_> {
+    fn heights(&self) -> Vec<usize> {
+        self.blocks.iter().map(BlockData::height).collect()
+    }
+
+    fn parts(&self, block: usize) -> Vec<KeyPart> {
+        key_parts(&self.blocks[block], self.keys).0
+    }
+}
+
+/// The parts of all keys, and the index of the key that each belongs to.
+fn key_parts(block: &BlockData, keys: &[SortKey]) -> (Vec<KeyPart>, Vec<usize>) {
+    let mut parts = Vec::with_capacity(keys.len());
+    let mut key_of_part = Vec::with_capacity(keys.len());
+    for (i, key) in keys.iter().enumerate() {
+        KeyPart::from_column(&block.column(&key.name), &mut parts);
+        key_of_part.resize(parts.len(), i);
+    }
+    (parts, key_of_part)
 }
 
 impl SortNode {
     pub fn new(
-        key: PlSmallStr,
+        keys: Vec<PlSmallStr>,
         input_schema: Arc<Schema>,
         projection: Option<Vec<PlSmallStr>>,
         slice: Option<Slice>,
         mut sort_options: SortMultipleOptions,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
     ) -> Self {
-        assert_eq!(sort_options.descending.len(), 1);
-        assert_eq!(sort_options.nulls_last.len(), 1);
+        assert_eq!(sort_options.descending.len(), keys.len());
+        assert_eq!(sort_options.nulls_last.len(), keys.len());
         let limit = sort_options.limit.take();
-        let key_dtype = match input_schema.get(&key).unwrap().to_physical() {
-            DataType::String => DataType::Binary,
-            dt => dt,
-        };
-
+        let output = projection.unwrap_or_else(|| input_schema.iter_names_cloned().collect());
+        let keys = keys
+            .into_iter()
+            .zip(&sort_options.descending)
+            .zip(&sort_options.nulls_last)
+            .map(|((name, descending), nulls_last)| SortKey {
+                name,
+                descending: *descending,
+                nulls_last: *nulls_last,
+            })
+            .collect();
         Self {
-            state: SortState::BufferAndSample(BufferAndSampleState {
-                morsels: Mutex::default(),
-                samples: Vec::new(),
-                bytes: AtomicU64::new(0),
-                spill_ctx: LeastRecentSpillContext::new("sort".into(), task_metrics),
-            }),
-            key,
-            key_dtype,
+            state: SortState::Buffer(Buffer::default()),
+            keys,
             input_schema,
-            projection,
+            output,
             slice,
-            limit,
             sort_options,
+            limit,
             tuning: SortTuning::from_env(),
         }
     }
@@ -112,55 +182,23 @@ impl SortNode {
         self.slice.map_or(0..height, |s| s.resolve(height))
     }
 
-    fn sort_in_memory(&self, df: DataFrame) -> PolarsResult<DataFrame> {
-        let range = self.output_range(df.height());
-        sort_range(
-            df,
-            &self.key,
-            self.projection.as_deref(),
-            self.sort_options.clone(),
-            range,
-        )
-    }
-
     /// Turns the buffered input into the state that emits the sorted output.
-    fn finish_buffer(
-        &self,
-        buffer: BufferAndSampleState,
-        state: &StreamingExecutionState,
-    ) -> PolarsResult<SortState> {
-        let BufferAndSampleState {
-            morsels,
-            samples,
-            bytes,
-            ..
-        } = buffer;
-        let frames: Vec<SpillFrame> = linearize(morsels.into_inner())
-            .into_iter()
-            .map(Morsel::into_sf)
-            .collect();
-
-        let total_bytes = bytes.load(Ordering::Relaxed);
-        let threshold = self.tuning.partition_threshold();
-        if polars_core::config::verbose() {
-            eprintln!("sort: buffered {total_bytes} bytes, partition threshold {threshold} bytes");
+    fn finish_buffer(&self, buffer: Buffer, num_pipelines: usize) -> PolarsResult<SortState> {
+        let mut blocks = buffer.blocks.into_inner();
+        blocks.sort_by_key(|block| block.seq);
+        let total_bytes = buffer.bytes.into_inner();
+        if total_bytes > self.tuning.compress_threshold_bytes && !blocks.is_empty() {
+            let sorted = RAYON.install(|| self.sort_blocks(blocks, num_pipelines));
+            return Ok(SortState::Sorted(sorted));
         }
 
-        if total_bytes > threshold && !frames.is_empty() {
-            let start = std::time::Instant::now();
-            let flush = self.partition(frames, samples, total_bytes, state)?;
-            if polars_core::config::verbose() {
-                eprintln!("sort: partitioned in {:.3}s", start.elapsed().as_secs_f64());
-            }
-            return Ok(SortState::Flush(flush));
-        }
-
-        let df = if frames.is_empty() {
+        let df = if blocks.is_empty() {
             DataFrame::empty_with_schema(&self.input_schema)
         } else {
-            accumulate_dataframes_vertical_unchecked(
-                frames.into_iter().map(SpillFrame::into_df_blocking),
-            )
+            accumulate_dataframes_vertical_unchecked(blocks.into_iter().map(|b| match b.data {
+                BlockData::Raw(df) => df,
+                BlockData::Compressed(df) => df.decompress(),
+            }))
         };
         Ok(SortState::Source(InMemorySourceNode::new(
             Arc::new(self.sort_in_memory(df)?),
@@ -168,159 +206,118 @@ impl SortNode {
         )))
     }
 
-    /// Splits the buffered input into key-range buckets, restricted to the
-    /// requested output range, and returns the state that emits them in order.
-    fn partition(
-        &self,
-        frames: Vec<SpillFrame>,
-        samples: Vec<KeySample>,
-        total_bytes: u64,
-        state: &StreamingExecutionState,
-    ) -> PolarsResult<FlushState> {
-        let total_rows: usize = frames.iter().map(SpillFrame::height).sum();
-        let descending = self.sort_options.descending[0];
-        let maintain_order = self.sort_options.maintain_order;
+    fn sort_in_memory(&self, mut df: DataFrame) -> PolarsResult<DataFrame> {
+        let range = self.output_range(df.height());
+        let by_columns = df.select_to_vec(self.keys.iter().map(|key| key.name.clone()))?;
+        df = df.select(self.output.iter().cloned())?;
+        if df.width() == 0 {
+            // `sort_impl` returns early for frames without columns and ignores the slice.
+            return Ok(df.slice(range));
+        }
+        if range.start == 0 {
+            // With a slice that starts at 0, `sort_impl` looks for the smallest rows, which
+            // encodes the keys.
+            let df = df.sort_impl(by_columns, self.sort_options.clone(), None)?;
+            return Ok(df.slice(Slice::head(range.len())));
+        }
+        df.sort_impl(by_columns, self.sort_options.clone(), Some(range.into()))
+    }
 
-        let stride = samples.iter().map(KeySample::stride).max().unwrap_or(1);
-        let sample_parts: Vec<_> = samples
-            .into_iter()
-            .flat_map(|s| s.into_parts_with_stride(stride))
+    /// The number in the input of every row of the output.
+    fn sorted_rows(&self, blocks: &[BlockData], key_ranges: &[PartRange]) -> Vec<IdxSize> {
+        let (_, key_of_part) = key_parts(&blocks[0], &self.keys);
+        let mut has_nulls = vec![false; self.keys.len()];
+        for (range, key) in key_ranges.iter().zip(&key_of_part) {
+            has_nulls[*key] |= range.has_nulls();
+        }
+        let key_dtypes: Vec<_> = self
+            .keys
+            .iter()
+            .map(|key| self.input_schema.get(&key.name).unwrap().clone())
             .collect();
-        let sample_len: usize = sample_parts.iter().map(|s| s.len() - s.null_count()).sum();
-        let num_tasks = state.num_pipelines.max(1);
-        let b = self.tuning.bucket_count(total_bytes, sample_len, num_tasks);
-        let split = split_keys(sample_parts, &self.key_dtype, descending, b)?;
-        let classifier = BucketClassifier::new(&split, descending);
-        let num_buckets = classifier.num_buckets();
-        let flush_rows =
-            self.tuning
-                .flush_rows(total_bytes, total_rows, num_tasks * (num_buckets + 1));
-        // The rows a builder receives if the keys are spread evenly.
-        let reserve_rows = flush_rows.min(total_rows.div_ceil(num_tasks * num_buckets));
-        let spill_ctx =
-            MostRecentSpillContext::new("sort-partition".into(), state.task_metrics.clone());
+        let tie_order = if is_arg_sort_stable(&key_dtypes, &has_nulls, &self.sort_options) {
+            TieOrder::Stable
+        } else {
+            TieOrder::RayonUnstable
+        };
+        let ranges: Vec<_> = key_ranges
+            .iter()
+            .zip(key_of_part)
+            .map(|(range, key)| (range, &self.keys[key]))
+            .collect();
+        let blocks = Blocks {
+            keys: &self.keys,
+            blocks,
+        };
+        sort_rows(&blocks, &ranges, tie_order)
+    }
 
+    fn sort_blocks(&self, blocks: Vec<Block>, num_pipelines: usize) -> SortedChunks {
+        let mut key_ranges = blocks[0].key_ranges.clone();
+        for block in &blocks[1..] {
+            for (range, other) in key_ranges.iter_mut().zip(&block.key_ranges) {
+                range.extend(other.clone());
+            }
+        }
+        let blocks: Vec<_> = blocks.into_iter().map(|block| block.data).collect();
+
+        let start = std::time::Instant::now();
+        let mut rows = self.sorted_rows(&blocks, &key_ranges);
+        let sort_seconds = start.elapsed().as_secs_f64();
+
+        let range = self.output_range(rows.len());
+        rows.truncate(range.end);
+        rows.drain(..range.start);
+        // The first blocks are not compressed.
+        let chunks = blocks.into_par_iter().map(BlockData::compress).collect();
+        let chunks = CompressedChunks::new(chunks);
         if polars_core::config::verbose() {
             eprintln!(
-                "sort: partitioning {total_rows} rows into {num_buckets} buckets, flushing builders every {flush_rows} rows"
+                "sort: sorted the keys of {} rows in {sort_seconds:.3}s, holding {} bytes in {} \
+                 compressed blocks",
+                chunks.height(),
+                chunks.size(),
+                chunks.chunks().len(),
             );
         }
-
-        // Contiguous frame ranges per task keep the input order within each
-        // bucket; without maintain_order an interleaved split prefetches better.
-        let num_frames = frames.len();
-        let mut frames_per_task: Vec<Vec<SpillFrame>> =
-            (0..num_tasks).map(|_| Vec::new()).collect();
-        if maintain_order {
-            let mut frames = frames.into_iter();
-            for (t, task_frames) in frames_per_task.iter_mut().enumerate() {
-                let len = (t + 1) * num_frames / num_tasks - t * num_frames / num_tasks;
-                task_frames.extend(frames.by_ref().take(len));
-            }
-        } else {
-            for (i, frame) in frames.into_iter().enumerate() {
-                frames_per_task[i % num_tasks].push(frame);
-            }
+        SortedChunks {
+            morsel_size: in_memory_morsel_size(rows.len(), num_pipelines),
+            chunks,
+            rows,
+            seq: AtomicU64::new(0),
         }
+    }
+}
 
-        // Register frames in the order the tasks read them.
-        let max_task_frames = frames_per_task.iter().map(Vec::len).max().unwrap_or(0);
-        for i in 0..max_task_frames {
-            for task_frames in &frames_per_task {
-                if let Some(frame) = task_frames.get(i) {
-                    spill_ctx.register_no_spill_check(frame);
-                }
-            }
-        }
+impl SortedChunks {
+    /// Whether every morsel was sent.
+    fn is_finished(&self) -> bool {
+        self.seq.load(Ordering::Relaxed) * self.morsel_size as u64 >= self.rows.len() as u64
+    }
 
-        let out_per_task = executor::task_scope(state.task_metrics(), |scope| {
-            let mut join_handles = Vec::new();
-            for task_frames in frames_per_task {
-                let classifier = &classifier;
-                let input_schema = &self.input_schema;
-                let key = &self.key;
-                let spill_ctx = &spill_ctx;
-                join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-                    partition_frames(
-                        task_frames,
-                        classifier,
-                        input_schema,
-                        key,
-                        flush_rows,
-                        reserve_rows,
-                        maintain_order,
-                        spill_ctx,
-                    )
-                    .await
-                }));
-            }
-
-            ASYNC.block_in_place_on(async move {
-                let mut out_per_task = Vec::with_capacity(join_handles.len());
-                for handle in join_handles {
-                    out_per_task.push(handle.await?);
-                }
-                PolarsResult::Ok(out_per_task)
-            })
-        })?;
-
-        let mut buckets: Vec<Vec<SpillFrame>> = (0..num_buckets + 1).map(|_| Vec::new()).collect();
-        for task_out in out_per_task {
-            for (bucket, frames) in buckets.iter_mut().zip(task_out) {
-                bucket.extend(frames);
-            }
-        }
-
-        let range = self.output_range(total_rows);
-
-        // The null bucket is emitted on the side the nulls sort to.
-        let null_bucket = num_buckets;
-        let order: Vec<usize> = if self.sort_options.nulls_last[0] {
-            (0..num_buckets).chain([null_bucket]).collect()
-        } else {
-            [null_bucket].into_iter().chain(0..num_buckets).collect()
-        };
-
-        let needs_sort = classifier.needs_sort();
-        let mut pending = Vec::new();
-        let mut dropped = Vec::new();
-        let mut row = 0;
-        for b in order {
-            let frames = core::mem::take(&mut buckets[b]);
-            // A bucket of a single key value can be arbitrarily large, so it
-            // is emitted one frame at a time.
-            let units: Vec<Vec<SpillFrame>> = if needs_sort[b] {
-                vec![frames]
+    /// The rows of a morsel, or `None` after the last one. `first_key` is flagged as sorted.
+    fn morsel(
+        &self,
+        seq: u64,
+        columns: &[PlSmallStr],
+        first_key: Option<&SortKey>,
+    ) -> Option<DataFrame> {
+        let rows = self.rows.chunks(self.morsel_size).nth(seq as usize)?;
+        let mut df = self.chunks.take(rows, columns);
+        if let Some(key) = first_key {
+            let sorted = if key.descending {
+                IsSorted::Descending
             } else {
-                frames.into_iter().map(|frame| vec![frame]).collect()
+                IsSorted::Ascending
             };
-            for frames in units {
-                let height: usize = frames.iter().map(SpillFrame::height).sum();
-                let lo = range.start.max(row);
-                let hi = range.end.min(row + height);
-                if lo < hi {
-                    pending.push(PendingBucket {
-                        frames,
-                        local: (lo - row)..(hi - row),
-                        needs_sort: needs_sort[b],
-                    });
-                } else {
-                    dropped.extend(frames);
-                }
-                row += height;
-            }
+            df.apply(&key.name, |column| {
+                let mut column = column.clone();
+                column.set_sorted_flag(sorted);
+                column
+            })
+            .unwrap();
         }
-        drop_parallel(dropped);
-
-        Ok(FlushState::new(
-            pending,
-            get_ideal_morsel_size().max(1),
-            self.tuning.flush_ahead(num_tasks),
-            // Rounded up, so that no bucket with rows is free.
-            total_bytes.div_ceil(total_rows.max(1) as u64).max(1),
-            sort_index_row_bytes(&self.key_dtype),
-            spill_ctx,
-        ))
+        Some(df)
     }
 }
 
@@ -340,21 +337,11 @@ impl ComputeNode for SortNode {
         // State transitions.
         match &mut self.state {
             // If the output doesn't want any more data, transition to being done.
-            _ if send[0] == PortState::Done => {
-                if let SortState::BufferAndSample(buffer) =
-                    core::mem::replace(&mut self.state, SortState::Done)
-                {
-                    drop_parallel(buffer.morsels.into_inner().into_iter().flatten());
-                }
-            },
+            _ if send[0] == PortState::Done => self.state = SortState::Done,
             // The input is done, sort what we buffered.
-            SortState::BufferAndSample(_) if recv[0] == PortState::Done => {
-                let SortState::BufferAndSample(buffer) =
-                    core::mem::replace(&mut self.state, SortState::Done)
-                else {
-                    unreachable!()
-                };
-                self.state = self.finish_buffer(buffer, state)?;
+            SortState::Buffer(buffer) if recv[0] == PortState::Done => {
+                let buffer = core::mem::take(buffer);
+                self.state = self.finish_buffer(buffer, state.num_pipelines)?;
             },
             // Defer to source node implementation.
             SortState::Source(src) => {
@@ -363,18 +350,18 @@ impl ComputeNode for SortNode {
                     self.state = SortState::Done;
                 }
             },
-            SortState::Flush(flush) if flush.is_finished() => self.state = SortState::Done,
+            SortState::Sorted(sorted) if sorted.is_finished() => self.state = SortState::Done,
             // Nothing to change.
-            SortState::Done | SortState::BufferAndSample(_) | SortState::Flush(_) => {},
+            SortState::Done | SortState::Buffer(_) | SortState::Sorted(_) => {},
         }
 
         // Communicate our state.
         match &mut self.state {
-            SortState::BufferAndSample(_) => {
+            SortState::Buffer(_) => {
                 recv[0] = PortState::Ready;
                 send[0] = PortState::Blocked;
             },
-            SortState::Source(_) | SortState::Flush(_) => {
+            SortState::Source(_) | SortState::Sorted(_) => {
                 recv[0] = PortState::Done;
                 send[0] = PortState::Ready;
             },
@@ -388,8 +375,8 @@ impl ComputeNode for SortNode {
 
     fn memory_usage(&self) -> NodeMemoryUsage {
         match &self.state {
-            SortState::BufferAndSample(_) => NodeMemoryUsage::Accumulating,
-            SortState::Flush(_) => NodeMemoryUsage::Draining,
+            SortState::Buffer(_) => NodeMemoryUsage::Accumulating,
+            SortState::Sorted(_) => NodeMemoryUsage::HoldingUntilDone,
             SortState::Source(src) => src.memory_usage(),
             SortState::Done => NodeMemoryUsage::Bounded,
         }
@@ -406,44 +393,45 @@ impl ComputeNode for SortNode {
         assert!(recv_ports.len() == 1 && send_ports.len() == 1);
         let Self {
             state: sort_state,
-            key,
-            projection,
-            sort_options,
+            keys,
+            output,
             tuning,
             ..
         } = self;
 
         match sort_state {
-            SortState::BufferAndSample(buffer) => {
+            SortState::Buffer(buffer) => {
                 assert!(send_ports[0].is_none());
-                let receivers = recv_ports[0].take().unwrap().parallel();
-                let BufferAndSampleState {
-                    morsels,
-                    samples,
-                    bytes,
-                    spill_ctx,
-                } = buffer;
-                let (morsels, bytes, spill_ctx) = (&*morsels, &*bytes, &*spill_ctx);
-                let num_samples = samples.len().max(receivers.len());
-                samples.resize_with(num_samples, || KeySample::new(tuning.sample_rows));
-
-                for (mut recv, sample) in receivers.into_iter().zip(samples.iter_mut()) {
-                    let key = &*key;
+                let (keys, buffer) = (&*keys, &*buffer);
+                let threshold = tuning.compress_threshold_bytes;
+                for mut recv in recv_ports[0].take().unwrap().parallel() {
                     join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-                        let mut pipe_morsels = Vec::new();
+                        let mut blocks = Vec::new();
                         while let Ok(mut morsel) = recv.recv().await {
                             morsel.take_consume_token();
-                            {
-                                let df = morsel.sf().get().await;
-                                bytes.fetch_add(df.estimated_size(false) as u64, Ordering::Relaxed);
-                                let keys = key_series(&df, key)?;
-                                sample.add(&keys);
+                            let seq = morsel.seq();
+                            let df = morsel.into_df().await;
+                            if df.height() == 0 {
+                                continue;
                             }
-                            spill_ctx.register(morsel.sf()).await;
-                            pipe_morsels.push(morsel);
+                            let size = df.estimated_size(false) as u64;
+                            let total = buffer.bytes.fetch_add(size, Ordering::Relaxed) + size;
+                            let data = BlockData::Raw(df);
+                            let (parts, _) = key_parts(&data, keys);
+                            let key_ranges = parts.iter().map(PartRange::of).collect();
+                            let data = match data {
+                                BlockData::Raw(df) if total > threshold => {
+                                    BlockData::Compressed(CompressedFrame::new_indexable(&df))
+                                },
+                                data => data,
+                            };
+                            blocks.push(Block {
+                                seq,
+                                data,
+                                key_ranges,
+                            });
                         }
-
-                        morsels.lock().push(pipe_morsels);
+                        buffer.blocks.lock().append(&mut blocks);
                         Ok(())
                     }));
                 }
@@ -452,139 +440,21 @@ impl ComputeNode for SortNode {
                 assert!(recv_ports[0].is_none());
                 source.spawn(scope, &mut [], send_ports, state, join_handles);
             },
-            SortState::Flush(flush) => {
+            SortState::Sorted(sorted) => {
                 assert!(recv_ports[0].is_none());
                 let senders = send_ports[0].take().unwrap().parallel();
-                flush.spawn(
+                let (sorted, output) = (&*sorted, &*output);
+                let first_key = output.contains(&keys[0].name).then_some(&keys[0]);
+                spawn_in_memory_senders(
                     scope,
                     senders,
-                    key,
-                    projection.as_deref(),
-                    sort_options,
+                    &sorted.seq,
+                    MorselSeq::new(0),
+                    move |seq| std::future::ready(sorted.morsel(seq, output, first_key)),
                     join_handles,
                 );
             },
             SortState::Done => unreachable!(),
         }
     }
-}
-
-/// The key column in the representation that is sampled and classified: the
-/// physical representation, with `String` as `Binary`.
-fn key_series(df: &DataFrame, key: &str) -> PolarsResult<Series> {
-    let keys = df
-        .column(key)?
-        .as_materialized_series()
-        .to_physical_repr()
-        .into_owned();
-    Ok(match keys.dtype() {
-        DataType::String => keys.str().unwrap().as_binary().into_series(),
-        _ => keys,
-    })
-}
-
-/// Sorts `df` and restricts it to the `range` rows of the result.
-fn sort_range(
-    mut df: DataFrame,
-    key: &str,
-    projection: Option<&[PlSmallStr]>,
-    sort_options: SortMultipleOptions,
-    range: Range<usize>,
-) -> PolarsResult<DataFrame> {
-    let by_column = vec![df.column(key)?.clone()];
-    if let Some(columns) = projection {
-        df = df.select(columns)?;
-        if df.width() == 0 {
-            // sort_impl returns early for zero-width frames, ignoring the slice.
-            return Ok(df.slice(range));
-        }
-    }
-    if range.start == 0 {
-        // A `(0, len)` slice would send `sort_impl` down the bottom-k path,
-        // which row-encodes the key.
-        return Ok(df
-            .sort_impl(by_column, sort_options, None)?
-            .slice(Slice::head(range.len())));
-    }
-    df.sort_impl(by_column, sort_options, Some(range.into()))
-}
-
-/// Drops the items on the thread pool, as there may be many large frames.
-fn drop_parallel<T: Send>(items: impl IntoIterator<Item = T>) {
-    let items: Vec<T> = items.into_iter().collect();
-    RAYON.install(|| items.into_par_iter().for_each(drop));
-}
-
-/// Partitions one task's share of the buffered frames into per-bucket frames.
-#[allow(clippy::too_many_arguments)]
-async fn partition_frames(
-    frames: Vec<SpillFrame>,
-    classifier: &BucketClassifier,
-    input_schema: &Arc<Schema>,
-    key: &str,
-    flush_rows: usize,
-    reserve_rows: usize,
-    maintain_order: bool,
-    spill_ctx: &MostRecentSpillContext,
-) -> PolarsResult<Vec<Vec<SpillFrame>>> {
-    let num_outputs = classifier.num_buckets() + 1;
-    let mut builders: Vec<DataFrameBuilder> = (0..num_outputs)
-        .map(|_| DataFrameBuilder::new(input_schema.clone()))
-        .collect();
-    let mut idxs_per_bucket: Vec<Vec<IdxSize>> = (0..num_outputs).map(|_| Vec::new()).collect();
-    let mut out: Vec<Vec<SpillFrame>> = (0..num_outputs).map(|_| Vec::new()).collect();
-
-    for frame in frames {
-        if frame.height() == 0 {
-            continue;
-        }
-        let mut df = frame.into_df().await;
-        df.rechunk_mut();
-        memory_manager().spill().await;
-
-        for idxs in idxs_per_bucket.iter_mut() {
-            idxs.clear();
-        }
-        {
-            let keys = key_series(&df, key)?;
-            classifier.gen_idxs_per_bucket(&keys, &mut idxs_per_bucket);
-        }
-
-        // If all rows land in one bucket the frame is stored as is.
-        if let Some(b) = idxs_per_bucket
-            .iter()
-            .position(|idxs| idxs.len() == df.height())
-        {
-            if maintain_order && !builders[b].is_empty() {
-                out[b].push(SpillFrame::new(builders[b].freeze_reset(), spill_ctx).await);
-            }
-            out[b].push(SpillFrame::new(df, spill_ctx).await);
-            continue;
-        }
-
-        for b in 0..num_outputs {
-            if idxs_per_bucket[b].is_empty() {
-                continue;
-            }
-            // Reserving up front avoids repeated reallocation while growing.
-            if builders[b].is_empty() {
-                builders[b].reserve(reserve_rows + idxs_per_bucket[b].len());
-            }
-            // SAFETY: the indices are row offsets within the rechunked frame.
-            unsafe {
-                builders[b].gather_extend(&df, &idxs_per_bucket[b], ShareStrategy::Never);
-            }
-            if builders[b].len() >= flush_rows {
-                out[b].push(SpillFrame::new(builders[b].freeze_reset(), spill_ctx).await);
-            }
-        }
-    }
-
-    for (b, builder) in builders.iter_mut().enumerate() {
-        if !builder.is_empty() {
-            out[b].push(SpillFrame::new(builder.freeze_reset(), spill_ctx).await);
-        }
-    }
-
-    Ok(out)
 }

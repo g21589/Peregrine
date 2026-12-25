@@ -1,52 +1,452 @@
-use polars_core::datatypes::CompatLevel;
+use polars_arrow::array::builder::ShareStrategy;
+use polars_arrow::array::{Array, BinaryViewArray, BooleanArray, PrimitiveArray, Utf8ViewArray};
+use polars_arrow::bitmap::Bitmap;
 use polars_core::frame::DataFrame;
+use polars_core::prelude::{Column, CompatLevel, DataType, IdxSize, PlSmallStr, Series};
+use polars_core::series::builder::SeriesBuilder;
 use polars_io::ipc::{IpcCompression, IpcStreamReader, IpcStreamWriter};
 use polars_io::{SerReader, SerWriter};
 use polars_utils::compression::ZstdLevel;
 
-/// A [`DataFrame`] as a compressed IPC stream in memory.
+pub use crate::codec::RowRef;
+use crate::codec::{CompressedBinary, CompressedPrimitive, compact, take_validity, validity_size};
+
+/// A [`DataFrame`] that is packed into less memory.
 ///
 /// Peregrine never writes intermediate data to disk. Where Polars spills a frame to a file,
 /// Peregrine keeps it here.
 pub struct CompressedFrame {
-    ipc: Box<[u8]>,
     height: usize,
+    columns: Vec<CompressedColumn>,
+    size: usize,
+}
+
+struct CompressedColumn {
+    name: PlSmallStr,
+    dtype: DataType,
+    values: Values,
+}
+
+enum Values {
+    Primitive(CompressedPrimitive),
+    /// The upper and lower halves of 128-bit integers.
+    Wide(CompressedPrimitive, CompressedPrimitive),
+    Boolean(Bitmap, Option<Bitmap>),
+    Binary(CompressedBinary),
+    /// For types that have no format of their own. Only the whole column can be read.
+    Ipc(Box<[u8]>),
+    /// As `Ipc`, but not compressed, so that rows can be read.
+    Raw(Series),
+}
+
+/// Calls the closure with the native type of a physical type that [`CompressedPrimitive`]
+/// supports.
+macro_rules! with_packable {
+    ($dtype:expr, $default:expr, | $_:tt $T:ident | $($body:tt)*) => {{
+        macro_rules! with {
+            ($_ $T:ident) => {{
+                $($body)*
+            }};
+        }
+        match $dtype {
+            DataType::Int8 => with!(i8),
+            DataType::Int16 => with!(i16),
+            DataType::Int32 => with!(i32),
+            DataType::Int64 => with!(i64),
+            DataType::UInt8 => with!(u8),
+            DataType::UInt16 => with!(u16),
+            DataType::UInt32 => with!(u32),
+            DataType::UInt64 => with!(u64),
+            DataType::Float32 => with!(f32),
+            DataType::Float64 => with!(f64),
+            _ => $default,
+        }
+    }};
 }
 
 impl CompressedFrame {
-    pub fn new(mut df: DataFrame) -> Self {
-        let height = df.height();
-        let mut buf = Vec::new();
-        let mut writer = IpcStreamWriter::new(&mut buf).with_compat_level(CompatLevel::newest());
-        let level = polars_config::config().ooc_spill_compression_level();
-        if level > 0 {
-            let level = ZstdLevel::try_new(level.try_into().unwrap()).unwrap();
-            writer = writer.with_compression(Some(IpcCompression::ZSTD(level)));
-        }
-        writer
-            .finish(&mut df)
-            .unwrap_or_else(|e| panic!("failed to compress spilled frame: {e}"));
+    pub fn new(df: &DataFrame) -> Self {
+        Self::compress(df, false)
+    }
+
+    /// Unlike a frame from [`new`](Self::new), this one can be used in [`CompressedChunks`].
+    /// Columns of nested types are not compressed.
+    pub fn new_indexable(df: &DataFrame) -> Self {
+        Self::compress(df, true)
+    }
+
+    fn compress(df: &DataFrame, indexable: bool) -> Self {
+        let compress = |column| CompressedColumn::new(column, indexable);
+        let columns: Vec<_> = df.columns().iter().map(compress).collect();
         Self {
-            ipc: buf.into_boxed_slice(),
-            height,
+            height: df.height(),
+            size: columns.iter().map(|column| column.values.size()).sum(),
+            columns,
         }
     }
 
     pub fn decompress(&self) -> DataFrame {
-        let df = IpcStreamReader::new(std::io::Cursor::new(&*self.ipc))
-            .finish()
-            .unwrap_or_else(|e| panic!("failed to decompress spilled frame: {e}"));
-        if df.width() == 0 {
-            // The IPC stream of a frame without columns has no height.
-            return DataFrame::empty_with_height(self.height);
-        }
-        df
+        let columns = self.columns.iter().map(|c| c.decompress()).collect();
+        // SAFETY: the columns are those of a frame of this height.
+        unsafe { DataFrame::new_unchecked(self.height, columns) }
+    }
+
+    pub fn decompress_column(&self, name: &str) -> Option<Column> {
+        let column = self.columns.iter().find(|column| column.name == name)?;
+        Some(column.decompress())
     }
 
     /// The number of bytes this takes up in memory.
     pub fn size(&self) -> usize {
-        self.ipc.len()
+        self.size
     }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+}
+
+/// Frames with the same columns that follow each other, of which any row can be read.
+pub struct CompressedChunks {
+    chunks: Vec<CompressedFrame>,
+    /// The number of the first row of every chunk, and the height.
+    offsets: Vec<usize>,
+    /// The chunk that the first of every `2^shift` rows is in.
+    chunk_of: Vec<u32>,
+    shift: u32,
+}
+
+impl CompressedChunks {
+    /// The frames must be from [`CompressedFrame::new_indexable`]. Panics if there is none.
+    pub fn new(chunks: Vec<CompressedFrame>) -> Self {
+        assert!(!chunks.is_empty());
+        let mut offsets = vec![0];
+        for chunk in &chunks {
+            offsets.push(offsets.last().unwrap() + chunk.height);
+        }
+        let height = *offsets.last().unwrap();
+        // About four entries for a chunk.
+        let shift = (height / (4 * chunks.len())).max(1).ilog2();
+        let mut chunk = 0;
+        let chunk_of = (0..height.div_ceil(1 << shift))
+            .map(|i| {
+                while offsets[chunk + 1] <= i << shift {
+                    chunk += 1;
+                }
+                chunk as u32
+            })
+            .collect();
+        Self {
+            chunks,
+            offsets,
+            chunk_of,
+            shift,
+        }
+    }
+
+    pub fn chunks(&self) -> &[CompressedFrame] {
+        &self.chunks
+    }
+
+    pub fn height(&self) -> usize {
+        *self.offsets.last().unwrap()
+    }
+
+    pub fn size(&self) -> usize {
+        self.chunks.iter().map(|chunk| chunk.size).sum()
+    }
+
+    /// Where a row is.
+    #[inline(always)]
+    fn find(&self, row: usize) -> RowRef {
+        let mut chunk = self.chunk_of[row >> self.shift] as usize;
+        while self.offsets[chunk + 1] <= row {
+            chunk += 1;
+        }
+        RowRef {
+            chunk: chunk as u32,
+            row: (row - self.offsets[chunk]) as u32,
+        }
+    }
+
+    /// Reads these columns of the given rows. Panics if a row is out of bounds or a column does
+    /// not exist.
+    pub fn take(&self, rows: &[IdxSize], names: &[PlSmallStr]) -> DataFrame {
+        #[allow(clippy::unnecessary_cast)]
+        let rows: Vec<RowRef> = rows.iter().map(|row| self.find(*row as usize)).collect();
+        let columns = names
+            .iter()
+            .map(|name| {
+                let first = self.chunks[0].columns.iter();
+                let i = first.clone().position(|c| c.name == *name).unwrap();
+                let chunks: Vec<_> = self.chunks.iter().map(|chunk| &chunk.columns[i]).collect();
+                // SAFETY: `find` checks the bounds.
+                unsafe { CompressedColumn::take(&chunks, &rows) }
+            })
+            .collect();
+        // SAFETY: the columns have a value for every row.
+        unsafe { DataFrame::new_unchecked(rows.len(), columns) }
+    }
+}
+
+/// All chunks of a column have the same type, and so the same kind of values.
+macro_rules! unwrap_chunks {
+    ($chunks:expr, $pattern:pat => $value:expr) => {
+        &$chunks
+            .iter()
+            .map(|chunk| match &chunk.values {
+                $pattern => $value,
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+}
+
+fn join_halves(
+    high: &PrimitiveArray<i64>,
+    low: &PrimitiveArray<u64>,
+) -> impl Iterator<Item = i128> {
+    let halves = high.values().iter().zip(low.values().iter());
+    halves.map(|(high, low)| ((*high as i128) << 64) | *low as i128)
+}
+
+impl CompressedColumn {
+    fn new(column: &Column, indexable: bool) -> Self {
+        Self {
+            name: column.name().clone(),
+            dtype: column.dtype().clone(),
+            values: Values::new(column, indexable),
+        }
+    }
+
+    /// # Safety
+    /// The array must have the physical type of this column.
+    unsafe fn to_column(&self, array: Box<dyn Array>) -> Column {
+        unsafe {
+            Series::from_chunks_and_dtype_unchecked(self.name.clone(), vec![array], &self.dtype)
+        }
+        .into()
+    }
+
+    /// # Safety
+    /// The array must be from [`CompressedBinary`] with the values of this column.
+    unsafe fn binary_array(&self, array: BinaryViewArray) -> Box<dyn Array> {
+        match self.dtype.to_physical() {
+            DataType::String => unsafe { array.to_utf8view_unchecked() }.boxed(),
+            _ => array.boxed(),
+        }
+    }
+
+    /// The array of 128-bit integers with these halves.
+    fn wide_array(&self, high: PrimitiveArray<i64>, low: PrimitiveArray<u64>) -> Box<dyn Array> {
+        let physical = self.dtype.to_physical();
+        let arrow_dtype = physical.to_arrow(CompatLevel::newest());
+        let values = join_halves(&high, &low);
+        let validity = high.validity().cloned();
+        if matches!(physical, DataType::UInt128) {
+            let values: Vec<u128> = values.map(|v| v as u128).collect();
+            PrimitiveArray::new(arrow_dtype, values.into(), validity).boxed()
+        } else {
+            let values: Vec<i128> = values.collect();
+            PrimitiveArray::new(arrow_dtype, values.into(), validity).boxed()
+        }
+    }
+
+    fn decompress(&self) -> Column {
+        let physical = self.dtype.to_physical();
+        let array: Box<dyn Array> = match &self.values {
+            Values::Raw(series) => return series.clone().into(),
+            Values::Ipc(ipc) => return from_ipc(ipc),
+            Values::Primitive(values) => {
+                with_packable!(&physical, unreachable!(), |$T| {
+                    let dtype = physical.to_arrow(CompatLevel::newest());
+                    values.decompress::<$T>(dtype).boxed()
+                })
+            },
+            Values::Wide(high, low) => self.wide_array(
+                high.decompress(DataType::Int64.to_arrow(CompatLevel::newest())),
+                low.decompress(DataType::UInt64.to_arrow(CompatLevel::newest())),
+            ),
+            Values::Boolean(values, validity) => {
+                let dtype = physical.to_arrow(CompatLevel::newest());
+                BooleanArray::new(dtype, values.clone(), validity.clone()).boxed()
+            },
+            Values::Binary(values) => unsafe { self.binary_array(values.decompress()) },
+        };
+        // SAFETY: the array has the physical type of the column.
+        unsafe { self.to_column(array) }
+    }
+
+    /// # Safety
+    /// The rows must be in-bounds.
+    unsafe fn take(chunks: &[&Self], rows: &[RowRef]) -> Column {
+        let this = chunks[0];
+        let physical = this.dtype.to_physical();
+        let array: Box<dyn Array> = match &this.values {
+            Values::Raw(_) => {
+                let chunks = unwrap_chunks!(chunks, Values::Raw(series) => series);
+                return take_raw(chunks, rows).into();
+            },
+            Values::Ipc(_) => panic!("cannot read rows of a frame that is not indexable"),
+            Values::Primitive(_) => {
+                let chunks = unwrap_chunks!(chunks, Values::Primitive(values) => values);
+                with_packable!(&physical, unreachable!(), |$T| {
+                    let dtype = physical.to_arrow(CompatLevel::newest());
+                    unsafe { CompressedPrimitive::take::<$T>(chunks, rows, dtype) }.boxed()
+                })
+            },
+            Values::Wide(..) => {
+                let high = unwrap_chunks!(chunks, Values::Wide(high, _) => high);
+                let low = unwrap_chunks!(chunks, Values::Wide(_, low) => low);
+                let [int, uint] = [DataType::Int64, DataType::UInt64]
+                    .map(|dtype| dtype.to_arrow(CompatLevel::newest()));
+                unsafe {
+                    this.wide_array(
+                        CompressedPrimitive::take(high, rows, int),
+                        CompressedPrimitive::take(low, rows, uint),
+                    )
+                }
+            },
+            Values::Boolean(..) => {
+                let values = unwrap_chunks!(chunks, Values::Boolean(values, _) => values);
+                let bits = rows.iter().map(|at| unsafe {
+                    values[at.chunk as usize].get_bit_unchecked(at.row as usize)
+                });
+                let chunks = unwrap_chunks!(chunks, Values::Boolean(_, validity) => validity);
+                let validity = unsafe { take_validity(chunks, rows, |v| v.as_ref()) };
+                let dtype = physical.to_arrow(CompatLevel::newest());
+                BooleanArray::new(dtype, bits.collect(), validity).boxed()
+            },
+            Values::Binary(_) => {
+                let chunks = unwrap_chunks!(chunks, Values::Binary(values) => values);
+                unsafe { this.binary_array(CompressedBinary::take(chunks, rows)) }
+            },
+        };
+        // SAFETY: the array has the physical type of the column.
+        unsafe { this.to_column(array) }
+    }
+}
+
+fn take_raw(chunks: &[&Series], rows: &[RowRef]) -> Series {
+    // Reads the rows of each chunk at once and then puts them in order.
+    let mut order: Vec<IdxSize> = (0..rows.len() as IdxSize).collect();
+    order.sort_by_key(|i| rows[*i as usize].chunk);
+    let mut builder = SeriesBuilder::new(chunks[0].dtype().clone());
+    builder.reserve(rows.len());
+    let mut position = vec![0 as IdxSize; rows.len()];
+    let mut idx = Vec::new();
+    let mut next = 0;
+    for order in order.chunk_by(|a, b| rows[*a as usize].chunk == rows[*b as usize].chunk) {
+        idx.clear();
+        for i in order {
+            idx.push(rows[*i as usize].row as IdxSize);
+            position[*i as usize] = next;
+            next += 1;
+        }
+        let chunk = chunks[rows[order[0] as usize].chunk as usize];
+        // SAFETY: the rows are in-bounds.
+        unsafe { builder.gather_extend(chunk, &idx, ShareStrategy::Always) };
+    }
+    let series = builder.freeze(chunks[0].name().clone());
+    // SAFETY: these are positions in the series.
+    unsafe { series.take_slice_unchecked(&position) }
+}
+
+impl Values {
+    fn new(column: &Column, indexable: bool) -> Self {
+        let series = column.as_materialized_series().rechunk();
+        let physical = series.to_physical_repr();
+        let array = &physical.chunks()[0];
+        match physical.dtype() {
+            DataType::String => {
+                let array: &Utf8ViewArray = array.as_any().downcast_ref().unwrap();
+                return Self::Binary(CompressedBinary::new(&array.to_binview()));
+            },
+            DataType::Binary => {
+                let array: &BinaryViewArray = array.as_any().downcast_ref().unwrap();
+                return Self::Binary(CompressedBinary::new(array));
+            },
+            DataType::Boolean => {
+                let array: &BooleanArray = array.as_any().downcast_ref().unwrap();
+                let validity = array.validity().filter(|v| v.unset_bits() > 0);
+                return Self::Boolean(compact(array.values()), validity.map(compact));
+            },
+            DataType::Int128 => {
+                let array: &PrimitiveArray<i128> = array.as_any().downcast_ref().unwrap();
+                return Self::wide(array, |v| v);
+            },
+            DataType::UInt128 => {
+                let array: &PrimitiveArray<u128> = array.as_any().downcast_ref().unwrap();
+                return Self::wide(array, |v| v as i128);
+            },
+            _ => {},
+        }
+        with_packable!(
+            physical.dtype(),
+            if indexable {
+                Self::Raw(series)
+            } else {
+                Self::Ipc(to_ipc(series.into()))
+            },
+            |$T| {
+                let array: &PrimitiveArray<$T> = array.as_any().downcast_ref().unwrap();
+                Self::Primitive(CompressedPrimitive::new(array))
+            }
+        )
+    }
+
+    fn wide<T: polars_arrow::types::NativeType>(
+        array: &PrimitiveArray<T>,
+        to_int: impl Fn(T) -> i128,
+    ) -> Self {
+        let validity = array.validity().cloned();
+        let high: Vec<i64> = array
+            .values_iter()
+            .map(|v| (to_int(*v) >> 64) as i64)
+            .collect();
+        let low: Vec<u64> = array.values_iter().map(|v| to_int(*v) as u64).collect();
+        let high = PrimitiveArray::from_vec(high).with_validity(validity.clone());
+        let low = PrimitiveArray::from_vec(low).with_validity(validity);
+        Self::Wide(
+            CompressedPrimitive::new(&high),
+            CompressedPrimitive::new(&low),
+        )
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Raw(series) => series.estimated_size(),
+            Self::Primitive(values) => values.size(),
+            Self::Wide(high, low) => high.size() + low.size(),
+            Self::Boolean(values, validity) => {
+                validity_size(Some(values)) + validity_size(validity.as_ref())
+            },
+            Self::Binary(values) => values.size(),
+            Self::Ipc(ipc) => ipc.len(),
+        }
+    }
+}
+
+fn to_ipc(column: Column) -> Box<[u8]> {
+    let mut df = column.into_frame();
+    let mut buf = Vec::new();
+    let mut writer = IpcStreamWriter::new(&mut buf).with_compat_level(CompatLevel::newest());
+    let level = polars_config::config().ooc_spill_compression_level();
+    if level > 0 {
+        let level = ZstdLevel::try_new(level.try_into().unwrap()).unwrap();
+        writer = writer.with_compression(Some(IpcCompression::ZSTD(level)));
+    }
+    writer
+        .finish(&mut df)
+        .unwrap_or_else(|e| panic!("failed to compress a column: {e}"));
+    buf.into_boxed_slice()
+}
+
+fn from_ipc(ipc: &[u8]) -> Column {
+    let df = IpcStreamReader::new(std::io::Cursor::new(ipc))
+        .finish()
+        .unwrap_or_else(|e| panic!("failed to decompress a column: {e}"));
+    df.into_columns().pop().unwrap()
 }
 
 #[cfg(test)]
@@ -55,19 +455,66 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn test_roundtrip() {
-        let n = 100_000;
-        let df = df!(
+    fn some_df() -> DataFrame {
+        let n = 20_000;
+        let mut df = df!(
             "i" => (0..n).map(|i| (i % 7 != 0).then_some(i % 100)).collect::<Vec<_>>(),
             "f" => (0..n).map(|i| if i % 5 == 0 { f64::NAN } else { -0.0 }).collect::<Vec<_>>(),
             "s" => (0..n).map(|i| format!("a string that is not inlined {}", i % 10)).collect::<Vec<_>>(),
+            "b" => (0..n).map(|i| (i % 3 != 0).then_some(i % 2 == 0)).collect::<Vec<_>>(),
         )
         .unwrap();
+        let ints = df.column("i").unwrap().clone();
+        let wide = ints.cast(&DataType::Int128).unwrap();
+        let wide = &(&wide * (1i64 << 62)) * 1000;
+        let list = |i| Series::new("".into(), vec![i % 50; i as usize % 3]);
+        let lists = Series::new("".into(), (0..n).map(list).collect::<Vec<_>>());
+        for (name, column) in [
+            ("wide", wide),
+            ("date", ints.cast(&DataType::Date).unwrap()),
+            ("list", lists.into()),
+            (
+                "null",
+                Column::full_null("".into(), n as usize, &DataType::Null),
+            ),
+        ] {
+            df.with_column(column.with_name(name.into())).unwrap();
+        }
+        df
+    }
 
-        let compressed = CompressedFrame::new(df.clone());
+    #[test]
+    fn test_roundtrip() {
+        let df = some_df();
+        let compressed = CompressedFrame::new(&df);
         assert!(compressed.size() * 4 < df.estimated_size(false));
         assert!(compressed.decompress().equals_missing(&df));
+        assert_eq!(compressed.decompress().schema(), df.schema());
+        let compressed = CompressedFrame::new_indexable(&df);
+        assert!(compressed.decompress().equals_missing(&df));
+    }
+
+    #[test]
+    fn test_take() {
+        let df = some_df();
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        for len in [0, 1, 7000, 0, 0, 12_000, 999, 0] {
+            chunks.push(CompressedFrame::new_indexable(&df.slice((start, len))));
+            start += len;
+        }
+        let chunks = CompressedChunks::new(chunks);
+        assert_eq!(chunks.height(), df.height());
+        let height = df.height() as IdxSize;
+        let rows: Vec<IdxSize> = (0..height).map(|i| i * 7919 % height).collect();
+        let names: Vec<_> = df.get_column_names_owned();
+        let expected = unsafe { df.take_slice_unchecked(&rows) };
+        let taken = chunks.take(&rows, &names);
+        assert!(taken.equals_missing(&expected));
+        assert_eq!(taken.schema(), df.schema());
+        assert_eq!(chunks.take(&rows[..5], &names[2..3]).shape(), (5, 1));
+        assert_eq!(chunks.take(&rows[..5], &[]).shape(), (5, 0));
+        assert_eq!(chunks.take(&[], &names).shape(), (0, names.len()));
     }
 
     #[test]
@@ -80,7 +527,7 @@ mod tests {
                 DataType::Int32,
             )])),
         ] {
-            let out = CompressedFrame::new(df.clone()).decompress();
+            let out = CompressedFrame::new(&df).decompress();
             assert_eq!(out.shape(), df.shape());
             assert_eq!(out.schema(), df.schema());
         }

@@ -5,10 +5,7 @@ use polars_arrow::array::builder::ShareStrategy;
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
-use polars_ooc::{
-    MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame, estimate_memory_usage,
-    memory_manager,
-};
+use polars_ooc::{MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame, memory_manager};
 use polars_utils::aliases::PlRandomState;
 use polars_utils::hashing::HashPartitioner;
 
@@ -186,9 +183,7 @@ impl SinkPartitions {
         drop(df);
 
         // The sizes above are averages, so check the real memory use too.
-        if estimate_memory_usage() > polars_config::config().ooc_memory_budget_bytes()
-            && !self.freezing_all.swap(true, Ordering::Relaxed)
-        {
+        if memory_manager().is_over_budget() && !self.freezing_all.swap(true, Ordering::Relaxed) {
             for buffer in &self.partitions {
                 buffer.lock().freeze(self.min_frame_bytes, &self.spill_ctx);
             }

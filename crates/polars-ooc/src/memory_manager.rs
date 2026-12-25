@@ -1,9 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use polars_async::ASYNC;
 use polars_async::executor::{self, JoinHandle, TaskPriority};
-use polars_config::config;
+use polars_config::{config, total_memory};
 use polars_utils::relaxed_cell::RelaxedCell;
 use polars_utils::total_ord::TotalOrd;
 use polars_utils::with_drop::WithDrop;
@@ -42,6 +42,9 @@ pub struct MemoryManager {
     spill_done: Notify,
     // Number of live `OocActivity` guards.
     activity: AtomicU64,
+    /// The number of running queries, and the memory in use when the first of them began.
+    queries: Mutex<usize>,
+    usage_before_queries: AtomicU64,
 }
 
 impl MemoryManager {
@@ -62,7 +65,38 @@ impl MemoryManager {
             reserved: AtomicU64::new(0),
             spill_done: Notify::new(),
             activity: AtomicU64::new(0),
+            queries: Mutex::new(0),
+            usage_before_queries: AtomicU64::new(0),
         }
+    }
+
+    /// Marks that a query runs until the guard is dropped. Memory that was in use before any
+    /// query ran, such as frames of the user, does not count towards the default budget:
+    /// spilling can't free it, and with it every query on a large frame would spill all it holds.
+    pub fn start_query(&self) -> QueryGuard {
+        let mut queries = self.queries.lock().unwrap();
+        if *queries == 0 {
+            self.usage_before_queries
+                .store(crate::estimate_memory_usage(), Ordering::Relaxed);
+        }
+        *queries += 1;
+        QueryGuard(())
+    }
+
+    /// The memory that may be in use before spilling.
+    fn budget(&self) -> u64 {
+        self.above_usage_before_queries(config().ooc_memory_budget_bytes())
+    }
+
+    fn above_usage_before_queries(&self, bytes: u64) -> u64 {
+        let config = config();
+        if config.ooc_memory_budget_is_set() {
+            return bytes;
+        }
+        let limit = (config.ooc_memory_budget_fraction() * total_memory() as f64) as u64;
+        bytes
+            .saturating_add(self.usage_before_queries.load(Ordering::Relaxed))
+            .min(limit)
     }
 
     /// The memory in use plus incoming memory.
@@ -76,7 +110,7 @@ impl MemoryManager {
     fn spill_deficit(&self) -> u64 {
         self.usage_with_incoming()
             .saturating_sub(self.est_spill_in_progress.load(Ordering::Relaxed))
-            .saturating_sub(config().ooc_memory_budget_bytes())
+            .saturating_sub(self.budget())
     }
 
     pub(crate) fn should_spill(&self) -> bool {
@@ -85,8 +119,8 @@ impl MemoryManager {
 
     /// Whether the memory in use is over the budget, also counting values that are being
     /// spilled, as they stay in memory until written.
-    fn is_over_budget(&self) -> bool {
-        self.usage_with_incoming() > config().ooc_memory_budget_bytes()
+    pub fn is_over_budget(&self) -> bool {
+        self.usage_with_incoming() > self.budget()
     }
 
     pub(crate) fn should_prefetch(&self) -> bool {
@@ -97,7 +131,8 @@ impl MemoryManager {
         let usage = crate::estimate_memory_usage();
         let likely_incoming = self.est_prefetch_in_progress.load(Ordering::Relaxed)
             + self.reserved.load(Ordering::Relaxed);
-        (usage + likely_incoming) < config().ooc_memory_prefetch_bytes()
+        let limit = self.above_usage_before_queries(config().ooc_memory_prefetch_bytes());
+        (usage + likely_incoming) < limit
     }
 
     #[cfg(test)]
@@ -187,8 +222,7 @@ impl MemoryManager {
         let old = self.reserved.fetch_add(bytes, Ordering::Relaxed);
         PEAK_RESERVED.fetch_max(old + bytes);
         let reservation = MemoryReservation { bytes };
-        while crate::estimate_memory_usage() + self.reserved.load(Ordering::Relaxed)
-            > config().ooc_memory_budget_bytes()
+        while crate::estimate_memory_usage() + self.reserved.load(Ordering::Relaxed) > self.budget()
         {
             if let Some((ctx, spillables)) = self.find_spillables().await {
                 let mut handles = Vec::with_capacity(spillables.len());
@@ -517,6 +551,20 @@ impl Drop for OocActivity {
     fn drop(&mut self) {
         let old = memory_manager().activity.fetch_sub(1, Ordering::Relaxed);
         debug_assert!(old > 0);
+    }
+}
+
+/// Marks a running query, see [`MemoryManager::start_query`].
+pub struct QueryGuard(());
+
+impl Drop for QueryGuard {
+    fn drop(&mut self) {
+        let mm = memory_manager();
+        let mut queries = mm.queries.lock().unwrap();
+        *queries -= 1;
+        if *queries == 0 {
+            mm.usage_before_queries.store(0, Ordering::Relaxed);
+        }
     }
 }
 

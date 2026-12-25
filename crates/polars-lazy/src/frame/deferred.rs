@@ -10,6 +10,7 @@ use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use polars_core::chunked_array::cast::CastOptions;
+use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::prelude::*;
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::expr_ir::ExprIR;
@@ -24,25 +25,21 @@ use crate::prelude::*;
 
 /// The flags to run an operation on deferred DataFrames with. The operation has to raise the same
 /// errors as on any other DataFrame (`EAGER`), but its plan is optimized as a lazy one.
-fn deferred_opt_flags(engine: Engine) -> OptFlags {
+///
+/// Set `sees_input_order` if the order in which rows with equal keys are returned depends on the
+/// order of the input, though the plan says that it does not matter.
+fn deferred_opt_flags(sees_input_order: bool) -> OptFlags {
     // Reordered joins return their rows in another order.
     let flags = (OptFlags::default() | OptFlags::EAGER) - OptFlags::JOIN_ORDER;
-    match engine {
-        // This engine keeps rows with equal keys in their order in most sorts, even if it was not
-        // asked to. So the order of the rows that are sorted matters, which these ignore.
-        Engine::InMemory => {
-            flags
-                - OptFlags::SORT_COLLAPSE
-                - OptFlags::CHECK_ORDER_OBSERVE
-                - OptFlags::SLICE_PUSHDOWN
-        },
-        // Here, `make_sorts_stable` has that effect.
-        _ => flags,
+    if sees_input_order {
+        flags - OptFlags::SORT_COLLAPSE - OptFlags::CHECK_ORDER_OBSERVE - OptFlags::SLICE_PUSHDOWN
+    } else {
+        flags
     }
 }
 
 pub(super) fn is_deferred(flags: OptFlags) -> bool {
-    flags.contains(deferred_opt_flags(Engine::InMemory))
+    flags.contains(deferred_opt_flags(true))
 }
 
 fn pin(sources: &ScanSources) -> Option<&Arc<Pin>> {
@@ -55,8 +52,7 @@ fn pin(sources: &ScanSources) -> Option<&Arc<Pin>> {
     }
 }
 
-/// Keeps rows with equal keys in their order if the streaming engine sorts them. It would return
-/// them in any order.
+/// Tells the optimizer that sorts keep rows with equal keys in their order.
 pub(super) fn make_sorts_stable(top: Node, flags: OptFlags, ir: &mut Arena<IR>) {
     if !flags.contains(OptFlags::CHECK_ORDER_OBSERVE) {
         return;
@@ -78,24 +74,41 @@ pub(super) fn engine_for(ldf: &LazyFrame) -> PolarsResult<Option<(Engine, OptFla
     }
     let plan = ldf.deferred_ir()?;
     let mut nodes = plan.lp_arena.iter(plan.lp_top);
-    let mut can_stream = nodes.all(|(_, node)| can_stream(node, &plan.expr_arena));
-
-    let is_sort = |(_, node): (Node, &IR)| matches!(node, IR::Sort { slice: None, .. });
-    if can_stream && plan.lp_arena.iter(plan.lp_top).any(is_sort) {
-        // Sorting all rows is slower in the streaming engine. This is not needed if the operation
-        // ignores the order or needs only some of the rows.
-        let ldf = ldf.clone();
-        let plan = ldf
-            .with_optimizations(deferred_opt_flags(Engine::Streaming))
-            .to_alp_optimized()?;
-        can_stream = !plan.lp_arena.iter(plan.lp_top).any(is_sort);
-    }
+    let can_stream = nodes.all(|(_, node)| can_stream(node, &plan));
+    let sees_input_order = !can_stream
+        || (plan.lp_arena.iter(plan.lp_top)).any(|(_, node)| !sorts_are_stable(node, &plan));
     let engine = if can_stream {
         Engine::Streaming
     } else {
         Engine::InMemory
     };
-    Ok(Some((engine, deferred_opt_flags(engine))))
+    Ok(Some((engine, deferred_opt_flags(sees_input_order))))
+}
+
+/// Whether it is known that all sorts of this node keep rows with equal keys in their order.
+fn sorts_are_stable(node: &IR, plan: &IRPlan) -> bool {
+    match node {
+        IR::Sort {
+            input,
+            by_column,
+            sort_options,
+            ..
+        } => {
+            let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
+            let dtypes: Option<Vec<_>> = by_column
+                .iter()
+                .map(|by| by.dtype(&schema, &plan.expr_arena).ok().cloned())
+                .collect();
+            let has_nulls = vec![true; by_column.len()];
+            dtypes.is_some_and(|dtypes| is_arg_sort_stable(&dtypes, &has_nulls, sort_options))
+        },
+        _ => {
+            let is_unstable_sort = |ae: &AExpr| matches!(ae, AExpr::SortBy { sort_options, .. } if !sort_options.maintain_order);
+            !node
+                .exprs()
+                .any(|e| has_aexpr(e.node(), &plan.expr_arena, is_unstable_sort))
+        },
+    }
 }
 
 fn is_pinned_file(plan: &DslPlan) -> bool {
@@ -230,14 +243,35 @@ impl LazyFrame {
 
     fn deferred_ir(&self) -> PolarsResult<IRPlan> {
         self.clone()
-            .with_optimizations(deferred_opt_flags(Engine::Streaming))
+            .with_optimizations(deferred_opt_flags(false))
             .to_alp()
     }
 }
 
+/// Whether an aggregation gives the same result however it splits up its rows.
+#[cfg(feature = "dynamic_group_by")]
+fn never_rounds(agg: &ExprIR, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
+    let selects_a_value = match exprs.get(agg.node()) {
+        AExpr::Len => true,
+        AExpr::Agg(
+            IRAggExpr::Min { input, .. }
+            | IRAggExpr::Max { input, .. }
+            | IRAggExpr::First(input)
+            | IRAggExpr::Last(input),
+        ) => matches!(exprs.get(*input), AExpr::Column(_)),
+        _ => false,
+    };
+    selects_a_value
+        || !has_aexpr(agg.node(), exprs, |ae| {
+            ae.to_dtype(&ToFieldContext::new(exprs, schema))
+                .map_or(true, |dtype| dtype.is_float())
+        })
+}
+
 /// Whether the streaming engine gives the same result as the in-memory engine, which runs
 /// operations on other DataFrames.
-fn can_stream(node: &IR, exprs: &Arena<AExpr>) -> bool {
+fn can_stream(node: &IR, plan: &IRPlan) -> bool {
+    let exprs = &plan.expr_arena;
     // A user function has to get whole columns, and to be called as often as before.
     let is_user_function = |ae: &AExpr| {
         matches!(
@@ -245,10 +279,19 @@ fn can_stream(node: &IR, exprs: &Arena<AExpr>) -> bool {
             AExpr::AnonymousFunction { .. } | AExpr::AnonymousAgg { .. }
         )
     };
-    if node
-        .exprs()
-        .any(|e| has_aexpr(e.node(), exprs, is_user_function))
-    {
+    // The streaming engine returns rows with equal keys in the same order as the in-memory engine
+    // if it knows the types of all keys and can use many threads.
+    let is_unstable_sort = |ae: &AExpr| {
+        matches!(
+            ae,
+            AExpr::SortBy { by, sort_options, .. } if by.len() > 1 && !sort_options.maintain_order
+        )
+    };
+    if node.exprs().any(|e| {
+        has_aexpr(e.node(), exprs, |ae| {
+            is_user_function(ae) || is_unstable_sort(ae)
+        })
+    }) {
         return false;
     }
     match node {
@@ -256,8 +299,34 @@ fn can_stream(node: &IR, exprs: &Arena<AExpr>) -> bool {
         // is an error in the in-memory engine.
         IR::Select { expr, .. } => expr.len() == 1 || expr.iter().all(|e| e.is_known_length(exprs)),
         IR::HStack { exprs: new, .. } => new.iter().all(|e| e.is_known_length(exprs)),
-        // The streaming engine does not check that the index is sorted.
-        IR::GroupBy { options, .. } => !options.is_dynamic(),
+        IR::Sort {
+            input,
+            by_column,
+            sort_options,
+            ..
+        } if !sorts_are_stable(node, plan) => {
+            let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
+            sort_options.multithreaded
+                && by_column.iter().all(|by| {
+                    by.dtype(&schema, exprs)
+                        .is_ok_and(|dtype| !dtype.to_storage().is_categorical() && !dtype.is_null())
+                })
+        },
+        // Overlapping windows can share the rounding errors of float sums, which then depend on
+        // how the rows are split.
+        #[cfg(feature = "dynamic_group_by")]
+        IR::GroupBy {
+            input,
+            keys,
+            aggs,
+            options,
+            ..
+        } if options.rolling.is_some() || options.dynamic.is_some() => {
+            let schema = plan.lp_arena.get(*input).schema(&plan.lp_arena);
+            let is_overlapping = options.dynamic.as_ref().is_none_or(|o| o.period > o.every);
+            keys.is_empty()
+                && (!is_overlapping || aggs.iter().all(|agg| never_rounds(agg, &schema, exprs)))
+        },
         // Other row order.
         #[cfg(feature = "pivot")]
         IR::MapFunction {
@@ -572,7 +641,7 @@ impl DerivedFrame {
         let run = |exprs: Vec<Expr>| {
             LazyFrame::from(self.plan.clone())
                 .select(exprs)
-                .with_optimizations(deferred_opt_flags(Engine::Streaming))
+                .with_optimizations(deferred_opt_flags(false))
                 .collect()
         };
         let mut contents = self.contents.lock().unwrap();

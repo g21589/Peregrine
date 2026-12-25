@@ -864,6 +864,23 @@ pub fn arg_sort(columns: &[Column], sort_options: SortMultipleOptions) -> Polars
     }
 }
 
+/// Whether [`arg_sort`] keeps rows with equal values in order. Otherwise, it sorts them with
+/// Rayon's unstable sort. Without a limit in the options only, which must be expanded.
+///
+/// `has_nulls` can be `true` if it is not known, but the result can then be `false` for a sort
+/// that keeps the order.
+pub fn is_arg_sort_stable(
+    dtypes: &[DataType],
+    has_nulls: &[bool],
+    options: &SortMultipleOptions,
+) -> bool {
+    dtypes.len() == 1
+        || options.maintain_order
+        || options.nulls_last.iter().all(|&x| x)
+        || dtypes.iter().any(|dtype| dtype.is_nested())
+        || super::row_encode::is_sort_layout_packed(dtypes, has_nulls, options)
+}
+
 /// This is a perfect sort particularly useful for an arg_sort of an arg_sort
 /// The second arg_sort sorts indices from `0` to `len` so can be just assigned to the
 /// new index location.
