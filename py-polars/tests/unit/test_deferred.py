@@ -1224,6 +1224,12 @@ def test_lazy_plans_of_results(
     assert is_deferred(result)
 
 
+def test_error_shows_the_plan(path: Path) -> None:
+    lf = pl.read_parquet(path).lazy().select(pl.col("nope"))
+    with pytest.raises(ColumnNotFoundError, match="Resolved plan until failure"):
+        lf.collect()
+
+
 ONE = pl.Series("one", [1])
 TWO = pl.Series("two", [1, 2])
 

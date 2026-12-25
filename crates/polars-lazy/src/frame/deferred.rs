@@ -551,7 +551,10 @@ impl LazyFrame {
         {
             return Ok(None);
         }
-        let plan = self.deferred_ir()?;
+        let Ok(plan) = self.deferred_ir() else {
+            // A single pass raises the error, which shows the plan.
+            return Ok(None);
+        };
         let IR::Select { expr, .. } = plan.lp_arena.get(plan.lp_top) else {
             return Ok(None);
         };
