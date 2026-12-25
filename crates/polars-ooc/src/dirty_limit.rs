@@ -48,6 +48,20 @@ mod jemalloc {
         purge.try_into().unwrap_or(usize::MAX)
     }
 
+    /// Returns all unused memory to the system, rather than after some seconds.
+    pub fn release_unused_memory() {
+        // The name of all arenas is `MALLCTL_ARENAS_ALL`. If this fails, pages are returned later.
+        unsafe {
+            jemalloc_sys::mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+    }
+
     /// Called from the allocator, so it must not allocate or read the config.
     pub(crate) fn install() {
         if INSTALLED.swap(true, Ordering::Relaxed) {
@@ -73,6 +87,20 @@ mod jemalloc {
     not(target_os = "emscripten"),
 ))]
 pub(crate) use jemalloc::install;
+#[cfg(all(
+    feature = "fast_alloc",
+    target_family = "unix",
+    not(target_os = "emscripten"),
+))]
+pub use jemalloc::release_unused_memory;
+
+/// Other allocators return unused memory on their own.
+#[cfg(not(all(
+    feature = "fast_alloc",
+    target_family = "unix",
+    not(target_os = "emscripten"),
+)))]
+pub fn release_unused_memory() {}
 
 #[cfg(not(all(
     feature = "fast_alloc",

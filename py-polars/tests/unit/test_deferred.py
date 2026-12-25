@@ -18,6 +18,7 @@ from polars.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
+    PolarsError,
     ShapeError,
 )
 from polars.testing import assert_frame_equal, assert_series_equal
@@ -301,6 +302,14 @@ def assert_same(actual: Any, expected: Any) -> None:
                 df.clear(),
             ]
         ),
+        # These run at once, and keep a compressed result.
+        lambda df: df.filter(pl.col("c").str.contains("1") | pl.col("b").is_in([2, 5])),
+        lambda df: (
+            df.filter(pl.col("a") % 3 > 0)
+            .with_columns(x=pl.col("a").shift(1), b=pl.col("b").rank().cast(pl.Int64))
+            .rename({"x": "a", "a": "x"})
+            .with_columns(y=pl.col("c").str.slice(2), d=pl.col("d").round(1))
+        ),
     ],
 )
 def test_same_results(
@@ -383,10 +392,32 @@ def test_operations_that_can_fail_run_at_once(path: Path) -> None:
         pl.col("time").dt.year() == 2021,
         pl.col("time").is_between(datetime(2020, 1, 1), datetime(2021, 1, 1)),
         pl.col("duration") > timedelta(hours=1),
+        pl.col("a").is_in([1, 5]),
+        pl.col("s").is_in(["x", "z"]),
+        pl.col("s").is_in(["x", None], nulls_equal=True),
+        ~pl.col("date").is_in([date(2020, 1, 1)]),
+        pl.col("s").str.contains("^[x-z]$"),
+        pl.col("s").str.contains("[", literal=True),
+        pl.col("f").is_nan() | pl.col("f").is_finite(),
+        pl.col("f").round(1).fill_null(1.0) == 1.0,
     ],
 )
-def test_common_filters_are_deferred(tmp_path: Path, predicate: pl.Expr) -> None:
-    df = pl.DataFrame(
+def test_common_filters_are_deferred(
+    tmp_path: Path, predicate: pl.Expr, dtypes: pl.DataFrame
+) -> None:
+    df = dtypes
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path)
+    filtered = pl.read_parquet(path).filter(predicate)
+    assert filtered._deferred is not None
+    # It has not run yet.
+    assert filtered._deferred._height is None
+    assert_frame_equal(filtered, df.filter(predicate))
+
+
+@pytest.fixture
+def dtypes() -> pl.DataFrame:
+    return pl.DataFrame(
         {
             "a": pl.Series([1, 2, None], dtype=pl.Int8),
             "f": [1.0, None, float("nan")],
@@ -397,11 +428,59 @@ def test_common_filters_are_deferred(tmp_path: Path, predicate: pl.Expr) -> None
             "duration": [timedelta(hours=1), None, timedelta(hours=2)],
         }
     )
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("a").fill_null(0),
+        pl.col("s").fill_null("none"),
+        pl.col("time").fill_null(datetime(1970, 1, 1)),
+        pl.col("a").abs(),
+        pl.col("f").round(2),
+        (pl.col("f") / 3).ceil() + (pl.col("f") / 3).floor(),
+        pl.col("s").str.replace("x", "$0$0"),
+        pl.col("s").str.replace_all("X|x", "", literal=False),
+        pl.col("s").str.strip_chars(),
+        pl.col("s").str.strip_suffix("x"),
+        pl.col("s").str.slice(-1),
+        pl.col("s").str.slice(0, 1) + pl.col("s").str.head(1),
+        pl.concat_str("s", "s", separator="-", ignore_nulls=True),
+        pl.when(pl.col("s").str.contains("x")).then(1).otherwise("a"),
+    ],
+)
+def test_common_columns_are_deferred(
+    tmp_path: Path, expr: pl.Expr, dtypes: pl.DataFrame
+) -> None:
     path = tmp_path / "data.parquet"
-    df.write_parquet(path)
-    filtered = pl.read_parquet(path).filter(predicate)
-    assert is_deferred(filtered)
-    assert_frame_equal(filtered, df.filter(predicate))
+    dtypes.write_parquet(path)
+    actual = pl.read_parquet(path).with_columns(x=expr)
+    assert actual._deferred is not None
+    assert actual._deferred._computed_columns == ["x"]
+    assert_frame_equal(actual, dtypes.with_columns(x=expr))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("s").str.contains("["),
+        pl.col("s").str.replace("[", ""),
+        pl.col("s").str.slice(0, -1),
+        pl.col("s").str.to_integer(),
+        pl.col("time").dt.truncate("x"),
+        pl.col("a") + pl.Series([1, 2, 3, 4]),
+    ],
+)
+def test_expressions_that_fail_are_not_deferred(
+    tmp_path: Path, expr: pl.Expr, dtypes: pl.DataFrame
+) -> None:
+    path = tmp_path / "data.parquet"
+    dtypes.write_parquet(path)
+    with pytest.raises(PolarsError) as expected:
+        dtypes.with_columns(x=expr)
+    with pytest.raises(PolarsError) as actual:
+        pl.read_parquet(path).with_columns(x=expr)
+    assert str(actual.value) == str(expected.value)
 
 
 def test_unsupported_operations_fail_at_once(tmp_path: Path) -> None:
@@ -501,6 +580,91 @@ def test_many_slices(
         deferred.iter_slices(7), expected.iter_slices(7), strict=True
     ):
         assert_frame_equal(actual, part)
+
+
+@pytest.mark.parametrize("read", [pl.read_parquet, pl.read_csv])
+def test_large_results_stay_compressed(
+    tmp_path: Path, df: pl.DataFrame, read: Callable[..., pl.DataFrame]
+) -> None:
+    path = tmp_path / "data"
+    if read is pl.read_csv:
+        df.write_csv(path)
+    else:
+        df.write_parquet(path)
+    actual = read(path)
+    expected = df
+
+    steps: list[Callable[[pl.DataFrame], pl.DataFrame]] = [
+        lambda df: df.head(900),
+        lambda df: df.filter(pl.col("b").is_in([1, 2, 3, 4, 5])),
+        lambda df: df.with_columns(
+            pl.col("a").cast(pl.Int32), x=pl.col("d").cum_sum(), y=pl.col("b").rank()
+        ),
+        lambda df: df.with_columns(b="a", a="b", x="y", z=pl.col("x").shift(1)),
+        lambda df: df.with_columns(y=pl.col("z") + pl.col("a").max()),
+        lambda df: df.filter(pl.col("z") > 5),
+        lambda df: df.with_columns(pl.col("c").str.replace("text", "x"), v=pl.lit(1)),
+        lambda df: df.drop("a").with_row_index("a"),
+        lambda df: df.with_columns(w=pl.col("b").sum().over("c", "a")),
+        lambda df: df.unique("b", keep="first", maintain_order=True),
+        lambda df: df.slice(5),
+        lambda df: df.group_by("b", maintain_order=True).agg(pl.all().last()),
+    ]
+    for step in steps:
+        actual = step(actual)
+        expected = step(expected)
+        assert is_deferred(actual)
+        assert actual.shape == expected.shape
+        assert actual.schema == expected.schema
+        assert str(actual) == str(expected)
+        assert actual["b"].equals(expected["b"])
+        assert_frame_equal(actual.select("c", "b"), expected.select("c", "b"))
+        # Displaying it and using some columns did not read all of them into memory.
+        assert actual._deferred is not None
+        assert actual._deferred._contents is None
+        assert_frame_equal(actual.select(pl.all()), expected)
+    assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize("n_rows", [0, 1, N])
+def test_kept_results_have_the_types_that_were_computed(
+    path: Path, df: pl.DataFrame, n_rows: int, plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+
+    def compute(df: pl.DataFrame) -> pl.DataFrame:
+        # Polars plans a column of integers, but computes floats.
+        weighted = pl.col("a").rolling_sum(3, weights=[0.25, 0.5, 0.25])
+        df = df.filter(pl.col("a") < n_rows).with_columns(x=weighted)
+        return df.with_columns(y=pl.col("x").shift(1), z=pl.col("c").reverse())
+
+    actual, expected = compute(pl.read_parquet(path)), compute(df)
+    assert is_deferred(actual)
+    assert actual.schema == expected.schema
+    assert_frame_equal(actual.select(pl.all()), expected)
+    assert_frame_equal(actual.unpivot(index="a"), expected.unpivot(index="a"))
+
+
+def test_results_that_are_cheap_to_compute_are_not_kept(
+    path: Path, df: pl.DataFrame
+) -> None:
+    def is_kept(condition: pl.Expr, **computed: pl.Expr) -> bool:
+        actual = pl.read_parquet(path).filter(condition).with_columns(**computed)
+        expected = df.filter(condition).with_columns(**computed)
+        for _ in range(3):
+            assert actual.select(pl.sum("a")).equals(expected.select(pl.sum("a")))
+            assert actual.group_by("b").len().height == expected["b"].n_unique()
+        deferred = actual._deferred
+        assert deferred is not None
+        plan = deferred._plan.explain()
+        assert_frame_equal(actual, expected)
+        return "Parquet" not in plan
+
+    most, few = pl.col("a") > 100, pl.col("a") > 900
+    assert not is_kept(most)
+    assert not is_kept(most, x=pl.col("a") * pl.col("d"))
+    assert is_kept(few)
+    assert is_kept(most, x=pl.col("c").str.to_uppercase())
 
 
 def test_compressed_results(tmp_path: Path) -> None:

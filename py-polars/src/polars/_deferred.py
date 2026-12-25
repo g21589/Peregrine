@@ -7,16 +7,19 @@ been read at once:
 
 * The files are pinned: they keep their contents if they are deleted or overwritten
   later.
-* Only operations that cannot fail are deferred. All others run at once.
+* Only operations that cannot fail are deferred. All others run at once, and their
+  results are kept compressed if they are large.
 * From the second time on that a deferred result is used, the columns that are needed
-  are computed and kept in memory. The columns of files are kept once reading them
-  again has cost as much as reading the files.
+  are computed and kept, unless computing them again takes hardly longer than reading
+  them. The columns of files are kept once reading them again has cost as much as
+  reading the files.
 * Anything that needs the contents themselves reads them into memory.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from threading import RLock
 from typing import TYPE_CHECKING
 
@@ -85,6 +88,7 @@ class Deferred:
         self._schema: Schema | None = None
         self._contents: PyDataFrame | None = None
         self._is_used = False
+        self._is_cheap: bool | None = None
         self._n_slices = 0
         self._lock = RLock()
 
@@ -111,6 +115,8 @@ class Deferred:
             if self._contents is None:
                 if self._computed_columns:
                     self._store_computed_columns()
+                if self._contents is not None:
+                    return self._contents
                 if self._computed_columns is None:
                     self._contents = run(self._plan)._df
                 else:
@@ -120,9 +126,29 @@ class Deferred:
             return self._contents
 
     def _store_computed_columns(self) -> None:
-        computed = run(self._plan.select(self._computed_columns))
-        self._plan = wrap_ldf(self._plan._ldf.with_computed_columns(computed._df))
+        assert self._computed_columns is not None
+        try:
+            ldf = self._plan._ldf.store_computed_columns(self._computed_columns)
+        except PolarsError:
+            # Raises the usual error.
+            self._contents = _run_for_error(self._plan)._df
+        else:
+            self._plan = wrap_ldf(ldf)
         self._computed_columns = []
+
+    def is_cheap(self) -> bool:
+        """
+        Return whether running the plan takes hardly longer than reading its result.
+
+        Then storing the result would only take memory. Rows that are filtered out have
+        to be read too, so most of them have to be kept.
+        """
+        if self._is_cheap is None:
+            source_height = self._plan._ldf.height_if_cheap()
+            self._is_cheap = (
+                source_height is not None and 2 * self.height >= source_height
+            )
+        return self._is_cheap
 
     def _derive(self) -> None:
         """Let the columns of the result be computed once, when they are needed."""
@@ -142,9 +168,12 @@ class Deferred:
                 return wrap_ldf(self._contents.lazy())
             if self._is_used:
                 if self._computed_columns is None:
-                    self._derive()
+                    if not self.is_cheap():
+                        self._derive()
                 elif self._computed_columns:
                     self._store_computed_columns()
+                    if self._contents is not None:
+                        return wrap_ldf(self._contents.lazy())
             self._is_used = True
             return self._plan
 
@@ -197,7 +226,11 @@ class Deferred:
                     or length > MAX_SLICE_ROWS
                 ):
                     plan = self.plan()
-        return run(plan.slice(offset, length))
+        n_rows = self.height if length is None else length
+        plan = plan.slice(offset, length)
+        if n_rows * _row_width(self.schema) < min_size():
+            return run(plan)
+        return run_and_keep(plan)
 
     def column(self, name: str) -> Series:
         if name not in self.schema:
@@ -225,7 +258,9 @@ class Deferred:
         its height. Returns `None` if the contents have to be read to display them.
         """
         n = n_rows // 2 + 1
-        if self._computed_columns is None or n_rows < 0 or self.height <= 2 * n:
+        if n_rows < 0 or self.height <= 2 * n or self._contents is not None:
+            return None
+        if self._computed_columns is None and self._size() < min_size():
             return None
         return self.slice(0, n).vstack(self.tail(n))
 
@@ -275,11 +310,38 @@ def run(plan: LazyFrame) -> DataFrame:
             plan, optimizations=QueryOptFlags._eager(), background=False
         )
     except PolarsError:
-        pass
-    # Raise the error of the engine for DataFrames in memory, running one operation at a
-    # time. The words can differ otherwise.
+        return _run_for_error(plan)
+
+
+def _run_for_error(plan: LazyFrame) -> DataFrame:
+    """
+    Raise the error of the engine for DataFrames in memory.
+
+    This runs one operation at a time. The words can differ otherwise.
+    """
+    from polars.lazyframe.engine_config import _eager_engine
+    from polars.lazyframe.opt_flags import QueryOptFlags
+
     flags = QueryOptFlags.none(projection_pushdown=True)
-    return engine.collect(plan, optimizations=flags, background=False)
+    return _eager_engine().collect(plan, optimizations=flags, background=False)
+
+
+def run_and_keep(plan: LazyFrame) -> DataFrame:
+    """Run an eager operation, and keep its result compressed if it is large."""
+    try:
+        return _collect_compressed(plan, min_size())
+    except PolarsError:
+        return _run_for_error(plan)
+
+
+def _collect_compressed(plan: LazyFrame, min_bytes: float) -> DataFrame:
+    contents, compressed = plan._ldf.collect_compressed(
+        int(min(min_bytes, sys.maxsize))
+    )
+    if contents is not None:
+        return wrap_df(contents)
+    ldf, height = compressed
+    return frame(Deferred(wrap_ldf(ldf), height, []))
 
 
 def collect(plan: LazyFrame) -> DataFrame | None:
@@ -291,16 +353,23 @@ def collect(plan: LazyFrame) -> DataFrame | None:
     if (deferral := plan._ldf.deferral()) is None:
         return None
     height, can_defer, computed_columns = deferral
+    if not can_defer and computed_columns is None:
+        if (with_stored_input := plan._ldf.with_stored_input()) is not None:
+            plan = wrap_ldf(with_stored_input)
+            # A small input is in memory now.
+            return run(plan) if (df := collect(plan)) is None else df
     deferred = Deferred(plan, height, computed_columns)
     if can_defer:
         return frame(deferred)
     if computed_columns:
         # Compute what changes and leave the other columns where they are.
         deferred._store_computed_columns()
+        if deferred._contents is not None:
+            return wrap_df(deferred._contents)
         if (deferral := deferred._plan._ldf.deferral()) is not None:
             deferred._height = deferral[0]
             return frame(deferred)
-    return run(deferred._plan)
+    return run_and_keep(deferred._plan)
 
 
 def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | None:
@@ -335,7 +404,7 @@ def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | No
         return None
     height, can_defer, _ = deferral
     if not can_defer:
-        df = run(plan)
+        df = run_and_keep(plan)
         return df.rechunk() if rechunk else df
     return frame(
         Deferred(
@@ -440,16 +509,13 @@ def _read_compressed(plan: LazyFrame) -> DataFrame | None:
             return None
         if _small_files_size >= min_bytes:
             min_bytes = min(min_bytes, MIN_SMALL_SIZE)
-        contents, compressed = plan._ldf.collect_compressed(int(min_bytes))
+        df = _collect_compressed(plan, min_bytes)
     except Exception:
         # Reading the files again raises the right error.
         return None
-    if contents is not None:
-        df = wrap_df(contents)
+    if df._deferred is None:
         _small_files_size += df.estimated_size()
-        return df
-    ldf, height = compressed
-    return frame(Deferred(wrap_ldf(ldf), height, []))
+    return df
 
 
 def _row_width(schema: Schema) -> float:
