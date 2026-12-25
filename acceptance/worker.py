@@ -37,8 +37,9 @@ class _Discard(io.RawIOBase):
 def main(module: str, name: str, data: str, save: str) -> None:
     pl = importlib.import_module(module)
     from acceptance.queries import QUERIES
+    from acceptance.tpch import TPCH_QUERIES
 
-    q = QUERIES[name]
+    q = (QUERIES | TPCH_QUERIES)[name]
     # Start the thread pool, so that it counts as import cost and not as query cost.
     pl.DataFrame({"a": [1, 2]}).lazy().select(pl.col("a").sum()).collect()
     gc.collect()

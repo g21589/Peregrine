@@ -41,6 +41,17 @@ Memory, speed and output. `peregrine` is the module to import from the candidate
 The default of 20 million rows needs about 8 GB of free RAM. Use `--rows` for a smaller
 run, and name queries to run only those.
 
+The 22 queries of the TPC-H benchmark stand in for programs that join many tables. They run on
+data from [tpchgen-cli](https://pypi.org/project/tpchgen-cli/), here with 12 million order lines.
+Polars needs more than 15 GB of RAM for two of them:
+
+```sh
+.venv/bin/tpchgen-cli parquet -s 2 --output-dir .acceptance/tpch-2
+.venv/bin/python -m acceptance bench --candidate-python path/to/python --tpch .acceptance/tpch-2
+```
+
+They are written from scratch for this comparison, so these are no official TPC-H results.
+
 The Polars unit tests need its development requirements in both environments, from
 `py-polars/requirements-dev.txt` at the tag `py-2.2.0`. They also install
 `polars-runtime-64`, which Polars prefers over the default 32-bit runtime. Remove it, and

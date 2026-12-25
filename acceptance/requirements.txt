@@ -2,3 +2,4 @@ numpy
 polars==2.2.0
 pyarrow
 pytest
+tpchgen-cli==4.0.0

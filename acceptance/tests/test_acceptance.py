@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from acceptance import bench, upstream
 from acceptance.digest import digest
 from acceptance.queries import QUERIES
+from acceptance.tpch import TPCH_QUERIES
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = bench.Target(sys.executable, "polars")
@@ -95,6 +97,20 @@ def data(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def test_polars_matches_itself(name: str, data: Path) -> None:
     (outcome,) = bench.bench(BASELINE, BASELINE, [QUERIES[name]], data, repeats=1)
     assert outcome.output in {"identical", "float noise"}
+
+
+@pytest.fixture(scope="module")
+def tpch_data(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    out = tmp_path_factory.mktemp("tpch")
+    generator = Path(sys.executable).parent / "tpchgen-cli"
+    subprocess.run([generator, "parquet", "-s", "0.01", "--output-dir", out], check=True)
+    return out
+
+
+@pytest.mark.parametrize("name", TPCH_QUERIES)
+def test_polars_matches_itself_in_tpch(name: str, tpch_data: Path) -> None:
+    (outcome,) = bench.bench(BASELINE, BASELINE, [TPCH_QUERIES[name]], tpch_data, repeats=1)
+    assert outcome.output == "identical"
 
 
 @pytest.mark.parametrize(

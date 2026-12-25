@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from acceptance import POLARS_VERSION
-from acceptance.queries import QUERIES, Query
+from acceptance.queries import Query
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -117,12 +117,15 @@ def ensure_data(target: Target, rows: int, cache: Path) -> Path:
     if not (data / "fact.arrow").exists():
         cmd = [target.python, "-m", "acceptance.datagen", str(rows), str(data)]
         subprocess.run(cmd, env=_env(), check=True)
-    # Warm the page cache, so no run pays for the disk.
+    return data
+
+
+def _warm_page_cache(data: Path) -> None:
+    """Read all files, so that no run pays for the disk."""
     for path in data.rglob("*"):
         if path.is_file():
             with path.open("rb") as file, open(os.devnull, "wb") as devnull:
                 shutil.copyfileobj(file, devnull, 1 << 20)
-    return data
 
 
 def _close_enough(baseline: Target, candidate: Target, query: Query, data: Path) -> bool:
@@ -244,14 +247,12 @@ def row(o: Outcome) -> str:
 def run(
     baseline: Target,
     candidate: Target,
-    names: list[str],
-    rows: int,
+    queries: list[Query],
+    data: Path,
     repeats: int,
-    cache: Path,
     out: Path | None,
 ) -> bool:
-    data = ensure_data(baseline, rows, cache)
-    queries = [QUERIES[name] for name in names] if names else list(QUERIES.values())
+    _warm_page_cache(data)
     print(HEADER)
     outcomes = []
     for outcome in bench(baseline, candidate, queries, data, repeats):
@@ -259,6 +260,10 @@ def run(
         outcomes.append(outcome)
     print(f"\n{FOOTNOTE}")
     if out:
-        report = {"rows": rows, "repeats": repeats, "outcomes": [asdict(o) for o in outcomes]}
+        report = {
+            "data": data.name,
+            "repeats": repeats,
+            "outcomes": [asdict(o) for o in outcomes],
+        }
         out.write_text(json.dumps(report, indent=2) + "\n")
     return not any(o.failures for o in outcomes)

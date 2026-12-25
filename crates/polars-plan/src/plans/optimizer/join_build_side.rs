@@ -2,13 +2,15 @@
 
 use std::sync::Arc;
 
-use polars_core::prelude::Schema;
-use polars_defs::join::JoinBuildSide;
+use polars_core::prelude::{PolarsResult, Schema, SortMultipleOptions};
+use polars_defs::join::{JoinBuildSide, JoinType};
 use polars_utils::arena::{Arena, Node};
 
+use crate::plans::schema::det_join_schema;
 use crate::plans::stats::{StatsCache, node_stats_with_cache};
-use crate::plans::{AExpr, IR, NodeStats};
+use crate::plans::{AExpr, ExprIR, FunctionIR, IR, JoinTypeOptionsIR, NodeStats};
 use crate::prelude::MaintainOrderJoin;
+use crate::unique_column_name;
 
 /// A side has to be this many times smaller to be picked as the build side.
 pub(super) const LOPSIDED_FACTOR: f64 = 8.0;
@@ -66,6 +68,111 @@ pub(super) fn set_join_build_sides(
             None => {},
         }
     }
+}
+
+/// Rewrite joins that keep the order of an input which is much smaller than the other one.
+///
+/// A join can only keep the order of the side that probes, so it would hold the large input in
+/// its table. Instead, let the small one be the table, and sort the result by its rows.
+pub(super) fn sort_joins_of_small_inputs(
+    root: Node,
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &mut Arena<AExpr>,
+) -> PolarsResult<()> {
+    let mut stats = StatsCache::default();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let ir = ir_arena.get(node);
+        ir.copy_inputs(&mut stack);
+        let IR::Join {
+            input_left,
+            input_right,
+            schema,
+            options,
+        } = ir
+        else {
+            continue;
+        };
+        let args = &options.args;
+        let keeps_left = match (&args.how, args.maintain_order) {
+            (
+                JoinType::Inner | JoinType::Left,
+                MaintainOrderJoin::Left | MaintainOrderJoin::LeftRight,
+            ) => true,
+            (
+                JoinType::Inner | JoinType::Right,
+                MaintainOrderJoin::Right | MaintainOrderJoin::RightLeft,
+            ) => false,
+            _ => continue,
+        };
+        if args.build_side.is_some()
+            || args.slice.is_some()
+            || args.validation.needs_checks()
+            || !matches!(
+                options.options,
+                JoinTypeOptionsIR::Equi {
+                    fused_predicate: None,
+                    ..
+                }
+            )
+        {
+            continue;
+        }
+        let (left, right) = (*input_left, *input_right);
+        let smaller = if keeps_left {
+            JoinBuildSide::PreferLeft
+        } else {
+            JoinBuildSide::PreferRight
+        };
+        let (schema, mut options) = (schema.clone(), options.clone());
+        if build_side(left, right, true, ir_arena, expr_arena, &mut stats) != Some(smaller) {
+            continue;
+        }
+
+        let row = unique_column_name();
+        let mut inputs = [left, right];
+        let small = &mut inputs[usize::from(!keeps_left)];
+        *small = ir_arena.add(IR::MapFunction {
+            input: *small,
+            function: FunctionIR::RowIndex {
+                name: row.clone(),
+                offset: None,
+                schema: Default::default(),
+            },
+        });
+        // Rows of the large input that match the same row stay in order too.
+        Arc::make_mut(&mut options).args.maintain_order = if keeps_left {
+            MaintainOrderJoin::Right
+        } else {
+            MaintainOrderJoin::Left
+        };
+        let [input_left, input_right] = inputs;
+        let join = IR::Join {
+            input_left,
+            input_right,
+            schema: det_join_schema(
+                &ir_arena.get(input_left).schema(ir_arena),
+                &ir_arena.get(input_right).schema(ir_arena),
+                &options,
+            )?,
+            options,
+        };
+        let sort = IR::Sort {
+            input: ir_arena.add(join),
+            by_column: vec![ExprIR::from_column_name(row, expr_arena)],
+            slice: None,
+            sort_options: SortMultipleOptions::default().with_maintain_order(true),
+        };
+        let input = ir_arena.add(sort);
+        ir_arena.replace(
+            node,
+            IR::SimpleProjection {
+                input,
+                columns: schema,
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Store the estimated rows of both inputs of a join without a build side, which
