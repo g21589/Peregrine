@@ -506,6 +506,10 @@ def test_parts(
 
     as_dict = pl.read_parquet(path).partition_by("b", "c", as_dict=True)
     assert list(as_dict) == list(df.partition_by("b", "c", as_dict=True))
+    with pytest.raises(ValueError, match="cannot use `partition_by`"):
+        pl.read_parquet(path).partition_by(
+            "b", maintain_order=False, include_key=False, as_dict=True
+        )
 
 
 def test_zeros_as_keys_of_parts(tmp_path: Path) -> None:

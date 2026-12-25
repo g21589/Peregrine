@@ -182,6 +182,7 @@ class Deferred:
                 if self._rechunk:
                     self._contents = self._contents.rechunk()
                 self._window = None
+                self._last_part = None
                 self._columns.clear()
             return self._contents
 

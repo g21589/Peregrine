@@ -10476,6 +10476,10 @@ class DataFrame:
             ]
 
         if as_dict:
+            if not (include_key or maintain_order):
+                # Group keys cannot be matched to partitions
+                msg = "cannot use `partition_by` with `maintain_order=False, include_key=False, as_dict=True`"
+                raise ValueError(msg)
             # Zeros with another sign are in the same group, also inside of nested keys.
             if groups is not None and not any(
                 dtype.is_float() or dtype.is_nested() for dtype in group_keys.dtypes
@@ -10484,9 +10488,6 @@ class DataFrame:
             elif include_key:
                 names = [p.select(by_parsed).row(0) for p in partitions]
             else:
-                if not maintain_order:  # Group keys cannot be matched to partitions
-                    msg = "cannot use `partition_by` with `maintain_order=False, include_key=False, as_dict=True`"
-                    raise ValueError(msg)
                 names = self.select(by_parsed).unique(maintain_order=True).rows()
 
             return dict(zip(names, partitions, strict=True))
