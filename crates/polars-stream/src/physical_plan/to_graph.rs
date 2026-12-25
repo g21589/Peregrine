@@ -7,7 +7,10 @@ use polars_core::prelude::{InitHashMaps, PlHashSet, PlIndexSet, PlRandomState};
 use polars_core::schema::{Schema, SchemaRef};
 use polars_error::{PolarsResult, polars_ensure, polars_err};
 use polars_expr::hash_keys::KeyEncoder;
-use polars_expr::planner::{ExpressionConversionState, create_physical_expr, create_window_expr};
+use polars_expr::planner::{
+    ExpressionConversionState, create_physical_expr, create_physical_expressions_from_irs,
+    create_window_expr,
+};
 use polars_expr::reduce::into_reduction;
 use polars_expr::state::ExecutionState;
 use polars_mem_engine::create_physical_plan;
@@ -608,6 +611,34 @@ fn to_graph_rec<'a>(
                         registry.task_metrics(),
                     )
                 },
+                [(input_key, input.port)],
+            )
+        },
+
+        PartitionedGroupBy {
+            input,
+            keys,
+            aggs,
+            format_str: _,
+        } => {
+            let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let phys_aggs = create_physical_expressions_from_irs(
+                aggs,
+                ctx.expr_arena,
+                &input_schema,
+                &mut ctx.expr_conversion_state,
+            )?;
+            let keys = keys.clone();
+            let output_schema = node.output_schema(0).clone();
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::partitioned_group_by::PartitionedGroupByNode::new(
+                    keys,
+                    phys_aggs,
+                    input_schema,
+                    output_schema,
+                    ctx.num_pipelines,
+                ),
                 [(input_key, input.port)],
             )
         },

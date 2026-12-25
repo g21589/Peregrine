@@ -53,8 +53,9 @@ impl GroupByExec {
     }
 }
 
+/// Aggregates the groups of rows with equal keys. The output starts with the keys.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn group_by_helper(
+pub fn group_by_helper(
     mut df: DataFrame,
     keys: Vec<Column>,
     aggs: &[Arc<dyn PhysicalExpr>],

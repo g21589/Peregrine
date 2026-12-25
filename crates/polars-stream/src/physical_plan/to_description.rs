@@ -274,6 +274,9 @@ pub fn phys_props(
         ),
         PhysNodeKind::InMemoryMap {
             input, format_str, ..
+        }
+        | PhysNodeKind::PartitionedGroupBy {
+            input, format_str, ..
         } => (
             PhysicalPropsDescription::InMemoryMap {
                 format_str: format_str

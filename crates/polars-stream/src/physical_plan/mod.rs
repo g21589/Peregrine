@@ -304,6 +304,17 @@ pub enum PhysNodeKind {
         format_str: Option<String>,
     },
 
+    /// Partitions the rows by key and aggregates one partition at a time with the in-memory
+    /// engine. The groups are returned in any order.
+    PartitionedGroupBy {
+        input: PhysStream,
+        /// The names of the key columns in the input and in the output.
+        keys: Vec<(PlSmallStr, PlSmallStr)>,
+        aggs: Vec<ExprIR>,
+        /// As in `InMemoryMap`.
+        format_str: Option<String>,
+    },
+
     /// Evaluates window expressions that share one partitioning and appends them to the input
     /// columns. Without `maintain_order` the rows are output in an unspecified order.
     Window {
@@ -741,6 +752,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::FileSink { input, .. }
             | PhysNodeKind::PartitionedSink { input, .. }
             | PhysNodeKind::InMemoryMap { input, .. }
+            | PhysNodeKind::PartitionedGroupBy { input, .. }
             | PhysNodeKind::Window { input, .. }
             | PhysNodeKind::SortedGroupBy { input, .. }
             | PhysNodeKind::Map { input, .. }

@@ -211,7 +211,7 @@ dtype-f16 = [
 ]
 
 object = ["polars-plan/object", "polars-ops/object", "polars-mem-engine/object", "polars-stream?/object"]
-ffi_plugin = ["polars-expr/ffi_plugin"]
+ffi_plugin = ["polars-expr/ffi_plugin", "polars-stream?/ffi_plugin"]
 find_many = ["polars-expr/find_many"]
 month_start = ["polars-expr/month_start"]
 month_end = ["polars-expr/month_end"]
@@ -276,7 +276,7 @@ diff = ["polars-expr/diff", "polars-stream?/diff"]
 pct_change = ["polars-expr/pct_change"]
 moment = ["polars-expr/moment", "polars-ops/moment", "polars-stream?/moment"]
 abs = ["polars-expr/abs"]
-random = ["polars-expr/random"]
+random = ["polars-expr/random", "polars-stream?/random"]
 dynamic_group_by = [
   "polars-plan/dynamic_group_by",
   "polars-time",

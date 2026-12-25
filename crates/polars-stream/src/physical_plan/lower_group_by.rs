@@ -18,7 +18,7 @@ use polars_plan::plans::{
     AExpr, CanonicalExprId, CanonicalExprMap, IR, IRAggExpr, IRFunctionExpr, write_group_by,
 };
 use polars_plan::prelude::*;
-use polars_plan::utils::rename_columns;
+use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr, rename_columns};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::format_pl_smallstr;
 use polars_utils::pl_str::PlSmallStr;
@@ -108,6 +108,133 @@ fn build_group_by_fallback(
     );
 
     Ok(PhysStream::first(phys_sm.insert(group_by_node)))
+}
+
+/// Whether an expression in a group-by depends only on the rows of its group, and can be
+/// evaluated for the groups in any order.
+fn is_group_local(ae: &AExpr) -> bool {
+    match ae {
+        // User functions can see the order in which they are called.
+        AExpr::AnonymousFunction { .. } | AExpr::AnonymousAgg { .. } => false,
+        AExpr::Over { .. } => false,
+        #[cfg(feature = "dynamic_group_by")]
+        AExpr::Rolling { .. } => false,
+        AExpr::Literal(value) => value.is_scalar(),
+        AExpr::Function { function, .. } => match function {
+            #[cfg(feature = "random")]
+            IRFunctionExpr::Random { .. } => false,
+            #[cfg(feature = "ffi_plugin")]
+            IRFunctionExpr::FfiPlugin { .. } => false,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// Aggregates with the in-memory engine as [`build_group_by_fallback`] does, but not all groups at
+/// once.
+#[allow(clippy::too_many_arguments)]
+fn try_build_partitioned_group_by(
+    mut input: PhysStream,
+    keys: &[ExprIR],
+    aggs: &[ExprIR],
+    output_schema: &Arc<Schema>,
+    maintain_order: bool,
+    options: &GroupbyOptionsIR,
+    expr_arena: &mut Arena<AExpr>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+    expr_cache: &mut ExprCache,
+    ctx: StreamingLowerIRContext<'_>,
+    format_str: Option<String>,
+) -> PolarsResult<Option<PhysStream>> {
+    #[cfg(feature = "dynamic_group_by")]
+    if options.dynamic.is_some() || options.rolling.is_some() {
+        return Ok(None);
+    }
+    let input_schema = input.output_schema(phys_sm);
+    let exprs = || keys.iter().chain(aggs);
+    if keys.is_empty()
+        || input_schema
+            .iter_values()
+            .any(|dtype| dtype.contains_objects())
+        || exprs().any(|e| has_aexpr(e.node(), expr_arena, |ae| !is_group_local(ae)))
+        || exprs().all(|e| is_input_independent(e.node(), expr_arena, expr_cache))
+        || (keys.iter()).any(|e| !is_elementwise_rec_cached(e.node(), expr_arena, expr_cache))
+    {
+        return Ok(None);
+    }
+
+    // Keep the columns that are needed, and evaluate the keys that are not columns.
+    let mut columns = PlIndexSet::new();
+    let mut key_exprs = Vec::new();
+    let mut key_names = Vec::with_capacity(keys.len());
+    for key in keys {
+        let name = if let AExpr::Column(name) = expr_arena.get(key.node()) {
+            columns.insert(name.clone());
+            name.clone()
+        } else {
+            let name = unique_column_name();
+            key_exprs.push(key.with_alias(name.clone()));
+            name
+        };
+        key_names.push((name, key.output_name().clone()));
+    }
+    for agg in aggs {
+        columns.extend(aexpr_to_leaf_names_iter(agg.node(), expr_arena).cloned());
+    }
+
+    let mut aggs = aggs.to_vec();
+    let mut node_schema = output_schema.clone();
+    let row_idx_name = unique_column_name();
+    if maintain_order {
+        // Groups are returned in the order of their first rows.
+        input = build_row_idx_stream(input, row_idx_name.clone(), None, phys_sm);
+        columns.insert(row_idx_name.clone());
+        let row_idx = expr_arena.add(AExpr::Column(row_idx_name.clone()));
+        let first = expr_arena.add(AExpr::Agg(IRAggExpr::First(row_idx)));
+        aggs.push(ExprIR::new(first, OutputName::Alias(row_idx_name.clone())));
+        Arc::make_mut(&mut node_schema).insert(row_idx_name.clone(), IDX_DTYPE);
+    }
+
+    let columns = columns.into_iter();
+    let mut selectors: Vec<_> = columns
+        .map(|name| ExprIR::from_column_name(name, expr_arena))
+        .collect();
+    selectors.append(&mut key_exprs);
+    let input = build_select_stream(input, &selectors, expr_arena, phys_sm, expr_cache, ctx)?;
+
+    let mut stream = PhysStream::first(phys_sm.insert(PhysNode::new(
+        node_schema,
+        PhysNodeKind::PartitionedGroupBy {
+            input,
+            keys: key_names,
+            aggs,
+            format_str,
+        },
+    )));
+    if maintain_order {
+        let row_idx = ExprIR::from_column_name(row_idx_name, expr_arena);
+        let sort_options = SortMultipleOptions::new();
+        stream = build_sort_stream(
+            stream,
+            vec![row_idx],
+            None,
+            sort_options,
+            expr_arena,
+            phys_sm,
+            expr_cache,
+            ctx,
+        )?;
+        let columns = output_schema.iter_names_cloned();
+        let columns: Vec<_> = columns
+            .map(|name| ExprIR::from_column_name(name, expr_arena))
+            .collect();
+        stream = build_select_stream(stream, &columns, expr_arena, phys_sm, expr_cache, ctx)?;
+    }
+    if let Some(slice) = options.slice {
+        stream = build_slice_stream(stream, slice, phys_sm);
+    }
+    Ok(Some(stream))
 }
 
 // Given an aggregate expression returns a column expression which is to
@@ -1762,6 +1889,23 @@ pub fn build_group_by_stream_with_key_ranges(
         .unwrap();
         buffer
     });
+    if apply.is_none()
+        && let Some(stream) = try_build_partitioned_group_by(
+            input,
+            keys,
+            aggs,
+            &output_schema,
+            maintain_order,
+            &options,
+            expr_arena,
+            phys_sm,
+            expr_cache,
+            ctx,
+            format_str.clone(),
+        )?
+    {
+        return Ok(stream);
+    }
     build_group_by_fallback(
         input,
         keys,
