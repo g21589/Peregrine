@@ -44,10 +44,15 @@ if TYPE_CHECKING:
 
 N = 1000
 
+IS_LARGE_OPERATION, IS_LARGE = _deferred._is_large_operation, _deferred._is_large
+
 
 @pytest.fixture(autouse=True)
 def _defer_all_files(plmonkeypatch: pytest.MonkeyPatch) -> None:
     plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
+    # The expected results come from DataFrames in memory.
+    plmonkeypatch.setattr(_deferred, "_is_large_operation", lambda plan: False)
+    plmonkeypatch.setattr(_deferred, "_is_large", lambda df: False)
 
 
 @pytest.fixture
@@ -1536,6 +1541,27 @@ def test_columns_with_another_height(
     assert_same(
         outcome(lambda: operation(deferred)), outcome(lambda: operation(expected))
     )
+
+
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_same_results_in_memory(
+    df: pl.DataFrame,
+    operation: Callable[[pl.DataFrame], Any],
+    compress: bool,
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Operations on DataFrames that do not come from a file."""
+    # The chunks matter for the last digits of float sums.
+    df = pl.concat([df[:300], df[300:]], rechunk=False)
+    others = [df, df.sort("d"), df.with_columns(pl.col("a").shuffle(seed=1))]
+    expected = [outcome(lambda: operation(df)) for df in others]  # noqa: B023
+    plmonkeypatch.setattr(_deferred, "_is_large_operation", IS_LARGE_OPERATION)
+    plmonkeypatch.setattr(_deferred, "_is_large", IS_LARGE)
+    if compress:
+        plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+    for other, expected_result in zip(others, expected, strict=True):
+        assert_same(outcome(lambda: operation(other)), expected_result)  # noqa: B023
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)

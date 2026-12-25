@@ -533,6 +533,30 @@ def _collected(
     return frame(Deferred(wrap_ldf(ldf), height, []))
 
 
+def collect_eager(plan: LazyFrame) -> DataFrame | None:
+    """
+    Return the result of an eager operation in a way that takes less memory.
+
+    Returns `None` if the caller has to run it.
+    """
+    if _in_use and (df := collect(plan)) is not None:
+        return df
+    if not _is_large_operation(plan):
+        return None
+    # This runs at once, so that the input need not stay in memory.
+    try:
+        return _collect_compressed(plan, min_size())
+    except Exception:
+        # The caller raises the usual error.
+        return None
+
+
+def _is_large_operation(plan: LazyFrame) -> bool:
+    """Return whether an operation on DataFrames in memory can have a large result."""
+    min_bytes = min_size()
+    return min_bytes != float("inf") and plan._ldf.copies_large_frame(int(min_bytes))
+
+
 def collect(plan: LazyFrame) -> DataFrame | None:
     """
     Return the result of an eager operation, deferred if possible.
@@ -876,11 +900,11 @@ def join_order(
     """
     Return the row order of a join for which the caller did not choose one.
 
-    The engine that runs deferred operations returns the rows in any order. The engine
-    for other DataFrames has a fixed order. This is not documented, but programs can
-    rely on it.
+    The engine that runs deferred operations, and those on large DataFrames, returns the
+    rows in any order. The engine for other DataFrames has a fixed order. This is not
+    documented, but programs can rely on it.
     """
-    if left._deferred is None and right._deferred is None:
+    if all(df._deferred is None and not _is_large(df) for df in (left, right)):
         return None
     if how in ("left", "cross"):
         return "left_right"
@@ -895,6 +919,11 @@ def join_order(
             is_shorter = not _has_rows(left, right.height)
         return "right_left" if is_shorter else "left_right"
     return None
+
+
+def _is_large(df: DataFrame) -> bool:
+    """Return whether the results of operations on this DataFrame are compressed."""
+    return df._df.estimated_size() >= min_size()
 
 
 def _has_rows(df: DataFrame, n: int) -> bool:

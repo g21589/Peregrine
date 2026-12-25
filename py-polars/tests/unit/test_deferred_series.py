@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 import polars as pl
-from polars import _deferred_series
+from polars import _deferred, _deferred_series
 from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
@@ -83,6 +83,13 @@ def data() -> pl.DataFrame:
             for dtype in NUMBERS
         )
     )
+
+
+@pytest.fixture(autouse=True)
+def _keep_results_in_memory(plmonkeypatch: pytest.MonkeyPatch) -> None:
+    """The expected results come from DataFrames in memory."""
+    plmonkeypatch.setattr(_deferred, "_is_large_operation", lambda plan: False)
+    plmonkeypatch.setattr(_deferred, "_is_large", lambda df: False)
 
 
 @pytest.fixture(scope="module")

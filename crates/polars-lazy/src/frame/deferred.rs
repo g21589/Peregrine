@@ -80,6 +80,10 @@ pub(super) fn engine_for(ldf: &LazyFrame) -> PolarsResult<Option<(Engine, OptFla
     {
         return Ok(None);
     }
+    engine_for_eager(ldf).map(Some)
+}
+
+fn engine_for_eager(ldf: &LazyFrame) -> PolarsResult<(Engine, OptFlags)> {
     let plan = ldf.deferred_ir()?;
     let mut nodes = plan.lp_arena.iter(plan.lp_top);
     let can_stream = nodes.all(|(_, node)| can_stream(node, &plan));
@@ -90,7 +94,7 @@ pub(super) fn engine_for(ldf: &LazyFrame) -> PolarsResult<Option<(Engine, OptFla
     } else {
         Engine::InMemory
     };
-    Ok(Some((engine, deferred_opt_flags(sees_input_order))))
+    Ok((engine, deferred_opt_flags(sees_input_order)))
 }
 
 /// Whether a column can carry the flag that it is sorted, either way if `descending` is `None`.
@@ -807,6 +811,31 @@ impl LazyFrame {
         Ok(chunks(plan.lp_top, &plan.lp_arena, &plan.expr_arena))
     }
 
+    /// Whether this eager operation makes new rows from a DataFrame in memory that takes at least
+    /// `min_bytes` bytes. Its result can be about as large.
+    ///
+    /// Other operations share the columns that they do not change with their input.
+    pub fn copies_large_frame(&self, min_bytes: usize) -> bool {
+        use DslPlan::*;
+
+        let is_large = |input: &DslPlan| match input {
+            DataFrameScan { df, .. } => df.estimated_size(false) >= min_bytes,
+            _ => false,
+        };
+        match &self.logical_plan {
+            Filter { input, .. }
+            | Sort { input, .. }
+            | GroupBy { input, .. }
+            | Distinct { input, .. } => is_large(input),
+            Join {
+                input_left,
+                input_right,
+                ..
+            } => is_large(input_left) || is_large(input_right),
+            _ => false,
+        }
+    }
+
     /// The size of all files and buffers that this plan reads, or `None` if it is not known, as
     /// for files that are not local.
     pub fn source_size(&self) -> PolarsResult<Option<u64>> {
@@ -837,9 +866,9 @@ impl LazyFrame {
         Ok(Some(size))
     }
 
-    /// Runs this plan, which reads files or is an eager operation on deferred DataFrames. The
-    /// result is compressed while it arrives if it takes `min_bytes` bytes or more, or by default
-    /// as many as other results that are kept compressed.
+    /// Runs this plan, which reads files or is an eager operation. The result is compressed while
+    /// it arrives if it takes `min_bytes` bytes or more, or by default as many as other results
+    /// that are kept compressed.
     pub fn collect_compressed(mut self, min_bytes: Option<usize>) -> PolarsResult<Collected> {
         if let Some(df) = self.collect_in_passes(Engine::Streaming)? {
             return Ok(Collected::Plain(df));
@@ -855,6 +884,12 @@ impl LazyFrame {
         let eager = self.clone().with_optimizations(deferred_opt_flags(false));
         if let Some((engine, _)) = engine_for(&eager)? {
             *self = eager;
+            return Ok(matches!(engine, Engine::Streaming));
+        }
+        if !self.has_source(|plan| matches!(plan, DslPlan::Scan { .. })) {
+            // This is an eager operation on DataFrames in memory.
+            let (engine, flags) = engine_for_eager(self)?;
+            *self = self.clone().with_optimizations(flags);
             return Ok(matches!(engine, Engine::Streaming));
         }
         let plan = self.deferred_ir()?;

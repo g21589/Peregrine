@@ -1952,7 +1952,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         self, *, optimizations: QueryOptFlags = DEFAULT_QUERY_OPT_FLAGS
     ) -> DataFrame:
         """Collect an internal eager operation locally."""
-        if _deferred.in_use() and (df := _deferred.collect(self)) is not None:
+        if (df := _deferred.collect_eager(self)) is not None:
             return df
         return _eager_engine().collect(
             self, optimizations=optimizations, background=False
