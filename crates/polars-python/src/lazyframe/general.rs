@@ -44,7 +44,7 @@ use crate::io::sink_output::PyFileSinkDestination;
 use crate::lazyframe::visit::NodeTraverser;
 use crate::prelude::*;
 use crate::utils::{EnterPolarsExt, to_py_err};
-use crate::{PyDataFrame, PyExpr, PyLazyGroupBy};
+use crate::{PyDataFrame, PyExpr, PyLazyGroupBy, PySeries};
 
 fn pyobject_to_first_path_and_scan_sources(
     obj: Py<PyAny>,
@@ -751,6 +751,14 @@ impl PyLazyFrame {
     #[cfg(feature = "streaming")]
     fn height_if_cheap(&self, py: Python<'_>) -> PyResult<Option<usize>> {
         py.enter_polars(|| self.ldf.read().height_if_cheap())
+    }
+
+    /// See [`LazyFrame::match_chunks`].
+    #[cfg(feature = "streaming")]
+    fn match_chunks(&self, py: Python<'_>, s: PySeries) -> PyResult<PySeries> {
+        let s = s.series.into_inner();
+        py.enter_polars(|| self.ldf.read().match_chunks(s))
+            .map(Into::into)
     }
 
     /// Returns a plan that reads the result of this one and keeps the columns that it computed.

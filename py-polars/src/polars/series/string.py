@@ -11,13 +11,12 @@ from polars._utils.wrap import wrap_s
 from polars.datatypes import Int64
 from polars.datatypes.classes import Datetime
 from polars.datatypes.constants import N_INFER_DEFAULT
-from polars.series.utils import expr_dispatch
+from polars.series.utils import SeriesNameSpace, expr_dispatch
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from polars import Expr, Series
-    from polars._plr import PySeries
     from polars._typing import (
         Ambiguous,
         IntoExpr,
@@ -33,13 +32,10 @@ if TYPE_CHECKING:
 
 
 @expr_dispatch
-class StringNameSpace(_NamespaceSuggestMixin):
+class StringNameSpace(SeriesNameSpace, _NamespaceSuggestMixin):
     """Series.str namespace."""
 
     _accessor = "str"
-
-    def __init__(self, series: Series) -> None:
-        self._s: PySeries = series._s
 
     def to_date(
         self,

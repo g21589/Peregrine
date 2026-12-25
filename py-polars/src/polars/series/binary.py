@@ -3,11 +3,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from polars._utils.unstable import unstable
-from polars.series.utils import expr_dispatch
+from polars.series.utils import SeriesNameSpace, expr_dispatch
 
 if TYPE_CHECKING:
     from polars import Series
-    from polars._plr import PySeries
     from polars._typing import (
         Endianness,
         IntoExpr,
@@ -18,13 +17,10 @@ if TYPE_CHECKING:
 
 
 @expr_dispatch
-class BinaryNameSpace:
+class BinaryNameSpace(SeriesNameSpace):
     """Series.bin namespace."""
 
     _accessor = "bin"
-
-    def __init__(self, series: Series) -> None:
-        self._s: PySeries = series._s
 
     def contains(self, literal: IntoExpr) -> Series:
         r"""

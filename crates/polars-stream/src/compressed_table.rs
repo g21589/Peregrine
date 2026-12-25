@@ -74,6 +74,7 @@ impl CompressedTableBuilder {
             let column = TableColumn {
                 dtype: dtype.clone(),
                 blocks: blocks.into(),
+                chunk_lengths: None,
             };
             (name.clone(), column)
         });
@@ -89,6 +90,7 @@ struct TableColumn {
     /// The type of the contents, which can differ from the one that a plan promised.
     dtype: DataType,
     blocks: Arc<[CompressedFrame]>,
+    chunk_lengths: Option<Arc<[usize]>>,
 }
 
 /// Columns that are kept compressed, in blocks that can be read one at a time.
@@ -141,6 +143,16 @@ impl CompressedTable {
     pub fn may_be_flagged_as_sorted(&self, name: &str) -> bool {
         let mut blocks = self.columns[name].blocks.iter();
         blocks.all(|block| block.is_flagged_as_sorted())
+    }
+
+    /// The number of rows in each chunk of the column in Polars, if they are known. The blocks are
+    /// not divided in this way.
+    pub fn chunk_lengths(&self, name: &str) -> Option<&Arc<[usize]>> {
+        self.columns.get(name)?.chunk_lengths.as_ref()
+    }
+
+    pub fn set_chunk_lengths(&mut self, name: &str, lengths: Arc<[usize]>) {
+        self.columns.get_mut(name).unwrap().chunk_lengths = Some(lengths);
     }
 
     /// Adds the columns of a table with as many rows.

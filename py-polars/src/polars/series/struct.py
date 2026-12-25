@@ -11,13 +11,12 @@ from polars._utils.various import (
 )
 from polars._utils.wrap import wrap_df
 from polars.schema import Schema
-from polars.series.utils import expr_dispatch
+from polars.series.utils import SeriesNameSpace, expr_dispatch
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
     from polars import DataFrame, Series
-    from polars._plr import PySeries
     from polars._typing import IntoExpr
 elif BUILDING_SPHINX_DOCS:
     # note: we assign this way to work around an autocomplete issue in ipython/jedi
@@ -27,13 +26,10 @@ elif BUILDING_SPHINX_DOCS:
 
 
 @expr_dispatch
-class StructNameSpace(_NamespaceSuggestMixin):
+class StructNameSpace(SeriesNameSpace, _NamespaceSuggestMixin):
     """Series.struct namespace."""
 
     _accessor = "struct"
-
-    def __init__(self, series: Series) -> None:
-        self._s: PySeries = series._s
 
     def __getitem__(self, item: int | str) -> Series:
         if isinstance(item, int):

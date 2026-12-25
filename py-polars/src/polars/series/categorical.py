@@ -4,24 +4,20 @@ from typing import TYPE_CHECKING, Any
 
 from polars._utils.expired import getattr_fallback, raise_for_removed_attributes
 from polars._utils.unstable import unstable
-from polars.series.utils import expr_dispatch
+from polars.series.utils import SeriesNameSpace, expr_dispatch
 
 if TYPE_CHECKING:
     from polars import Series
-    from polars._plr import PySeries
     from polars._typing import (
         PolarsDataType,
     )
 
 
 @expr_dispatch
-class CatNameSpace:
+class CatNameSpace(SeriesNameSpace):
     """Namespace for categorical related series."""
 
     _accessor = "cat"
-
-    def __init__(self, series: Series) -> None:
-        self._s: PySeries = series._s
 
     def len_bytes(self) -> Series:
         """

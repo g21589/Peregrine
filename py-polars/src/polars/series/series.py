@@ -18,6 +18,7 @@ from typing import (
 )
 
 import polars._reexport as pl
+from polars import _deferred_series
 from polars import functions as F
 from polars._dependencies import (
     _ALTAIR_AVAILABLE,
@@ -134,6 +135,7 @@ if TYPE_CHECKING:
     import jax
 
     from polars import DataFrame, DataType, Expr
+    from polars._deferred_series import DeferredSeries
     from polars._typing import (
         ApproxQuantileErrorBound,
         ApproxQuantileMethod,
@@ -278,8 +280,9 @@ class Series(metaclass=_Meta):
     ]
     """
 
-    # NOTE: This `= None` is needed to generate the docs with sphinx_accessor.
-    _s: PySeries = None  # type: ignore[assignment]
+    _s: PySeries
+    # Set while the values are not in memory. `_s` is not set then, and reads them.
+    _deferred: DeferredSeries | None = None
     _accessors: ClassVar[set_[str_]] = {
         "arr",
         "bin",
@@ -501,6 +504,12 @@ class Series(metaclass=_Meta):
             raise ModuleUpgradeRequiredError(msg)
         return SeriesPlot(self)
 
+    def _values(self) -> PySeries:
+        """Return `_s` for an operation that only reads the values once."""
+        if (deferred := self._deferred) is not None and deferred.read_again():
+            return deferred.contents()
+        return self._s
+
     @classmethod
     def _from_pyseries(cls, pyseries: PySeries) -> Self:
         series = cls.__new__(cls)
@@ -578,6 +587,8 @@ class Series(metaclass=_Meta):
         >>> s.dtype
         Int64
         """
+        if (deferred := self._deferred) is not None:
+            return deferred.dtype
         return self._s.dtype()
 
     @property
@@ -610,6 +621,8 @@ class Series(metaclass=_Meta):
         >>> s.name
         'a'
         """
+        if (deferred := self._deferred) is not None:
+            return deferred.name
         return self._s.name()
 
     @property
@@ -623,7 +636,7 @@ class Series(metaclass=_Meta):
         >>> s.shape
         (3,)
         """
-        return (self._s.len(),)
+        return (self.len(),)
 
     def __bool__(self) -> NoReturn:
         msg = (
@@ -645,7 +658,11 @@ class Series(metaclass=_Meta):
         self._s.__setstate__(state)
 
     def __str__(self) -> str_:
-        s_repr: str = self._s.as_str()
+        s_repr: str | None = None
+        if (deferred := self._deferred) is not None:
+            s_repr = deferred.as_str()
+        if s_repr is None:
+            s_repr = self._s.as_str()
         return s_repr.replace("Series", f"{self.__class__.__name__}", 1)
 
     def __repr__(self) -> str_:
@@ -665,6 +682,8 @@ class Series(metaclass=_Meta):
             return F.lit(self) & other
         if not isinstance(other, Series):
             other = Series([other])
+        if (result := _deferred_series.logic(self, other, "__and__")) is not None:
+            return result
         return self._from_pyseries(self._s.bitand(other._s))
 
     @overload
@@ -691,6 +710,8 @@ class Series(metaclass=_Meta):
             return F.lit(self) | other
         if not isinstance(other, Series):
             other = Series([other])
+        if (result := _deferred_series.logic(self, other, "__or__")) is not None:
+            return result
         return self._from_pyseries(self._s.bitor(other._s))
 
     @overload
@@ -717,6 +738,8 @@ class Series(metaclass=_Meta):
             return F.lit(self) ^ other
         if not isinstance(other, Series):
             other = Series([other])
+        if (result := _deferred_series.logic(self, other, "__xor__")) is not None:
+            return result
         return self._from_pyseries(self._s.bitxor(other._s))
 
     @overload
@@ -733,6 +756,9 @@ class Series(metaclass=_Meta):
         return other ^ self
 
     def _comp(self, other: Any, op: ComparisonOperator) -> Series:
+        if (result := _deferred_series.compare(self, other, op)) is not None:
+            return result
+
         # special edge-case; boolean broadcast series (eq/neq) is its own result
         if self.dtype == Boolean and isinstance(other, bool) and op in ("eq", "neq"):
             if (other is True and op == "eq") or (other is False and op == "neq"):
@@ -1045,6 +1071,10 @@ class Series(metaclass=_Meta):
             other = self.to_frame().select_seq(other).to_series()
         elif other is None:
             other = pl.Series("", [None])
+
+        result = _deferred_series.arithmetic(self, other, op_s, swap="rhs" in op_ffi)
+        if result is not None:
+            return result  # type: ignore[return-value]
 
         if isinstance(other, Series):
             if "rhs" in op_ffi:
@@ -1671,6 +1701,12 @@ class Series(metaclass=_Meta):
                 raise ValueError(msg)
             return self._s.get_index(0)
 
+        if (
+            (deferred := self._deferred) is not None
+            and -len(self) <= index < len(self)
+            and (value := deferred.slice(index, 1)) is not None
+        ):
+            return value._s.get_index(0)
         return self._s.get_index_signed(index)
 
     def estimated_size(self, unit: SizeUnit = "b") -> int | float:
@@ -1805,7 +1841,7 @@ class Series(metaclass=_Meta):
 
         >>> pl.Series([None, False]).any(ignore_nulls=False)  # Returns None
         """
-        return self._s.any(ignore_nulls=ignore_nulls)
+        return self._values().any(ignore_nulls=ignore_nulls)
 
     @overload
     def all(self, *, ignore_nulls: Literal[True] = ...) -> bool: ...
@@ -1847,7 +1883,7 @@ class Series(metaclass=_Meta):
 
         >>> pl.Series([None, True]).all(ignore_nulls=False)  # Returns None
         """
-        return self._s.all(ignore_nulls=ignore_nulls)
+        return self._values().all(ignore_nulls=ignore_nulls)
 
     def log(self, base: float | Series = math.e) -> Series:
         """
@@ -2075,7 +2111,9 @@ class Series(metaclass=_Meta):
         └─────┘
         """
         if isinstance(name, str):
-            return wrap_df(PyDataFrame([self.rename(name)._s]))
+            return self.rename(name).to_frame()
+        if (deferred := self._deferred) is not None:
+            return deferred.to_frame()
         return wrap_df(PyDataFrame([self._s]))
 
     def describe(
@@ -2169,7 +2207,7 @@ class Series(metaclass=_Meta):
         >>> s.sum()
         6
         """
-        return self._s.sum()
+        return self._values().sum()
 
     def mean(self) -> PythonLiteral | None:
         """
@@ -2181,7 +2219,7 @@ class Series(metaclass=_Meta):
         >>> s.mean()
         2.0
         """
-        return self._s.mean()
+        return self._values().mean()
 
     def product(self) -> int | float:
         """
@@ -2200,7 +2238,7 @@ class Series(metaclass=_Meta):
         >>> s.product()
         6
         """
-        return self._s.product()
+        return self._values().product()
 
     def pow(self, exponent: int | float | Series) -> Series:
         """
@@ -2260,7 +2298,9 @@ class Series(metaclass=_Meta):
         >>> s.min()
         1
         """
-        return self._s.min()
+        if (deferred := self._deferred) is not None and deferred.is_text():
+            return deferred.reduce(lambda expr: expr.min())
+        return self._values().min()
 
     @unstable()
     def min_by(self, by: IntoExpr) -> Expr:
@@ -2306,7 +2346,9 @@ class Series(metaclass=_Meta):
         >>> s.max()
         3
         """
-        return self._s.max()
+        if (deferred := self._deferred) is not None and deferred.is_text():
+            return deferred.reduce(lambda expr: expr.max())
+        return self._values().max()
 
     @unstable()
     def max_by(self, by: IntoExpr) -> Expr:
@@ -2393,7 +2435,7 @@ class Series(metaclass=_Meta):
         >>> s.std()
         1.0
         """
-        return self._s.std(ddof)
+        return self._values().std(ddof)
 
     def var(self, ddof: int = 1) -> float | timedelta | None:
         """
@@ -2412,7 +2454,7 @@ class Series(metaclass=_Meta):
         >>> s.var()
         1.0
         """
-        return self._s.var(ddof)
+        return self._values().var(ddof)
 
     def median(self) -> PythonLiteral | None:
         """
@@ -2424,7 +2466,7 @@ class Series(metaclass=_Meta):
         >>> s.median()
         2.0
         """
-        return self._s.median()
+        return self._values().median()
 
     @overload
     def quantile(
@@ -2469,7 +2511,7 @@ class Series(metaclass=_Meta):
         [1.5, 2.5]
         """  # noqa: W505
         fraction = parse_quantile_fraction(quantile)
-        return self._s.quantile(fraction._s, interpolation)
+        return self._values().quantile(fraction._s, interpolation)
 
     def to_dummies(
         self,
@@ -3116,6 +3158,12 @@ class Series(metaclass=_Meta):
         └───────┴──────────┘
         """
         name = name or ("proportion" if normalize else "count")
+        if (deferred := self._deferred) is not None:
+            df = deferred.value_counts(
+                sort=sort, parallel=parallel, name=name, normalize=normalize
+            )
+            if df is not None:
+                return df
         return pl.DataFrame._from_pydf(
             self._s.value_counts(
                 sort=sort, parallel=parallel, name=name, normalize=normalize
@@ -3235,6 +3283,8 @@ class Series(metaclass=_Meta):
             3
         ]
         """
+        if (deferred := self._deferred) is not None:
+            return _deferred_series.series(deferred.rename(name))
         s = self.clone()
         s._s.rename(name)
         return s
@@ -3452,6 +3502,10 @@ class Series(metaclass=_Meta):
             3
         ]
         """
+        if (deferred := self._deferred) is not None and (
+            rows := deferred.slice(offset, length)
+        ) is not None:
+            return rows
         return self._from_pyseries(self._s.slice(offset=offset, length=length))
 
     def append(self, other: Series) -> Self:
@@ -3584,6 +3638,10 @@ class Series(metaclass=_Meta):
         """
         if not isinstance(predicate, Series):
             predicate = Series("", predicate)
+        if (deferred := self._deferred) is not None and (
+            rows := deferred.filter(predicate)
+        ) is not None:
+            return rows  # type: ignore[return-value]
         return self._from_pyseries(self._s.filter(predicate._s))
 
     def head(self, n: int = 10) -> Series:
@@ -3624,6 +3682,10 @@ class Series(metaclass=_Meta):
         """
         if n < 0:
             n = max(0, self.len() + n)
+        if (deferred := self._deferred) is not None and (
+            rows := deferred.slice(0, n)
+        ) is not None:
+            return rows
         return self._from_pyseries(self._s.head(n))
 
     def tail(self, n: int = 10) -> Series:
@@ -3664,6 +3726,10 @@ class Series(metaclass=_Meta):
         """
         if n < 0:
             n = max(0, self.len() + n)
+        if (deferred := self._deferred) is not None and (
+            rows := deferred.slice(-n, n)
+        ) is not None:
+            return rows
         return self._from_pyseries(self._s.tail(n))
 
     def limit(self, n: int = 10) -> Series:
@@ -4124,7 +4190,7 @@ class Series(metaclass=_Meta):
         >>> s.arg_min()
         2
         """
-        return self._s.arg_min()
+        return self._values().arg_min()
 
     def arg_max(self) -> int | None:
         """
@@ -4148,7 +4214,7 @@ class Series(metaclass=_Meta):
         >>> s.arg_max()
         0
         """
-        return self._s.arg_max()
+        return self._values().arg_max()
 
     @overload
     def search_sorted(
@@ -4260,6 +4326,13 @@ class Series(metaclass=_Meta):
             3
         ]
         """
+        if (deferred := self._deferred) is not None and (
+            result := deferred.unique()
+        ) is not None:
+            return result
+        s = wrap_s(self._values())
+        expr = F.col(s.name).unique(maintain_order=maintain_order)
+        return s.to_frame().select_seq(expr).to_series()
 
     def gather(
         self,
@@ -4312,7 +4385,9 @@ class Series(metaclass=_Meta):
         >>> s.null_count()
         2
         """
-        return self._s.null_count()
+        if (deferred := self._deferred) is not None and deferred.is_text():
+            return deferred.reduce(lambda expr: expr.null_count())
+        return self._values().null_count()
 
     def has_nulls(self) -> bool:
         """
@@ -4326,7 +4401,9 @@ class Series(metaclass=_Meta):
         >>> s[:2].has_nulls()
         False
         """
-        return self._s.has_nulls()
+        if (deferred := self._deferred) is not None and deferred.is_text():
+            return deferred.reduce(lambda expr: expr.null_count()) > 0
+        return self._values().has_nulls()
 
     def is_empty(self, *, ignore_nulls: bool = False) -> bool:
         """
@@ -4356,6 +4433,8 @@ class Series(metaclass=_Meta):
         if ignore_nulls:
             msg = "the `ignore_nulls` parameter of `Series.is_empty()` is considered unstable."
             issue_unstable_warning(msg)
+        elif self._deferred is not None:
+            return self.len() == 0
         return self._s.is_empty(ignore_nulls=ignore_nulls)
 
     def is_sorted(self, *, descending: bool = False, nulls_last: bool = False) -> bool:
@@ -4379,7 +4458,7 @@ class Series(metaclass=_Meta):
         >>> s.is_sorted(descending=True)
         True
         """
-        return self._s.is_sorted(descending, nulls_last)
+        return self._values().is_sorted(descending, nulls_last)
 
     def not_(self) -> Series:
         """
@@ -4402,6 +4481,12 @@ class Series(metaclass=_Meta):
             true
         ]
         """
+        if (
+            (deferred := self._deferred) is not None
+            and deferred.dtype == Boolean
+            and (result := deferred.dispatch(lambda expr: ~expr)) is not None
+        ):
+            return result
         return self._from_pyseries(self._s.not_())
 
     def is_null(self) -> Series:
@@ -4872,6 +4957,12 @@ class Series(metaclass=_Meta):
         """
         # Do not dispatch cast as it is expensive and used in other functions.
         dtype = parse_into_dtype(dtype)
+        if (
+            (deferred := self._deferred) is not None
+            and not wrap_numerical
+            and (result := deferred.cast(dtype, strict=strict)) is not None  # type: ignore[arg-type]
+        ):
+            return result  # type: ignore[return-value]
         return self._from_pyseries(self._s.cast(dtype, strict, wrap_numerical))
 
     def to_physical(self) -> Series:
@@ -5568,6 +5659,8 @@ class Series(metaclass=_Meta):
         >>> s.len()
         3
         """
+        if (deferred := self._deferred) is not None:
+            return len(deferred)
         return self._s.len()
 
     def set(self, filter: Series, value: Any) -> Series:
@@ -5771,6 +5864,8 @@ class Series(metaclass=_Meta):
             3
         ]
         """
+        if (deferred := self._deferred) is not None:
+            return _deferred_series.series(deferred)  # type: ignore[return-value]
         return self._from_pyseries(self._s.clone())
 
     def fill_nan(self, value: int | float | Expr | None) -> Series:
@@ -6628,6 +6723,10 @@ class Series(metaclass=_Meta):
         ]
         """
         require_same_type(self, other)
+        if (deferred := self._deferred) is not None and (
+            result := deferred.zip_with(mask, other)
+        ) is not None:
+            return result  # type: ignore[return-value]
         return self._from_pyseries(self._s.zip_with(mask._s, other._s))
 
     @unstable()
@@ -8503,7 +8602,9 @@ class Series(metaclass=_Meta):
         >>> s.n_unique()
         3
         """
-        return self._s.n_unique()
+        if (deferred := self._deferred) is not None and deferred.is_text():
+            return deferred.reduce(lambda expr: expr.n_unique())
+        return self._values().n_unique()
 
     def shrink_to_fit(self, *, in_place: bool = False) -> Series:
         """
@@ -8896,7 +8997,7 @@ class Series(metaclass=_Meta):
         >>> s.skew()
         0.34776706224699483
         """
-        return self._s.skew(bias)
+        return self._values().skew(bias)
 
     def kurtosis(self, *, fisher: bool = True, bias: bool = True) -> float | None:
         """
@@ -8928,7 +9029,7 @@ class Series(metaclass=_Meta):
         >>> s.kurtosis(fisher=False, bias=False)
         2.1040361802642717
         """
-        return self._s.kurtosis(fisher, bias)
+        return self._values().kurtosis(fisher, bias)
 
     def clip(
         self,
@@ -10004,15 +10105,15 @@ class Series(metaclass=_Meta):
 
     def bitwise_and(self) -> PythonLiteral | None:
         """Perform an aggregation of bitwise ANDs."""
-        return self._s.bitwise_and()
+        return self._values().bitwise_and()
 
     def bitwise_or(self) -> PythonLiteral | None:
         """Perform an aggregation of bitwise ORs."""
-        return self._s.bitwise_or()
+        return self._values().bitwise_or()
 
     def bitwise_xor(self) -> PythonLiteral | None:
         """Perform an aggregation of bitwise XORs."""
-        return self._s.bitwise_xor()
+        return self._values().bitwise_xor()
 
     def first(self, *, ignore_nulls: bool = False) -> PythonLiteral | None:
         """
@@ -10050,7 +10151,7 @@ class Series(metaclass=_Meta):
 
         This is done using the HyperLogLog++ algorithm for cardinality estimation.
         """
-        return self._s.approx_n_unique()
+        return self._values().approx_n_unique()
 
     @unstable()
     def approx_quantile(
@@ -10217,6 +10318,12 @@ class Series(metaclass=_Meta):
     if not TYPE_CHECKING:
 
         def __getattr__(self, name: str) -> Any:
+            if name == "_s":
+                if (deferred := self._deferred) is not None:
+                    self._s = deferred.contents()
+                    self._deferred = None
+                if (s := self.__dict__.get("_s")) is not None:
+                    return s
             raise_for_removed_attributes(
                 self,
                 name,

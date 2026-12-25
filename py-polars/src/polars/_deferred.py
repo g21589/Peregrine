@@ -29,7 +29,8 @@ from typing import TYPE_CHECKING
 import polars._plr as plr
 import polars._reexport as pl
 from polars import functions as F
-from polars._utils.wrap import wrap_df, wrap_ldf
+from polars import selectors as cs
+from polars._utils.wrap import wrap_df, wrap_ldf, wrap_s
 from polars.datatypes import (
     Array,
     Boolean,
@@ -356,16 +357,22 @@ class Deferred:
                 self._columns[name] = column.clone()
             return column
 
-    def _read_column(self, name: str) -> Series:
+    def plan_for(self, names: Sequence[str]) -> LazyFrame:
+        """Return the plan for an operation that only needs these columns."""
         with self._lock:
-            plan = self._plan
             if (
-                self._contents is not None
-                or self._computed_columns is None
-                or name in self._computed_columns
+                self._contents is None
+                and self._computed_columns is not None
+                and not any(name in self._computed_columns for name in names)
             ):
-                plan = self.plan()
-        column = _collect_in_memory(plan.select(F.col(name))).to_series()
+                return self._plan
+            return self.plan()
+
+    def _read_column(self, name: str) -> Series:
+        # `F.col` takes some names for patterns.
+        column_of = cs.by_name(name)
+        plan = self.plan_for([name]).select(column_of)
+        column = match_chunks(_collect_in_memory(plan), plan)
         return column.rechunk() if self._rechunk else column
 
     def tail(self, n: int) -> DataFrame:
@@ -445,6 +452,15 @@ def _run_for_error(plan: LazyFrame) -> DataFrame:
 
     flags = QueryOptFlags.none(projection_pushdown=True)
     return _eager_engine().collect(plan, optimizations=flags, background=False)
+
+
+def match_chunks(result: DataFrame, plan: LazyFrame) -> Series:
+    """
+    Return the only column of a result, in the same chunks as in Polars.
+
+    Later operations add floats one chunk after another, and round after each addition.
+    """
+    return wrap_s(plan._ldf.match_chunks(result._df.to_series(0)))
 
 
 def run_and_keep(plan: LazyFrame) -> DataFrame:
