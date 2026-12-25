@@ -1,0 +1,4 @@
+numpy
+polars==2.2.0
+pyarrow
+pytest
