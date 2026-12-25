@@ -1009,6 +1009,7 @@ fn lower_ir_inner(
                                 file_read_context: std::sync::OnceLock::new(),
                                 io_metrics: std::sync::OnceLock::new(),
                                 task_metrics: std::sync::OnceLock::new(),
+                                split_wide_rows: std::sync::OnceLock::new(),
                             },
                         ) as _
                     },

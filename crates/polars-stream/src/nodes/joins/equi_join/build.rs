@@ -24,7 +24,7 @@ use crate::hash_shuffle::writer::PartitionedWriter;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::joins::BufferedStream;
 use crate::nodes::joins::runtime_filter::KeyFilterBuilder;
-use crate::nodes::joins::tuning::{BuildStats, JoinTuning};
+use crate::nodes::joins::tuning::{BuildStats, JoinTuning, TableSize};
 
 #[derive(Default)]
 pub struct LocalBuilder {
@@ -52,19 +52,21 @@ pub struct PartitionBuilder {
 }
 
 impl PartitionBuilder {
-    /// Reserves room for a quarter more keys than `estimated_keys`.
+    /// Reserves room for `size`.
     pub fn new(
         index: usize,
         table: &dyn IdxTable,
         payload_schema: SchemaRef,
-        estimated_keys: usize,
+        size: TableSize,
     ) -> Self {
         let mut table = table.new_empty();
-        table.reserve(estimated_keys * 5 / 4);
+        table.reserve(size.keys);
+        let mut payload = DataFrameBuilder::new(payload_schema);
+        payload.reserve(size.rows);
         Self {
             index,
             table,
-            payload: DataFrameBuilder::new(payload_schema),
+            payload,
             row_positions: Vec::new(),
             all_rows: Vec::new(),
         }
@@ -259,10 +261,10 @@ impl BuildState {
         };
         let table_rows = stats.table_rows(null_rows_in_tables);
         let num_partitions = stored_partitions.unwrap_or_else(|| {
-            tuning.num_in_memory_tables(table_rows, table_bytes, state.num_pipelines)
+            tuning.num_in_memory_tables(&stats, table_rows, table_bytes, state.num_pipelines)
         });
         let partitioner = HashPartitioner::new(num_partitions, 0);
-        let partition_keys = sketch.estimate() / num_partitions;
+        let table_size = stats.table_size(table_rows, num_partitions);
 
         let num_frames = frames.len();
         let mut first_rows = Vec::new();
@@ -293,7 +295,7 @@ impl BuildState {
             .map(|index| {
                 if stored_partitions.is_none() && index < num_partitions {
                     let schema = payload_schema.clone();
-                    BuildTarget::Table(PartitionBuilder::new(index, table, schema, partition_keys))
+                    BuildTarget::Table(PartitionBuilder::new(index, table, schema, table_size))
                 } else {
                     BuildTarget::Stored(StoredPartition::new(index, 2, spill_ctx.clone()))
                 }

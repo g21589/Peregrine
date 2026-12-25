@@ -28,8 +28,8 @@ use super::utils::{
     JoinSampleStats, LEFT_BUILD_MARGIN, REF_KEY_RATIO, UNIQUE_BUILD_MARGIN, UNIQUE_KEY_RATIO,
 };
 use super::{
-    BufferedStream, LOPSIDED_ESTIMATE_FACTOR, LOPSIDED_SAMPLE_FACTOR, build_side_left, sample_sink,
-    select_key_columns,
+    BufferedStream, LOPSIDED_ESTIMATE_FACTOR, LOPSIDED_SAMPLE_FACTOR, build_side_left,
+    estimated_shorter_left, is_estimated_shorter, sample_sink, select_key_columns,
 };
 use crate::expression::StreamExpr;
 use crate::hash_shuffle::store::StoredPartition;
@@ -151,8 +151,8 @@ impl JoinPartition {
         stats: &BuildStats,
     ) -> PartitionBuilder {
         let schema = params.payload_schema(params.left_is_build.unwrap()).clone();
-        let keys = stats.keys_in(self.stored.num_rows(0)) as usize;
-        PartitionBuilder::new(self.stored.index(), table, schema, keys)
+        let size = stats.table_size(self.stored.num_rows(0), 1);
+        PartitionBuilder::new(self.stored.index(), table, schema, size)
     }
 }
 
@@ -321,9 +321,10 @@ struct SampleState {
     right_len: usize,
     /// The number of rows each side may sample.
     limits: [Arc<RelaxedCell<usize>>; 2],
-    /// The only side being read: the preferred build side of a join with runtime
-    /// filters, until it ends or reaches the sample limit. A side that ends is
-    /// complete, so its key ranges are published before the other side is read.
+    /// The only side being read: the preferred build side, or a side that is
+    /// estimated to be much shorter, until it ends or reaches the sample limit. A
+    /// side that ends is complete, so its key ranges are published before the
+    /// other side is read.
     only_side: Option<bool>,
     /// Keeps the sampled morsels spillable.
     spill_ctx: MostRecentSpillContext,
@@ -369,9 +370,17 @@ impl SampleState {
                 if config::verbose() {
                     eprintln!("preferred build side done with {len} rows, publishing its ranges");
                 }
-                self.publish_runtime_filters(left, params, state)?;
+                if !params.runtime_filters.is_empty() {
+                    self.publish_runtime_filters(left, params, state)?;
+                }
                 // Nothing can match an empty side; the other side is never read.
-                if len == 0 {
+                // The other side isn't sampled either if the plan says that it is much
+                // larger, unless the runtime filters can make it smaller.
+                let is_smaller = params.runtime_filters.is_empty()
+                    && (params.planned_build_left() == Some(left)
+                        || (params.estimated_rows)
+                            .is_some_and(|rows| is_estimated_shorter(len as u64, rows[1 - idx])));
+                if len == 0 || is_smaller {
                     return Ok(Some(self.start_build(left, params, state, spill_ctx)?));
                 }
             } else {
@@ -759,11 +768,9 @@ impl EquiJoinNode {
             ))
         } else {
             // A forced side never samples, so this names a preferred one.
-            let only_side = if params.runtime_filters.is_empty() {
-                None
-            } else {
-                params.planned_build_left()
-            };
+            let only_side = params
+                .planned_build_left()
+                .or_else(|| estimated_shorter_left(params.estimated_rows));
             let spill_ctx =
                 MostRecentSpillContext::new("equi-join-sample".into(), task_metrics.clone());
             EquiJoinState::Sample(SampleState::new(only_side, spill_ctx))

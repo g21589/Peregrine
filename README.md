@@ -22,6 +22,9 @@ streaming engine that Polars uses for lazy queries.
   query uses more than 500 MB.
 - Aggregations that need all values of a group, such as a median, split the rows into parts by
   key, hold the parts compressed, and aggregate a few of them at a time.
+- Window functions that give one value per group, such as `mean().over()`, aggregate the rows
+  as they arrive and keep only the columns of the result. Joins read the smaller table first.
+  Tables with many columns are processed in smaller pieces.
 - Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
   as much memory as Polars.
 

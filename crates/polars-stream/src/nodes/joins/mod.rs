@@ -41,6 +41,27 @@ const LOPSIDED_SAMPLE_FACTOR: usize = 10;
 /// How many times fewer estimated rows an incomplete side needs to be built.
 const LOPSIDED_ESTIMATE_FACTOR: usize = 8;
 
+/// How many times more estimated rows than a side has does the other side need for the first to be
+/// built without reading a sample of the other, which takes memory.
+const UNSAMPLED_ESTIMATE_FACTOR: u64 = 2;
+
+/// Whether the left side is estimated to be much shorter than the right one, or the other way
+/// around.
+fn estimated_shorter_left(estimated_rows: Option<[u64; 2]>) -> Option<bool> {
+    let [left, right] = estimated_rows?;
+    if is_estimated_shorter(left, right) {
+        Some(true)
+    } else if is_estimated_shorter(right, left) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_estimated_shorter(rows: u64, other_rows: u64) -> bool {
+    rows.saturating_mul(UNSAMPLED_ESTIMATE_FACTOR) <= other_rows
+}
+
 /// The side a plan's build side names, if any.
 fn build_side_left(side: Option<&JoinBuildSide>) -> Option<bool> {
     match side {

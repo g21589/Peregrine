@@ -455,22 +455,36 @@ impl ProbeOutput {
     }
 
     /// Takes the output with the rows in the order of `payload`, the current probe frame, of
-    /// which every row is matched once.
+    /// which every row is matched at most once. The columns of `payload` must be single chunks.
     pub fn take_in_probe_order(
         &mut self,
         payload: &DataFrame,
         params: &EquiJoinParams,
     ) -> DataFrame {
-        debug_assert!(self.probe.is_empty() && self.probe_match.len() == payload.height());
+        debug_assert!(self.probe.is_empty() && self.probe_match.len() <= payload.height());
+        let all_matched = self.probe_match.len() == payload.height();
         self.order.clear();
-        self.order.resize(self.probe_match.len(), 0);
-        // SAFETY: `probe_match` is a permutation of the rows of `payload`.
+        self.order.resize(payload.height(), IdxSize::MAX);
+        // SAFETY: `probe_match` has distinct rows of `payload`.
         for (i, r) in self.probe_match.iter().enumerate() {
             unsafe { *self.order.get_unchecked_mut(*r as usize) = i as IdxSize };
         }
         self.probe_match.clear();
+        let probe = if all_matched {
+            payload.clone()
+        } else {
+            let matches = self.order.iter().enumerate();
+            self.probe_match.extend(
+                matches
+                    .filter(|(_, i)| **i != IdxSize::MAX)
+                    .map(|(r, _)| r as IdxSize),
+            );
+            self.order.retain(|i| *i != IdxSize::MAX);
+            self.gather_probe(payload);
+            self.probe.freeze_reset()
+        };
         let build = unsafe { self.build.freeze_reset().take_slice_unchecked(&self.order) };
-        self.combine(build, payload.clone(), params)
+        self.combine(build, probe, params)
     }
 
     fn combine(&self, build: DataFrame, probe: DataFrame, params: &EquiJoinParams) -> DataFrame {
@@ -540,13 +554,19 @@ impl ProbePartitions {
         // reorder the build rows to the probe rows instead of gathering the probe rows, if there
         // are not more build columns.
         let unique_build = params.fused_predicate.is_none()
-            && params.payload_schema(left_is_build).len()
-                <= params.payload_schema(!left_is_build).len()
             && partitions.iter().all(|p| {
                 p.table
                     .as_ref()
                     .is_none_or(|t| t.hash_table.num_keys() as usize == t.payload.height())
             });
+        let few_build_columns = params.payload_schema(left_is_build).len()
+            <= params.payload_schema(!left_is_build).len();
+        // To preserve the order of the probe rows, these are probed per partition as well and put
+        // back in order, if that is possible without splitting the output.
+        let reorder = params.preserve_order_probe && unique_build;
+        if reorder {
+            out.limit = IdxSize::MAX as usize;
+        }
 
         // A simple estimate used to size reserves.
         let mut selectivity_estimate = 1.0;
@@ -588,7 +608,7 @@ impl ProbePartitions {
                 Morsel::new_unregistered(out_df, out_seq, src_token.clone())
             };
 
-            if params.preserve_order_probe {
+            if params.preserve_order_probe && !reorder {
                 // To preserve the order we can't do bulk probes per partition and must follow
                 // the order of the probe morsel. We can still group probes that are
                 // consecutively on the same partition.
@@ -691,7 +711,7 @@ impl ProbePartitions {
                     }
                 }
 
-                if unique_build && out.len() == df_height {
+                if reorder || (unique_build && few_build_columns && out.len() == df_height) {
                     let out_df = out.take_in_probe_order(&frame.frame, params);
                     if send.send(new_morsel(out_df)).await.is_err() {
                         return Ok(max_seq);

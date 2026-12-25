@@ -362,6 +362,7 @@ impl ParquetReadImpl {
         // is shared across files in the scan.
         let last_morsel_pipelines = self.config.last_morsel_pipelines;
         let disable_morsel_split = self.disable_morsel_split;
+        let split_wide_rows = self.split_wide_rows;
         let task_metrics = self.task_metrics.as_deref();
         let distribute_task = executor::spawn(TaskPriority::High, task_metrics, async move {
             let mut morsel_seq = MorselSeq::default();
@@ -423,6 +424,7 @@ impl ParquetReadImpl {
                 for df in split_to_morsels(
                     &df,
                     ideal_morsel_size,
+                    split_wide_rows,
                     next.is_none(),
                     last_morsel_pipelines,
                 ) {

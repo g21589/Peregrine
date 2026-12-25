@@ -23,6 +23,9 @@ pub trait FileReaderBuilder: Debug + Send + Sync + 'static {
 
     fn set_io_metrics(&self, _io_metrics: Arc<IOMetrics>) {}
 
+    /// Lets readers return wide rows in smaller morsels, see `split_to_morsels`.
+    fn set_split_wide_rows(&self) {}
+
     #[cfg(feature = "python")]
     fn downcast_as_external_python_reader(
         &self,

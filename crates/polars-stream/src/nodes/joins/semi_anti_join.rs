@@ -26,7 +26,8 @@ use super::runtime_filter::{KeyFilterBuilder, RuntimeFilters};
 use super::utils::{JoinSampleStats, LEFT_BUILD_MARGIN, UNIQUE_BUILD_MARGIN};
 use super::{
     BufferedStream, LOPSIDED_ESTIMATE_FACTOR, LOPSIDED_SAMPLE_FACTOR, build_side_left,
-    emit_morsel_size, sample_sink, select_key_columns, send_frames,
+    emit_morsel_size, estimated_shorter_left, is_estimated_shorter, sample_sink,
+    select_key_columns, send_frames,
 };
 use crate::expression::StreamExpr;
 use crate::nodes::compute_node_prelude::*;
@@ -180,7 +181,10 @@ impl SemiAntiJoinNode {
         } else {
             // A forced side never samples, so this names a preferred one.
             let only_side = if params.runtime_filters.is_empty() {
-                None
+                params
+                    .planned_build_left()
+                    .or_else(|| estimated_shorter_left(params.estimated_rows))
+                    .filter(|left| !left)
             } else {
                 params.planned_build_left()
             };
@@ -214,8 +218,9 @@ struct SampleState {
     /// The number of rows each side may sample.
     limits: [Arc<RelaxedCell<usize>>; 2],
     /// The only side being read: the preferred build side of a join with runtime
-    /// filters, until it ends or reaches the sample limit. A side that ends is
-    /// complete, so its keys are published before the other side is read.
+    /// filters, or a right side that is preferred or estimated to be much shorter,
+    /// until it ends or reaches the sample limit. A side that ends is complete, so
+    /// its keys are published before the other side is read.
     only_side: Option<bool>,
     /// Keeps the sampled morsels spillable.
     spill_ctx: MostRecentSpillContext,
@@ -261,9 +266,19 @@ impl SampleState {
                 if config::verbose() {
                     eprintln!("preferred build side done with {len} rows, publishing its keys");
                 }
-                self.publish_runtime_filters(left, params, state)?;
-                // Nothing can match an empty side; the other side is never read.
-                if len == 0 {
+                if !params.runtime_filters.is_empty() {
+                    self.publish_runtime_filters(left, params, state)?;
+                }
+                // Nothing can match an empty side; the other side is never read. The left side
+                // isn't sampled either if the plan says that it is much larger than the right
+                // one, unless the runtime filters can make it smaller.
+                let is_smaller = !left
+                    && params.runtime_filters.is_empty()
+                    && (params.planned_build_left() == Some(false)
+                        || (params.estimated_rows).is_some_and(|[left_rows, _]| {
+                            is_estimated_shorter(len as u64, left_rows)
+                        }));
+                if len == 0 || is_smaller {
                     return Ok(Some(self.start_build(left, params, state, spill_ctx)?));
                 }
             } else {

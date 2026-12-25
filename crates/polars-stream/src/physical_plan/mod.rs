@@ -36,7 +36,7 @@ use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
 use polars_plan::plans::{
     AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR, IRAggExpr, IRFunctionExpr,
 };
-use polars_plan::utils::aexpr_to_leaf_names_iter;
+use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
 
 use crate::compressed_table::CompressedTable;
 
@@ -1193,6 +1193,34 @@ fn drop_unused_window_columns(
     });
 }
 
+/// Lets scans return wide rows in smaller morsels to save memory, unless that can change the last
+/// digits of a sum: these should not depend on which other columns are read.
+fn split_wide_rows(
+    roots: Vec<PhysNodeKey>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+    expr_arena: &Arena<AExpr>,
+) {
+    let mut reduces_floats = false;
+    let mut readers = Vec::new();
+    visit_nodes_mut(roots, phys_sm, |key, phys_sm| match phys_sm[key].kind() {
+        PhysNodeKind::Reduce { exprs, .. } => {
+            reduces_floats |= exprs
+                .iter()
+                .any(|e| has_aexpr(e.node(), expr_arena, adds_floats));
+        },
+        PhysNodeKind::MultiScan {
+            file_reader_builder,
+            ..
+        } => readers.push(file_reader_builder.clone()),
+        _ => {},
+    });
+    if !reduces_floats {
+        for reader in readers {
+            reader.set_split_wide_rows();
+        }
+    }
+}
+
 /// Sets `rechunk_input` on any `Select` node directly feeding into a `GroupBy`.
 ///
 /// The group-by consumes the selected key/aggregation columns in bulk, so it is
@@ -1245,6 +1273,7 @@ pub fn build_physical_plan(
     split_multiplexers(vec![phys_root.node], phys_sm, &mut phys_to_ir);
     fuse_drops(vec![phys_root.node], phys_sm, &mut phys_to_ir);
     drop_unused_window_columns(vec![phys_root.node], phys_sm, expr_arena);
+    split_wide_rows(vec![phys_root.node], phys_sm, expr_arena);
 
     // TODO: remove this after fusing pre-select into group-by node.
     rechunk_group_by_inputs(vec![phys_root.node], phys_sm);
