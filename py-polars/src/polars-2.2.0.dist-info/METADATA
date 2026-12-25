@@ -1,0 +1,51 @@
+Metadata-Version: 2.1
+Name: polars
+Version: 2.2.0
+Summary: Marks Polars as installed. The `polars` package comes from Peregrine, a fork of it.
+Home-page: https://github.com/g21589/Peregrine
+Provides-Extra: numpy
+Requires-Dist: peregrine-df[numpy]; extra == "numpy"
+Provides-Extra: pandas
+Requires-Dist: peregrine-df[pandas]; extra == "pandas"
+Provides-Extra: pyarrow
+Requires-Dist: peregrine-df[pyarrow]; extra == "pyarrow"
+Provides-Extra: pydantic
+Requires-Dist: peregrine-df[pydantic]; extra == "pydantic"
+Provides-Extra: calamine
+Requires-Dist: peregrine-df[calamine]; extra == "calamine"
+Provides-Extra: openpyxl
+Requires-Dist: peregrine-df[openpyxl]; extra == "openpyxl"
+Provides-Extra: xlsx2csv
+Requires-Dist: peregrine-df[xlsx2csv]; extra == "xlsx2csv"
+Provides-Extra: xlsxwriter
+Requires-Dist: peregrine-df[xlsxwriter]; extra == "xlsxwriter"
+Provides-Extra: excel
+Requires-Dist: peregrine-df[excel]; extra == "excel"
+Provides-Extra: adbc
+Requires-Dist: peregrine-df[adbc]; extra == "adbc"
+Provides-Extra: connectorx
+Requires-Dist: peregrine-df[connectorx]; extra == "connectorx"
+Provides-Extra: sqlalchemy
+Requires-Dist: peregrine-df[sqlalchemy]; extra == "sqlalchemy"
+Provides-Extra: database
+Requires-Dist: peregrine-df[database]; extra == "database"
+Provides-Extra: fsspec
+Requires-Dist: peregrine-df[fsspec]; extra == "fsspec"
+Provides-Extra: deltalake
+Requires-Dist: peregrine-df[deltalake]; extra == "deltalake"
+Provides-Extra: iceberg
+Requires-Dist: peregrine-df[iceberg]; extra == "iceberg"
+Provides-Extra: async
+Requires-Dist: peregrine-df[async]; extra == "async"
+Provides-Extra: cloudpickle
+Requires-Dist: peregrine-df[cloudpickle]; extra == "cloudpickle"
+Provides-Extra: graph
+Requires-Dist: peregrine-df[graph]; extra == "graph"
+Provides-Extra: plot
+Requires-Dist: peregrine-df[plot]; extra == "plot"
+Provides-Extra: style
+Requires-Dist: peregrine-df[style]; extra == "style"
+Provides-Extra: timezone
+Requires-Dist: peregrine-df[timezone]; extra == "timezone"
+Provides-Extra: all
+Requires-Dist: peregrine-df[all]; extra == "all"

@@ -784,6 +784,12 @@ impl PyLazyFrame {
             .map(Into::into)
     }
 
+    /// See [`LazyFrame::copies_large_frame`].
+    #[cfg(feature = "streaming")]
+    fn copies_large_frame(&self, min_bytes: usize) -> bool {
+        self.ldf.read().copies_large_frame(min_bytes)
+    }
+
     /// The size of all files and buffers that this plan reads, if it is known.
     #[cfg(feature = "streaming")]
     fn source_size(&self, py: Python<'_>) -> PyResult<Option<u64>> {

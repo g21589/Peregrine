@@ -5,6 +5,9 @@
 //! number of bytes of dirty pages first. The tracked memory counts a reallocation
 //! at its new size, so the old allocations that moving reallocations still hold
 //! are added separately.
+//!
+//! mimalloc, the allocator on Windows, has no such hook. It returns unused pages after
+//! some milliseconds instead of a second.
 
 #[cfg(all(
     feature = "fast_alloc",
@@ -94,17 +97,49 @@ pub(crate) use jemalloc::install;
 ))]
 pub use jemalloc::release_unused_memory;
 
-/// Other allocators return unused memory on their own.
-#[cfg(not(all(
+#[cfg(all(
     feature = "fast_alloc",
-    target_family = "unix",
-    not(target_os = "emscripten"),
-)))]
+    any(not(target_family = "unix"), target_os = "emscripten"),
+))]
+mod mimalloc {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// `mi_option_purge_delay` in `mimalloc.h`: milliseconds until unused pages are returned.
+    const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+    /// Without any delay, queries take 10% longer, as most pages are soon needed again.
+    const PURGE_DELAY_MS: i32 = 10;
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    /// Returns the unused memory of this thread, also from pages that it keeps for later.
+    pub fn release_unused_memory() {
+        unsafe { libmimalloc_sys::mi_collect(true) }
+    }
+
+    /// Called from the allocator, so it must not allocate or read the config.
+    pub(crate) fn install() {
+        if !INSTALLED.swap(true, Ordering::Relaxed) {
+            // Does nothing if the user has set `MIMALLOC_PURGE_DELAY`.
+            unsafe { libmimalloc_sys::mi_option_set_default(PURGE_DELAY, PURGE_DELAY_MS) };
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "fast_alloc",
+    any(not(target_family = "unix"), target_os = "emscripten"),
+))]
+pub(crate) use mimalloc::install;
+#[cfg(all(
+    feature = "fast_alloc",
+    any(not(target_family = "unix"), target_os = "emscripten"),
+))]
+pub use mimalloc::release_unused_memory;
+
+/// The allocator of the system decides when to return unused memory.
+#[cfg(not(feature = "fast_alloc"))]
 pub fn release_unused_memory() {}
 
-#[cfg(not(all(
-    feature = "fast_alloc",
-    target_family = "unix",
-    not(target_os = "emscripten"),
-)))]
+#[cfg(not(feature = "fast_alloc"))]
 pub(crate) fn install() {}

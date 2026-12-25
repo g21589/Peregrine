@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools>=70.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -41,8 +41,8 @@ Documentation = "https://docs.pola.rs/api/python/stable/reference/index.html"
 
 [project.optional-dependencies]
 # NOTE: keep this list in sync with show_versions() and requirements-dev.txt
-# Leaves out the extras of Polars whose packages depend on `polars` itself. Installing that
-# would overwrite the files of Peregrine.
+# Leaves out the extras of Polars for the GPU engine and Polars Cloud, which are not available,
+# and for other runtimes. `src/polars-*.dist-info/METADATA` lists the same extras.
 # Interop
 numpy = ["numpy >= 1.16.0"]
 pandas = ["pandas", "peregrine-df[pyarrow]"]

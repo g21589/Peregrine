@@ -20,9 +20,6 @@ REPOSITORY = "https://github.com/pola-rs/polars"
 
 # Tests that cannot pass on Peregrine, with the reason.
 KNOWN_DIFFERENCES = {
-    "tests.unit.meta.test_init::test_version": (
-        "looks up the distribution `polars`, which Peregrine installs as `peregrine-df`"
-    ),
     # The same queries are in Peregrine's copy of this test, which compares their results.
     **{
         "tests.unit.streaming.test_streaming_sort"

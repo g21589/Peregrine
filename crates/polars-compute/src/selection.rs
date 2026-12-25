@@ -27,6 +27,10 @@ const SELECT_MAX_DRAWS: usize = 64 * SELECT_SAMPLE_LEN;
 /// Three standard deviations of the position in the sample of the value at a rank, at most
 /// `sqrt(SELECT_SAMPLE_LEN) / 2` each.
 const SELECT_SLACK: usize = 3 * SELECT_SAMPLE_LEN.isqrt() / 2;
+/// From this many values on, ranks that lie far apart are selected from up to
+/// [`SELECT_MAX_BRACKETS`] brackets, which saves a copy of all values.
+const SELECT_MIN_BRACKETS_LEN: usize = 1 << 20;
+const SELECT_MAX_BRACKETS: usize = 5;
 
 /// A value with an unsigned integer key that orders like the value under `TotalOrd`, breaking
 /// some of its ties.
@@ -376,9 +380,41 @@ fn select_keys<K: Key>(
         select_many_unstable(&mut valid, ranks, out);
         return SelectPath::Sequential;
     }
-    let rank = ranks[ranks.len() / 2];
-    if let Some(bracket) = sample_bracket(draw_sample(blocks, 0), n_valid, rank) {
-        return select_blocks(blocks, bracket, n_valid, ranks, out);
+    let sample = draw_sample(blocks, 0);
+    let bracket_of = |ranks: &[usize]| {
+        let rank = ranks[ranks.len() / 2];
+        sample_bracket(sample.clone(), n_valid, rank)
+    };
+    if let Some(bracket) = bracket_of(ranks) {
+        let runs: Vec<&[usize]> = if are_near(ranks, n_valid) {
+            vec![ranks]
+        } else if n_valid >= SELECT_MIN_BRACKETS_LEN {
+            // Ranks further apart would often fall outside of the bracket of the middle one.
+            let max_distance = max_rank_distance(n_valid) / 8;
+            ranks
+                .chunk_by(|a, b| (b - a) as u64 <= max_distance)
+                .collect()
+        } else {
+            vec![]
+        };
+        // The sample most likely has a value on either side of ranks this far from the ends.
+        let margin = 8 * n_valid.div_ceil(SELECT_SAMPLE_LEN);
+        let is_sampled = |ranks: &[usize]| {
+            ranks[0] >= margin && ranks[ranks.len() - 1] < n_valid.saturating_sub(margin)
+        };
+        let use_brackets =
+            runs.len() == 1 || (2..=SELECT_MAX_BRACKETS).contains(&runs.len()) && is_sampled(ranks);
+        if use_brackets {
+            let runs = runs
+                .into_iter()
+                .map(|ranks| (ranks, bracket_of(ranks).expect("the sample is full")))
+                .collect::<Vec<_>>();
+            if select_in_brackets(blocks, &runs, n_valid, out) {
+                return SelectPath::Bracket;
+            }
+        }
+        split_and_select(blocks, bracket, n_valid, ranks, out);
+        return SelectPath::Split;
     }
     // Too few of the drawn values counted, so select from a copy of only those that do.
     let mut valid: Vec<Vec<K>> = (0..blocks.n_blocks())
@@ -395,69 +431,95 @@ fn select_keys<K: Key>(
     SelectPath::Unsampled
 }
 
-/// [`select_keys`] on `blocks`, given the [`sample_bracket`] of their middle rank.
-fn select_blocks<K: Key>(
-    blocks: &dyn KeyBlocks<K>,
-    (lo, hi, repeats): (K, K, bool),
-    n_valid: usize,
-    ranks: &[usize],
-    out: &mut [K],
-) -> SelectPath {
-    let len = n_valid;
-    let mid = ranks.len() / 2;
+/// Half of the slack of a bracket, as a distance between ranks of `len` values.
+fn max_rank_distance(len: usize) -> u64 {
+    // In `u64`, as the product overflows a 32-bit `usize` from a few million values.
+    len as u64 * SELECT_SLACK as u64 / (2 * SELECT_SAMPLE_LEN as u64)
+}
 
-    // Ranks within half the slack of the middle one keep at least half the slack (1.5 standard
-    // deviations) on either side of the bracket, so they most likely lie from `lo` to `hi` and only
-    // the values between them need copying; with repeated values, those equal to either are only
-    // counted.
-    // Compared in `u64`, as the products overflow a 32-bit `usize` from a few million values.
-    let near = |r: usize| {
-        2 * r.abs_diff(ranks[mid]) as u64 * SELECT_SAMPLE_LEN as u64
-            <= len as u64 * SELECT_SLACK as u64
-    };
-    if near(ranks[0]) && near(ranks[ranks.len() - 1]) {
-        let mut between: Vec<(Vec<K>, [usize; 5])> = (0..blocks.n_blocks())
-            .into_par_iter()
-            .map_init(
-                || Vec::with_capacity(SELECT_BLOCK_LEN),
-                |scratch, block| {
-                    let counts = blocks.copy_between(block, lo, hi, repeats, scratch);
-                    (scratch.clone(), counts)
-                },
-            )
-            .collect();
-        let [below, eq_lo, n_between, eq_hi, valid] = between
+/// Whether all `ranks` of `len` values most likely lie in the bracket of the middle one.
+///
+/// Ranks within half the slack of the middle one keep at least half the slack (1.5 standard
+/// deviations) on either side of the bracket.
+fn are_near(ranks: &[usize], len: usize) -> bool {
+    let mid = ranks[ranks.len() / 2];
+    let near = |r: usize| r.abs_diff(mid) as u64 <= max_rank_distance(len);
+    near(ranks[0]) && near(ranks[ranks.len() - 1])
+}
+
+/// [`select_keys`] on `blocks`, given consecutive runs of ranks, each with the [`sample_bracket`]
+/// that it most likely lies in. Returns whether it does; if not, `out` holds nothing of use.
+///
+/// Only the values between the bounds of a bracket need copying; with repeated values, those equal
+/// to either are only counted.
+#[allow(clippy::type_complexity)]
+fn select_in_brackets<K: Key>(
+    blocks: &dyn KeyBlocks<K>,
+    runs: &[(&[usize], (K, K, bool))],
+    len: usize,
+    mut out: &mut [K],
+) -> bool {
+    let mut copies: Vec<Vec<(Vec<K>, [usize; 5])>> = (0..blocks.n_blocks())
+        .into_par_iter()
+        .map_init(
+            || Vec::with_capacity(SELECT_BLOCK_LEN),
+            |scratch, block| {
+                runs.iter()
+                    .map(|(_, (lo, hi, repeats))| {
+                        let counts = blocks.copy_between(block, *lo, *hi, *repeats, scratch);
+                        (scratch.clone(), counts)
+                    })
+                    .collect()
+            },
+        )
+        .collect();
+    for (i, (ranks, (lo, hi, _))) in runs.iter().enumerate() {
+        let (out_run, rest) = out.split_at_mut(ranks.len());
+        out = rest;
+        let [below, eq_lo, n_between, eq_hi, valid] = copies
             .iter()
-            .fold([0; 5], |acc, (_, n)| std::array::from_fn(|i| acc[i] + n[i]));
+            .map(|runs| runs[i].1)
+            .fold([0; 5], |acc, n| std::array::from_fn(|i| acc[i] + n[i]));
         assert_eq!(valid, len);
         let (to_between, to_hi) = (below + eq_lo, below + eq_lo + n_between);
-        if below <= ranks[0] && ranks[ranks.len() - 1] < to_hi + eq_hi {
-            let first_between = ranks.partition_point(|&r| r < to_between);
-            let first_hi = ranks.partition_point(|&r| r < to_hi);
-            let (out_lo, rest) = out.split_at_mut(first_between);
-            let (out_between, out_hi) = rest.split_at_mut(first_hi - first_between);
-            out_lo.fill(lo);
-            out_hi.fill(hi);
-            let segs = between
-                .iter_mut()
-                .filter(|(v, _)| !v.is_empty())
-                .map(|(v, _)| &mut v[..])
-                .collect();
-            let ranks_between = &ranks[first_between..first_hi];
-            let k = ranks.len();
-            select_part(
-                segs,
-                n_between,
-                len,
-                ranks_between,
-                k,
-                to_between,
-                out_between,
-            );
-            return SelectPath::Bracket;
+        if ranks[0] < below || to_hi + eq_hi <= ranks[ranks.len() - 1] {
+            return false;
         }
+        let first_between = ranks.partition_point(|&r| r < to_between);
+        let first_hi = ranks.partition_point(|&r| r < to_hi);
+        let (out_lo, rest) = out_run.split_at_mut(first_between);
+        let (out_between, out_hi) = rest.split_at_mut(first_hi - first_between);
+        out_lo.fill(*lo);
+        out_hi.fill(*hi);
+        let segs = copies
+            .iter_mut()
+            .map(|runs| &mut runs[i].0[..])
+            .filter(|v| !v.is_empty())
+            .collect();
+        let ranks_between = &ranks[first_between..first_hi];
+        let k = ranks.len();
+        select_part(
+            segs,
+            n_between,
+            len,
+            ranks_between,
+            k,
+            to_between,
+            out_between,
+        );
     }
+    true
+}
 
+/// [`select_keys`] on a copy of the values in `blocks`, split in three around the
+/// [`sample_bracket`] of the middle rank.
+fn split_and_select<K: Key>(
+    blocks: &dyn KeyBlocks<K>,
+    (lo, hi, _): (K, K, bool),
+    len: usize,
+    ranks: &[usize],
+    out: &mut [K],
+) {
     let mut copies: Vec<(Vec<K>, [usize; 3])> = (0..blocks.n_blocks())
         .into_par_iter()
         .map(|block| {
@@ -473,7 +535,6 @@ fn select_blocks<K: Key>(
         push_split(&mut parts, copy, *sizes);
     }
     select_split(parts, lo, hi, len, ranks, 0, out);
-    SelectPath::Split
 }
 
 /// Writes the value at each of the `k` strictly ascending `ranks` (all below `v.len()`) of `v`
@@ -1070,6 +1131,40 @@ mod tests {
             ),
         ] {
             assert_eq!(check_masked(v, &mask[..v.len()], &ranks), path);
+        }
+    }
+
+    #[test]
+    fn test_select_many_in_brackets() {
+        let mut rng = SmallRng::seed_from_u64(0);
+        let n = SELECT_MIN_BRACKETS_LEN / 8 * 9;
+        let masks = [1.0, 0.95].map(|share| (0..n).map(|_| rng.random_bool(share)).collect());
+        let distinct: Vec<i64> = (0..n)
+            .map(|_| rng.random_range(i64::MIN..i64::MAX))
+            .collect();
+        let few_values: Vec<i64> = (0..n).map(|_| rng.random_range(0..5)).collect();
+        for mask in masks as [Vec<bool>; 2] {
+            let n_valid = mask.iter().filter(|m| **m).count();
+            let last = n_valid - 1;
+            let quarters = [last / 4, last / 4 + 1, last / 2, last / 4 * 3];
+            let tails = [last / 100, last / 2, last / 100 * 99];
+            // As far apart as ranks of one bracket can be.
+            let step = max_rank_distance(n_valid) as usize / 8;
+            let close = [0, step, 2 * step + 1, 3 * step + 1].map(|i| last / 3 + i);
+            for ranks in [&quarters[..], &tails, &close] {
+                for v in [&distinct, &few_values] {
+                    let path = check_masked(v, &mask, ranks);
+                    assert_eq!(path, SelectPath::Bracket, "{ranks:?}");
+                }
+            }
+            let many: Vec<usize> = (1..SELECT_MAX_BRACKETS + 2)
+                .map(|i| i * last / (SELECT_MAX_BRACKETS + 2))
+                .collect();
+            // The sample tells nothing about the first and last values.
+            let ends = [0, last / 2, last];
+            for ranks in [&many[..], &ends] {
+                assert_eq!(check_masked(&distinct, &mask, ranks), SelectPath::Split);
+            }
         }
     }
 }

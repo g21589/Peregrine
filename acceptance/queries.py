@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 
 @dataclass(frozen=True)
 class Query:
@@ -234,6 +236,32 @@ def session_derived(pl, data):
         pl.DataFrame({"category": ["rows"], "value": [float(clean.height)]}),
     ]
     return pl.concat([r.with_columns(step=pl.lit(i)) for i, r in enumerate(results)])
+
+
+@query(float_sum=True)
+def in_memory(pl, data):
+    """Many operations on data that the program has made itself, instead of reading it."""
+    n = pl.scan_parquet(data / "fact.parquet").select(pl.len()).collect().item()
+    rng = np.random.default_rng(0)
+    df = pl.DataFrame(
+        {
+            "id": np.arange(n),
+            "key_low": rng.integers(0, 500, n),
+            "key_high": rng.integers(0, n // 4, n),
+            "price": rng.random(n) * 100,
+            "qty": rng.integers(1, 100, n).astype(np.int32),
+        }
+    )
+    by_price = df.sort("price", "id")
+    large = df.filter(pl.col("qty") > 10)
+    per_key = df.group_by("key_high").agg(total=pl.col("price").sum())
+    joined = df.join(per_key, on="key_high", how="left")
+    results = [
+        by_price.group_by("key_low").agg(value=pl.col("price").first()),
+        large.group_by("key_low").agg(value=pl.col("price").mean()),
+        joined.group_by("key_low").agg(value=pl.col("total").mean()),
+    ]
+    return pl.concat([r.sort("key_low") for r in results])
 
 
 @query(float_sum=True)
