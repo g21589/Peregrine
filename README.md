@@ -30,6 +30,9 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   the same DataFrame do not become slow. All that is kept is compressed, unless it is small.
 - An operation that has to run at once, as it can fail or needs whole columns, keeps its result
   compressed too. If it only adds columns, just these are computed, large ones one at a time.
+- A DataFrame that does not come from a file, such as `pl.DataFrame(dict)` or `from_pandas()`, is
+  held as it is. Filters, sorts, joins and group-bys of a large one run on the streaming engine and
+  keep their results compressed.
 - A column on its own, `df["price"]`, is not read either until its values are needed. So
   `df.filter(df["price"] > 50)` and `(df["price"] * df["qty"]).sum()` hold only a few rows at a
   time. Functions that need the values as they are, such as `to_numpy()`, read this column.

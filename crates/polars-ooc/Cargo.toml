@@ -28,6 +28,7 @@ thread_local = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(any(not(target_family = "unix"), target_os = "emscripten"))'.dependencies]
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"], optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
 # Feature background_threads is unsupported on MacOS (https://github.com/jemalloc/jemalloc/issues/843).
@@ -47,4 +48,4 @@ workspace = true
 
 [features]
 default = ["fast_alloc"]
-fast_alloc = ["dep:mimalloc", "dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
+fast_alloc = ["dep:libmimalloc-sys", "dep:mimalloc", "dep:tikv-jemallocator", "dep:tikv-jemalloc-sys"]
