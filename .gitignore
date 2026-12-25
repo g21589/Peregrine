@@ -1,5 +1,77 @@
-.acceptance/
+*.iml
+*.ipynb
+*.pdb
+*.pyd
+*.so
+.ENV
+.env*
+.ipynb_checkpoints/
+.python-version
+.yarn/
+_polars_runtime*/
+coverage.lcov
+coverage.xml
+polars/vendor
+profile.json
+
+# OS
+.DS_Store
+
+# IDE
+.emacs*
+.idea/
+.vim
+.vs
+.vscode/
+
+# Python
+*.egg-info
+.coverage
+.hypothesis/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.venv*/
 __pycache__/
-*.pyc
-/target/
-.venv/
+
+# Rust
+debug/
+target/
+.cargo/config.generated.toml
+.cargo/config.local.toml
+*.rs.bk
+
+# Data
+*.csv
+*.feather
+*.parquet
+*.tbl
+
+# Project
+/docs/assets/data/*
+/docs/assets/people.md
+!/docs/assets/data/alltypes_plain.parquet
+!/docs/assets/data/apple_stock.csv
+!/docs/assets/data/iris.csv
+!/docs/assets/data/monopoly_props_groups.csv
+!/docs/assets/data/monopoly_props_prices.csv
+!/docs/assets/data/orders.ndjson
+!/docs/assets/data/pokemon.csv
+!/docs/assets/data/reddit.csv
+
+# User specific source setups
+# You can put anything here that needs to be done to prepare your env.
+.user_env.*
+site/
+
+# Misc AI
+.ai/
+.claude/
+.codex/
+AGENTS.md
+CLAUDE.md
+superpowers/
+tasks/
+
+# Peregrine
+.acceptance/
