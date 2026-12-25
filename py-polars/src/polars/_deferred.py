@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 import polars._plr as plr
 import polars._reexport as pl
 from polars import functions as F
-from polars._utils.wrap import wrap_ldf
+from polars._utils.wrap import wrap_df, wrap_ldf
 from polars.datatypes import Array, Boolean, Categorical, Date, Enum, Struct
 from polars.exceptions import PolarsError
 
@@ -375,9 +375,10 @@ def read_files(
     scan: LazyFrame, select: Callable[[LazyFrame], LazyFrame]
 ) -> DataFrame | None:
     """
-    Return the deferred contents of the files that a plan scans.
+    Return the contents of the files that a plan scans, deferred if they are large.
 
-    Returns `None` if the caller has to read them: they are small or not local files.
+    Returns `None` if the caller has to read them, as they cannot be deferred or as an
+    error has to be raised.
 
     Parameters
     ----------
@@ -409,13 +410,46 @@ def read_files(
     except Exception:
         # Reading the files raises the right error.
         return None
-    if size < min_bytes:
-        if size < MIN_SMALL_SIZE:
-            return None
-        if _small_files_size < min_bytes:
+    if size < min_bytes and (size < MIN_SMALL_SIZE or _small_files_size < min_bytes):
+        if size >= MIN_SMALL_SIZE:
             _small_files_size += size
-            return None
+        return select(scan)._collect_eager()
     return frame(deferred)
+
+
+def read(plan: LazyFrame) -> DataFrame:
+    """
+    Read files at once, and keep their contents compressed if they are large.
+
+    Reading a part of a text file takes as long as reading all of it, and this has to
+    raise an error if any part of it is invalid.
+    """
+    df = _read_compressed(plan)
+    return plan._collect_eager() if df is None else df
+
+
+def _read_compressed(plan: LazyFrame) -> DataFrame | None:
+    global _small_files_size
+
+    min_bytes = min_size()
+    if min_bytes == float("inf"):
+        return None
+    try:
+        size = plan._ldf.source_size()
+        if size is not None and size < min(min_bytes, MIN_SMALL_SIZE):
+            return None
+        if _small_files_size >= min_bytes:
+            min_bytes = min(min_bytes, MIN_SMALL_SIZE)
+        contents, compressed = plan._ldf.collect_compressed(int(min_bytes))
+    except Exception:
+        # Reading the files again raises the right error.
+        return None
+    if contents is not None:
+        df = wrap_df(contents)
+        _small_files_size += df.estimated_size()
+        return df
+    ldf, height = compressed
+    return frame(Deferred(wrap_ldf(ldf), height, []))
 
 
 def _row_width(schema: Schema) -> float:

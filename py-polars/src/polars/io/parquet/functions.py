@@ -333,7 +333,7 @@ def read_parquet(
         name, offset = row_index
         lf = lf.with_row_index(name, offset)
 
-    return lf._collect_eager()
+    return _deferred.read(lf)
 
 
 def _read_parquet_with_pyarrow(

@@ -747,6 +747,29 @@ impl PyLazyFrame {
             .map(Into::into)
     }
 
+    /// The size of all files and buffers that this plan reads, if it is known.
+    #[cfg(feature = "streaming")]
+    fn source_size(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        py.enter_polars(|| self.ldf.read().source_size())
+    }
+
+    /// Runs this plan. Returns the result, or a plan that reads it and its height if it takes
+    /// `min_bytes` or more and is kept compressed.
+    #[cfg(feature = "streaming")]
+    fn collect_compressed(
+        &self,
+        py: Python<'_>,
+        min_bytes: usize,
+    ) -> PyResult<(Option<PyDataFrame>, Option<(Self, usize)>)> {
+        let ldf = self.ldf.read().clone();
+        Ok(
+            match py.enter_polars(|| ldf.collect_compressed(min_bytes))? {
+                Collected::Plain(df) => (Some(df.into()), None),
+                Collected::Compressed { scan, height } => (None, Some((scan.into(), height))),
+            },
+        )
+    }
+
     #[pyo3(signature = (engine, lambda_post_opt))]
     fn collect(
         &self,

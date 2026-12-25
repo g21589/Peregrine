@@ -7,6 +7,7 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 
 import polars._reexport as pl
 import polars.functions as F
+from polars import _deferred
 from polars._utils.expired import RemovedParameter, RenamedParameter, removed_parameters
 from polars._utils.unstable import issue_unstable_warning
 from polars._utils.various import (
@@ -528,7 +529,7 @@ def read_csv(
         name, offset = row_index
         lf = lf.with_row_index(name, offset)
 
-    return lf._collect_eager()
+    return _deferred.read(lf)
 
 
 @removed_parameters(

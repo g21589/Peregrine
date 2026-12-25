@@ -30,7 +30,9 @@ impl CompressedTableBuilder {
         assert!(self.height.is_multiple_of(CompressedTable::BLOCK_ROWS));
         self.height += df.height();
         self.pending.push(df);
-        if self.pending.len() >= 2 * RAYON.current_num_threads() {
+        // Enough columns to compress for every thread.
+        let n_columns = self.pending[0].width() * self.pending.len();
+        if n_columns >= 4 * RAYON.current_num_threads() {
             self.compress();
         }
     }
@@ -112,6 +114,12 @@ impl CompressedTable {
 
     pub fn contains(&self, name: &str) -> bool {
         self.columns.contains_key(name)
+    }
+
+    /// Whether a column can be flagged as sorted when it is read.
+    pub fn may_be_flagged_as_sorted(&self, name: &str) -> bool {
+        let mut blocks = self.columns[name].iter();
+        blocks.all(|block| block.is_flagged_as_sorted())
     }
 
     /// Adds the columns of a table with as many rows.

@@ -90,8 +90,8 @@ impl LineBatchSource {
             verbose: _,
         } = self;
 
-        // Batches are larger than the analyzed blocks, since every batch has a fixed overhead
-        // downstream. Small sizes in debug mode to exercise the boundary logic in tests.
+        // A segment has to give several batches of about the same size, or some pipelines get much
+        // more work than others. Small sizes in debug mode to exercise the boundary logic in tests.
         let (initial_size, max_block_size, max_batch_size, max_segment_size) =
             if cfg!(debug_assertions) {
                 (7, 128, 300, 997)
@@ -99,7 +99,7 @@ impl LineBatchSource {
                 (
                     ByteSourceReader::<ReaderSource>::initial_read_size(),
                     ByteSourceReader::<ReaderSource>::ideal_read_size(),
-                    4 * ByteSourceReader::<ReaderSource>::ideal_read_size(),
+                    ByteSourceReader::<ReaderSource>::ideal_read_size(),
                     usize::MAX,
                 )
             };
@@ -175,7 +175,6 @@ impl LineBatchSource {
                     };
                     spawn_segment = next_segment;
                     spawn_offset = 0;
-                    block_size = initial_size;
                 }
 
                 let block = spawn_offset..(spawn_offset + block_size).min(spawn_segment.len());

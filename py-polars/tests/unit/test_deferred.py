@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import os
 import pickle
 from datetime import date, datetime, timedelta
@@ -58,17 +59,25 @@ def is_deferred(df: pl.DataFrame) -> bool:
     return df._deferred is not None
 
 
-def test_small_and_unsupported_sources_are_read_at_once(
-    path: Path, plmonkeypatch: pytest.MonkeyPatch
+def test_small_sources_are_read_at_once(
+    path: Path, df: pl.DataFrame, plmonkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert is_deferred(pl.read_parquet(path))
-    assert is_deferred(pl.read_parquet(str(path)))
-    assert not is_deferred(pl.read_parquet(path, n_rows=3))
-    assert not is_deferred(pl.read_parquet(path.read_bytes()))
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "1")
-    assert not is_deferred(pl.read_parquet(path))
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
-    assert not is_deferred(pl.read_parquet(path))
+    def read() -> list[pl.DataFrame]:
+        return [
+            pl.read_parquet(path),
+            pl.read_parquet(str(path)),
+            # These are read at once, and their contents are kept compressed.
+            pl.read_parquet(path, n_rows=3),
+            pl.read_parquet(path.read_bytes()),
+        ]
+
+    expected = [df, df, df.head(3), df]
+    for min_size, deferred in [("0", True), ("1", False), ("inf", False)]:
+        plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", min_size)
+        frames = read()
+        assert [is_deferred(frame) for frame in frames] == [deferred] * 4
+        for frame, expected_frame in zip(frames, expected, strict=True):
+            assert_frame_equal(frame, expected_frame)
 
 
 def test_metadata_does_not_read(path: Path, df: pl.DataFrame) -> None:
@@ -899,3 +908,103 @@ def test_lazy_plans_of_results(
         copy = pickle.loads(pickle.dumps(query(lf)))
         assert_frame_equal(copy.collect(engine=engine), expected)
     assert is_deferred(result)
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_same_results_for_text(
+    df: pl.DataFrame,
+    tmp_path: Path,
+    operation: Callable[[pl.DataFrame], Any],
+) -> None:
+    df.write_csv(tmp_path / "data.csv")
+    actual = pl.read_csv(tmp_path / "data.csv")
+    assert is_deferred(actual)
+    # Later changes of the file do not matter.
+    (tmp_path / "data.csv").write_text("a,b\n1,x\n")
+    for _ in range(2):
+        assert_same(outcome(lambda: operation(actual)), outcome(lambda: operation(df)))
+
+
+TEXT = "a,b,c,d\n" + "".join(
+    f"{i},{i / 8},2020-01-{i % 28 + 1:02},{'x' * (i % 5)}\n" for i in range(5000)
+)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda path: pl.read_csv(path),
+        lambda path: pl.read_csv(path, try_parse_dates=True),
+        lambda path: pl.read_csv(path, columns=["d", "a"]),
+        lambda path: pl.read_csv(path, columns=[2, 0]),
+        lambda path: pl.read_csv(path, new_columns=["x", "y"]),
+        lambda path: pl.read_csv(path, has_header=False),
+        lambda path: pl.read_csv(path, n_rows=4000),
+        lambda path: pl.read_csv(path, skip_rows=10, has_header=False),
+        lambda path: pl.read_csv(path, row_index_name="n", row_index_offset=3),
+        lambda path: pl.read_csv(path, schema_overrides={"a": pl.String}),
+        lambda path: pl.read_csv(path, null_values=["7", "xx"]),
+        lambda path: pl.read_csv(path, include_file_paths="path"),
+        lambda path: pl.read_csv([path, path]),
+        lambda path: pl.read_csv(path.parent / "*.csv"),
+        lambda path: pl.read_csv(path.read_bytes()),
+        lambda path: pl.read_csv(io.BytesIO(path.read_bytes())),
+        lambda path: pl.read_csv(path, encoding="latin1"),
+        # These fail.
+        lambda path: pl.read_csv(path, schema_overrides={"b": pl.Int64}),
+        lambda path: pl.read_csv(path, schema_overrides={"d": pl.Float64}),
+        lambda path: pl.read_csv(path, columns=["e"]),
+        lambda path: pl.read_csv(path.parent / "missing.csv"),
+        # These start to fail or change late in the file.
+        lambda path: pl.read_csv(path, separator=";", infer_schema_length=1),
+        lambda path: pl.read_ndjson(path.with_suffix(".jsonl")),
+        lambda path: pl.read_ndjson(path.with_suffix(".jsonl"), schema={"a": pl.Int8}),
+        lambda path: pl.read_ndjson(path),
+        lambda path: pl.read_lines(path),
+    ],
+)
+def test_text_files(
+    tmp_path: Path, read: Callable[[Path], Any], plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "data.csv"
+    path.write_text(TEXT)
+    lines = (f'{{"a": {i}, "b": [{i}, null], "c": "{i % 9}"}}\n' for i in range(5000))
+    path.with_suffix(".jsonl").write_text("".join(lines))
+
+    actual = outcome(lambda: read(path))
+    if isinstance(actual, pl.DataFrame):
+        assert is_deferred(actual)
+        first = [actual.head(3), actual.max(), actual.height]
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    expected = outcome(lambda: read(path))
+    if isinstance(expected, pl.DataFrame):
+        assert not is_deferred(expected)
+        assert_same(first, [expected.head(3), expected.max(), expected.height])
+    assert_same(actual, expected)
+
+
+def test_small_text_files(tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch) -> None:
+    plmonkeypatch.setattr(_deferred, "_small_files_size", 0)
+    path = tmp_path / "data.csv"
+    path.write_text(TEXT)
+    n_bytes = pl.read_csv(path).estimated_size()
+    plmonkeypatch.setattr(_deferred, "MIN_SMALL_SIZE", n_bytes // 4)
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", str(1.5 * n_bytes / 1024 / 1024))
+    actual = [is_deferred(pl.read_csv(path)) for _ in range(4)]
+    assert actual == [False, False, True, True]
+    plmonkeypatch.setattr(_deferred, "MIN_SMALL_SIZE", 2 * len(TEXT))
+    assert not is_deferred(pl.read_csv(path))
+
+
+def test_wrapping_cast_of_sorted_column() -> None:
+    df = pl.DataFrame({"a": [-1, 100, 200, 300]}, schema={"a": pl.Int16}).sort("a")
+    wrapped = df["a"].cast(pl.Int8, wrap_numerical=True)
+    assert wrapped.to_list() == [-1, 100, -56, 44]
+    assert wrapped.sort().to_list() == [-56, -1, 44, 100]
+    # The flag is kept if all values fit.
+    assert df["a"].head(2).cast(pl.Int8, wrap_numerical=True).flags["SORTED_ASC"]
+    assert df["a"].cast(pl.Int32, wrap_numerical=True).flags["SORTED_ASC"]
+    floats = (
+        pl.Series([1.5, 2.5, float("nan")]).sort().cast(pl.Int8, wrap_numerical=True)
+    )
+    assert floats.sort().to_list() == [0, 1, 2]

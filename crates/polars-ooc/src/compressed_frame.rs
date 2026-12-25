@@ -99,6 +99,11 @@ impl CompressedFrame {
         Some(column.decompress())
     }
 
+    /// Whether all columns are flagged as sorted.
+    pub fn is_flagged_as_sorted(&self) -> bool {
+        self.columns.iter().all(|c| c.sorted != IsSorted::Not)
+    }
+
     /// The number of bytes this takes up in memory.
     pub fn size(&self) -> usize {
         self.size
