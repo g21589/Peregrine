@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
@@ -167,19 +166,3 @@ def test_regressions() -> None:
     baseline = {"a": "passed", "b": "passed", "c": "failed", "d": "skipped", "e": "passed"}
     candidate = {"a": "passed", "b": "failed", "c": "failed", "d": "failed"}
     assert upstream.regressions(baseline, candidate) == ["b", "e"]
-
-
-def test_alias_shares_modules(tmp_path: Path) -> None:
-    package = tmp_path / "candidate"
-    (package / "sub").mkdir(parents=True)
-    (package / "__init__.py").write_text("name = __name__\n")
-    (package / "sub" / "__init__.py").write_text("class T: ...\n")
-    code = (
-        "import acceptance.alias, polars, polars.sub, candidate.sub\n"
-        "from polars.sub import T\n"
-        "assert polars.name == 'candidate'\n"
-        "assert T is candidate.sub.T and polars.sub is candidate.sub\n"
-        "assert candidate.__spec__.name == 'candidate'\n"
-    )
-    env = {"ACCEPTANCE_MODULE": "candidate", "PYTHONPATH": f"{ROOT}:{tmp_path}"}
-    subprocess.run([sys.executable, "-c", code], env=env, check=True)

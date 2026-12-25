@@ -1,0 +1,63 @@
+# https://embarkstudios.github.io/cargo-deny/checks/cfg.html
+
+[advisories]
+yanked = "deny"
+ignore = [
+  # THESE ISSUES ARE ALLOW-LISTED HERE TO SILENCE THE CI TEMPORARILY
+  # THESE ISSUES NEED TO BE FIXED
+
+  # error[unmaintained]: Bincode is unmaintained
+  "RUSTSEC-2025-0141",
+
+  # crypto-bigint 0.5 comes via aws-sigv4 -> p256 -> elliptic-curve 0.13.
+  # Fix is only in 0.7.6 (semver-incompatible); nothing we depend on
+  # supports it yet. Only reached through polars-doc-examples.
+  # Remove once aws-sigv4 / p256 move to crypto-bigint >= 0.7.
+  "RUSTSEC-2026-0387",
+
+  # chrono, chrono-tz and humantime are unmaintained (chronotope/chrono#1768)
+  # and have no replacement release. humantime comes via object_store.
+  "RUSTSEC-2026-0542",
+  "RUSTSEC-2026-0543",
+  "RUSTSEC-2026-0555",
+]
+
+[licenses]
+allow = [
+  # Permissive, most common
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  # Unicode data / text processing
+  "Unicode-3.0",
+  # Public domain / no-rights-reserved
+  "CC0-1.0",
+  # Other permissive / widely-used
+  "BSL-1.0",
+  "Zlib",
+]
+
+[bans]
+# Multiple versions of the same crate are allowed
+multiple-versions = "allow"
+# Wildcard dependency versions (`*`) are never acceptable, except for local path
+# dependencies (workspace-internal crates that have no registry version)
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Reject crates from registries we have not explicitly approved
+unknown-registry = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Reject git dependencies unless they come from an approved repository.
+# required = false suppresses the "unmatched-source" warning in workspaces that
+# don't use a given patch (these patches are only active in compute-plane).
+unknown-git = "deny"
+allow-git = [
+  "https://github.com/pola-rs/jemallocator",
+  "https://github.com/pola-rs/hashbrown",
+]

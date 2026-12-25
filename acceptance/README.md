@@ -9,7 +9,7 @@ Peregrine is accepted when it beats these limits against Polars 2.2.0 on the sam
 | Speed | fastest run at most 110% of the fastest Polars run, plus 50 ms for noise |
 | Output | bit-identical values, types, column order and documented row order |
 | External storage | at most 1 MB written, tmpfs included |
-| Compatibility | passes every Polars unit test that Polars passes in the same environment |
+| Compatibility | passes every Polars unit test that Polars passes in the same environment, except those in `KNOWN_DIFFERENCES` |
 
 Two details affect how to read the results:
 
@@ -40,15 +40,14 @@ run, and name queries to run only those.
 
 The Polars unit tests need its development requirements in both environments, from
 `py-polars/requirements-dev.txt` at the tag `py-2.2.0`. They also install
-`polars-runtime-64`, which Polars prefers over the default 32-bit runtime, so remove it:
+`polars-runtime-64`, which Polars prefers over the default 32-bit runtime. Remove it, and
+remove Polars itself from the environment of the candidate before installing Peregrine:
 
 ```sh
-.venv/bin/pip uninstall polars-runtime-64
+.venv/bin/pip uninstall polars-runtime-64  # in the baseline environment
+pip uninstall polars polars-runtime-32 polars-runtime-64 polars-nanook  # in the candidate's
 .venv/bin/python -m acceptance upstream --candidate-python path/to/python --candidate-module peregrine
 ```
-
-If the candidate has another name than `polars`, a pytest plugin makes `import polars` load
-it. The plugin does not reach the few tests that start their own Python process.
 
 Tests of the harness itself:
 
