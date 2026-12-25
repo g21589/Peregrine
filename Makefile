@@ -82,6 +82,8 @@ $(VENV_BIN)/python:
 .PHONY: .venv
 .venv: $(VENV_BIN)/python  ## Set up Python virtual environment and install requirements
 
+# Some requirements install Polars itself. It has the same files as Peregrine, so remove it
+# first.
 # Note: Installed separately as pyiceberg does not have wheels for 3.13, causing
 # --no-build to fail.
 .PHONY: requirements
@@ -96,8 +98,8 @@ requirements:  ## Install/refresh Python project requirements
 	   -r py-polars/docs/requirements-docs.txt \
 	   -r docs/source/requirements.txt \
 	&& $(VENV_BIN)/uv pip install --upgrade --compile-bytecode "pyiceberg>=0.12.0" pyiceberg-core!=0.9.0 \
-	&& $(VENV_BIN)/uv pip install --no-deps -e py-polars \
-	&& $(VENV_BIN)/uv pip uninstall polars-runtime-compat polars-runtime-64  ## Uninstall runtimes which might take precedence over polars-runtime-32
+	&& $(VENV_BIN)/uv pip uninstall polars polars-runtime-32 polars-runtime-64 \
+	&& $(VENV_BIN)/uv pip install --no-deps -e py-polars
 
 .PHONY: requirements-all
 requirements-all:  ## Install/refresh all Python requirements (including those needed for CI tests)

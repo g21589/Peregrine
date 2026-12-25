@@ -3,8 +3,8 @@ requires = ["setuptools>=61", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "polars"
-description = "Blazingly fast DataFrame library"
+name = "peregrine-df"
+description = "Polars with lower memory use"
 readme = "README.md"
 authors = [
   { name = "Ritchie Vink", email = "ritchie46@gmail.com" },
@@ -33,26 +33,19 @@ classifiers = [
   "Typing :: Typed",
 ]
 # example: 1.35.0b1
-dependencies = ["polars-runtime-32 == 2.2.0"]
+dependencies = ["peregrine-runtime == 2.2.0"]
 
 [project.urls]
-Homepage = "https://www.pola.rs/"
+Repository = "https://github.com/g21589/Peregrine"
 Documentation = "https://docs.pola.rs/api/python/stable/reference/index.html"
-Repository = "https://github.com/pola-rs/polars"
-Changelog = "https://github.com/pola-rs/polars/releases"
 
 [project.optional-dependencies]
-# Runtimes
-# example: 1.35.0b1
-rt64 = ["polars-runtime-64 == 2.2.0"]
-rtcompat = ["polars-runtime-compat == 2.2.0"]
-
 # NOTE: keep this list in sync with show_versions() and requirements-dev.txt
-polars_cloud = ["polars_cloud >= 0.13.0"]
-polars_nanook = ["polars_nanook >= 0.13.0"]
+# Leaves out the extras of Polars whose packages depend on `polars` itself. Installing that
+# would overwrite the files of Peregrine.
 # Interop
 numpy = ["numpy >= 1.16.0"]
-pandas = ["pandas", "polars[pyarrow]"]
+pandas = ["pandas", "peregrine-df[pyarrow]"]
 pyarrow = ["pyarrow >= 7.0.0"]
 pydantic = ["pydantic"]
 
@@ -61,17 +54,17 @@ calamine = ["fastexcel >= 0.9"]
 openpyxl = ["openpyxl >= 3.0.0"]
 xlsx2csv = ["xlsx2csv >= 0.8.0"]
 xlsxwriter = ["xlsxwriter"]
-excel = ["polars[calamine,openpyxl,xlsx2csv,xlsxwriter]"]
+excel = ["peregrine-df[calamine,openpyxl,xlsx2csv,xlsxwriter]"]
 
 # Database
 adbc = ["adbc-driver-manager[dbapi]", "adbc-driver-sqlite[dbapi]"]
 connectorx = ["connectorx >= 0.3.2"]
-sqlalchemy = ["sqlalchemy", "polars[pandas]"]
+sqlalchemy = ["sqlalchemy", "peregrine-df[pandas]"]
 # `polars-database` is the database scan plugin (`scan_database`), up to (excluding) its next
 # major version. It needs newer ConnectorX and SQLAlchemy than `read_database` does (it checks
 # both when it connects).
 database = [
-  "polars[adbc,connectorx,sqlalchemy]",
+  "peregrine-df[adbc,connectorx,sqlalchemy]",
   "connectorx >= 0.4.6",
   "sqlalchemy >= 2.0",
   "polars-database >= 0.1.2, < 1.0.0",
@@ -94,21 +87,16 @@ plot = ["altair >= 5.4.0"]
 style = ["great-tables >= 0.8.0"]
 timezone = ["tzdata; platform_system == 'Windows'"]
 
-# GPU Engine
-gpu = ["cudf-polars-cu12"]
-
 # All
 all = [
-  "polars[async,cloudpickle,database,deltalake,excel,fsspec,graph,iceberg,numpy,pandas,plot,pyarrow,pydantic,style,timezone]",
+  "peregrine-df[async,cloudpickle,database,deltalake,excel,fsspec,graph,iceberg,numpy,pandas,plot,pyarrow,pydantic,style,timezone]",
 ]
 
 [tool.pyrefly]
-project-includes = ["src/polars", "tests"]
+project-includes = ["src/peregrine", "src/polars", "tests"]
 search-path = ["./src", ".", "./polars-database"]
 ignore-missing-imports = [
-  "_polars_runtime_32.*",
-  "_polars_runtime_64.*",
-  "_polars_runtime_compat.*",
+  "_peregrine_runtime.*",
   "IPython.*",
   "altair.*",
   "clickhouse_connect.*",

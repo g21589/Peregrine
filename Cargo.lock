@@ -3592,7 +3592,6 @@ dependencies = [
  "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "tokio",
- "uuid",
 ]
 
 [[package]]

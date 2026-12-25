@@ -3,8 +3,8 @@ requires = ["maturin>=1.15.0"]
 build-backend = "maturin"
 
 [project]
-name = "polars-runtime-32"
-description = "Blazingly fast DataFrame library"
+name = "peregrine-runtime"
+description = "Engine of Peregrine, a fork of Polars with lower memory use"
 readme = "README.md"
 authors = [
   { name = "Ritchie Vink", email = "ritchie46@gmail.com" },
@@ -33,14 +33,12 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
-Homepage = "https://www.pola.rs/"
 Documentation = "https://docs.pola.rs/api/python/stable/reference/index.html"
-Repository = "https://github.com/pola-rs/polars"
-Changelog = "https://github.com/pola-rs/polars/releases"
+Repository = "https://github.com/g21589/Peregrine"
 
 [tool.maturin]
 include = [
   { path = "rust-toolchain.toml", format = "sdist" },
-  { path = "_polars_runtime_32/build_feature_flags.py", format = ["sdist", "wheel"] },
+  { path = "_peregrine_runtime/build_feature_flags.py", format = ["sdist", "wheel"] },
 ]
-module-name = "_polars_runtime_32._polars_runtime"
+module-name = "_peregrine_runtime._polars_runtime"

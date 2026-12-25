@@ -288,6 +288,9 @@ from polars.string_cache import (
 __version__: str = _get_polars_version()
 del _get_polars_version
 
+# Tells `import peregrine` that this is not the package from the Polars project.
+__peregrine__ = True
+
 __all__ = [
     # modules
     "api",

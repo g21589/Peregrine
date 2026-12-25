@@ -1,7 +1,7 @@
 """Run the unit tests of the pinned Polars release against the baseline and a candidate.
 
 The baseline run shows which tests can pass in this environment. The candidate must
-pass every one of them.
+pass every one of them. The tests import `polars`, which Peregrine installs under that name.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from acceptance import POLARS_VERSION
-from acceptance.bench import ROOT, Target
+from acceptance.bench import Target
 
 REPOSITORY = "https://github.com/pola-rs/polars"
 
@@ -58,13 +58,12 @@ def read_report(xml: Path) -> dict[str, str]:
 
 def run_tests(target: Target, checkout: Path, xml: Path, args: list[str]) -> dict[str, str]:
     xml.unlink(missing_ok=True)
-    env = os.environ | {"PYTHONPATH": str(ROOT), "ACCEPTANCE_MODULE": target.module}
     log = xml.with_suffix(".log")
     # Test ids in `args` are relative to the checkout, like pytest's own.
-    cmd = [target.python, "-m", "pytest", "-p", "acceptance.alias", "-p", "no:cacheprovider"]
+    cmd = [target.python, "-m", "pytest", "-p", "no:cacheprovider"]
     cmd += ["-q", f"--junitxml={xml}", *args]
     with log.open("w") as file:
-        subprocess.run(cmd, cwd=checkout, env=env, stdout=file, stderr=subprocess.STDOUT)
+        subprocess.run(cmd, cwd=checkout, stdout=file, stderr=subprocess.STDOUT)
     if not xml.exists():
         raise RuntimeError(f"pytest did not finish, see {log}")
     return read_report(xml)

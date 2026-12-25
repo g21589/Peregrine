@@ -521,11 +521,11 @@ def test_scalar_window_spilled(
 
 
 @pytest.mark.write_disk
-def test_scalar_window_spill_files_removed(tmp_path: Path) -> None:
-    # The spill directory is fixed per process, so use a fresh one.
+def test_scalar_window_spill_writes_no_files(tmp_path: Path) -> None:
+    # Peregrine keeps spilled frames compressed in memory. The spill directory of Polars is
+    # fixed per process, so use a fresh one.
     script = textwrap.dedent(
         """
-        import os, pathlib, time
         import polars as pl
 
         n = 100_000
@@ -542,14 +542,6 @@ def test_scalar_window_spill_files_removed(tmp_path: Path) -> None:
                 raise AssertionError("expected an error")
             except pl.exceptions.InvalidOperationError:
                 pass
-
-        process_dir = pathlib.Path(os.environ["POLARS_OOC_SPILL_DIR"]) / str(os.getpid())
-        assert process_dir.exists(), "nothing was spilled"
-        for _ in range(200):
-            if not any(process_dir.iterdir()):
-                break
-            time.sleep(0.05)
-        assert not any(process_dir.iterdir()), list(process_dir.iterdir())
         """
     )
     spill_dir = tmp_path / "spill"
@@ -559,5 +551,11 @@ def test_scalar_window_spill_files_removed(tmp_path: Path) -> None:
         **SPILL_ENV,
         "POLARS_OOC_SPILL_DIR": str(spill_dir),
         "POLARS_IDEAL_MORSEL_SIZE": "5000",
+        "POLARS_OOC_LOG_METRICS": "1",
     }
-    subprocess.run([sys.executable, "-c", script], env=env, check=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", script], env=env, check=True, capture_output=True, text=True
+    )
+    written = re.findall(r"file_mb\(written=([0-9.]+)", proc.stderr)
+    assert any(float(mb) > 0 for mb in written), "nothing was spilled"
+    assert not any(spill_dir.iterdir())

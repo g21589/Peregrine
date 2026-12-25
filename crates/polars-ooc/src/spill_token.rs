@@ -317,6 +317,9 @@ impl<T: Spillable> SpillTokenInner<T> {
         let spilled = unsafe { (*slf.spilled_value.get()).as_ref().unwrap() };
         let file_bytes = T::spilled_bytes(spilled);
         let value = T::unspill(spilled).await;
+        // The spilled representation takes up memory too, so don't keep both. This gives up
+        // reusing it if the value spills again.
+        unsafe { *slf.spilled_value.get() = None };
         let old_slot = unsafe { slf.value_slot.get().replace(ValueSlot::InMemory(value)) };
         slf.state.fetch_sub(SPILLED_BIT, Ordering::Release);
 

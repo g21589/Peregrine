@@ -46,12 +46,12 @@ fn main() {
                     entry
                         .file_name()
                         .to_string_lossy()
-                        .starts_with("_polars_runtime")
+                        .starts_with("_peregrine_runtime")
                         && entry.file_type().is_ok_and(|t| t.is_dir())
                 })
         })
         .unwrap_or_else(|| {
-            panic!("could not find _polars_runtime* source folder at or above {manifest_dir:?}")
+            panic!("could not find _peregrine_runtime* source folder at or above {manifest_dir:?}")
         });
 
     std::fs::write(

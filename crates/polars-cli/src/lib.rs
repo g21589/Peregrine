@@ -64,8 +64,6 @@ where
         })
     });
     drop(context);
-    // Spill files are deleted in the background; wait for that before the process can exit.
-    polars_ooc::flush_ooc_cleanup();
     code
 }
 

@@ -47,9 +47,6 @@ The Polars unit tests need its development requirements in both environments, fr
 .venv/bin/python -m acceptance upstream --candidate-python path/to/python --candidate-module peregrine
 ```
 
-If the candidate has another name than `polars`, a pytest plugin makes `import polars` load
-it. The plugin does not reach the few tests that start their own Python process.
-
 Tests of the harness itself:
 
 ```sh
