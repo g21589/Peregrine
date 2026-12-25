@@ -14,10 +14,6 @@ on:
   push:
     branches: [windows]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   actions: read
   contents: read

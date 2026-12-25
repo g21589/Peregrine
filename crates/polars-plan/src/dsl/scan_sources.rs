@@ -45,7 +45,7 @@ pub enum ScanSources {
 }
 
 /// Maps the file, unless it is in memory already.
-fn file_to_buffer(file: &SourceFile) -> PolarsResult<Buffer<u8>> {
+pub fn file_to_buffer(file: &SourceFile) -> PolarsResult<Buffer<u8>> {
     file.read(|contents| {
         Ok(match contents {
             Contents::File(file) => Buffer::from_owner(MMapSemaphore::new_from_file(file)?),
