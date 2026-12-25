@@ -990,26 +990,36 @@ fn max_columns_together(height: usize) -> usize {
 
 /// Divides expressions that return single values by the rows that they keep in memory. Returns the
 /// names of the expressions for each pass over the rows, and how many whole columns they need.
-/// Those that need none come first.
+/// Those that need none come first, unless another pass reads their columns anyway.
 fn passes_over_rows(exprs: &[ExprIR], arena: &Arena<AExpr>) -> Vec<(Vec<PlSmallStr>, usize)> {
-    let mut passes: Vec<(Vec<PlSmallStr>, usize)> = Vec::new();
-    let mut pass_of_columns: PlIndexMap<Vec<PlSmallStr>, usize> = PlIndexMap::new();
+    let mut passes: PlIndexMap<Vec<PlSmallStr>, Vec<PlSmallStr>> = PlIndexMap::new();
+    let mut in_parts = Vec::new();
     for e in exprs {
-        let mut columns = Vec::new();
+        let mut columns: Vec<_> = aexpr_to_leaf_names_iter(e.node(), arena).cloned().collect();
+        columns.sort_unstable();
+        columns.dedup();
         if has_aexpr(e.node(), arena, |ae| !reduces_in_parts(ae)) {
-            columns.extend(aexpr_to_leaf_names_iter(e.node(), arena).cloned());
-            columns.sort_unstable();
-            columns.dedup();
+            passes
+                .entry(columns)
+                .or_default()
+                .push(e.output_name().clone());
+        } else {
+            in_parts.push((columns, e.output_name().clone()));
         }
-        let n_columns = columns.len();
-        let pass = *pass_of_columns.entry(columns).or_insert_with(|| {
-            passes.push((Vec::new(), n_columns));
-            passes.len() - 1
-        });
-        passes[pass].0.push(e.output_name().clone());
     }
-    passes.sort_by_key(|(_, n_columns)| *n_columns > 0);
-    passes
+    let mut first = Vec::new();
+    for (columns, name) in in_parts {
+        let mut others = passes.iter_mut();
+        match others.find(|(other, _)| columns.iter().all(|c| other.contains(c))) {
+            Some((_, names)) => names.push(name),
+            None => first.push(name),
+        }
+    }
+    let passes = passes
+        .into_iter()
+        .map(|(columns, names)| (names, columns.len()));
+    let first = (!first.is_empty()).then_some((first, 0));
+    first.into_iter().chain(passes).collect()
 }
 
 /// Whether an expression needs only a part of the rows in memory at a time, given that it returns

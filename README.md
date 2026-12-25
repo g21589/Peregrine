@@ -81,7 +81,10 @@ pl.read_parquet("data.parquet").group_by("key").agg(pl.col("value").sum())
 
 `import polars as pl` works too and gives the same module, so existing code and libraries
 that support Polars need no changes. For that, Peregrine installs its own `polars` package.
-It cannot share an environment with Polars itself, so run `pip uninstall polars` first.
+It cannot share an environment with Polars itself, so run `pip uninstall polars` first. After
+that, pip takes Polars for installed, in the version that Peregrine is based on. Packages that
+need it can be installed as usual. The tests of patito, dataframely, polars-ds and great_tables
+give the same results with Peregrine as with Polars.
 
 ## Differences from Polars
 
@@ -104,9 +107,7 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
 - `group_by` with a Series of one row as the only key and `len()` as the only result counts one
   row in a `LazyFrame` of Polars, and all rows in a `DataFrame`. Peregrine always counts all rows.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
-- The installed distribution is `peregrine-df`, so `importlib.metadata.version("polars")`
-  fails. `polars.__version__` gives the Polars version that Peregrine is based on.
-- The GPU engine and Polars Cloud are not available. Their packages depend on Polars itself.
+- The GPU engine and Polars Cloud are not available.
 
 ## Installing on Windows
 
@@ -131,4 +132,5 @@ pip install --no-deps -e py-polars
 
 The branch `upstream` holds plain copies of Polars releases. Commit the tree of the new
 release on top of it, then merge `upstream` into `main` with a merge commit. A squash would
-lose the common ancestor that the next merge needs.
+lose the common ancestor that the next merge needs. Then change the version in
+`py-polars/src/polars-*.dist-info`, also in the name of the directory.

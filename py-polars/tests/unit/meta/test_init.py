@@ -38,12 +38,22 @@ def test_version() -> None:
         .replace("-beta.", "b")
         .replace("-rc.", "rc")
     )
-    rhs = importlib.metadata.version("peregrine-df")
+    rhs = importlib.metadata.version("polars")
 
     assert lhs == rhs, (
         f"`static PYPOLARS_VERSION` ({lhs}) at `crates/polars-python/src/lib.rs` "
         f"does not match importlib package metadata version ({rhs})"
     )
+    assert importlib.metadata.version("peregrine-df") == rhs
+
+
+def test_extras() -> None:
+    # Packages can depend on `polars[pandas]`, for example.
+    extras = [
+        importlib.metadata.metadata(name).get_all("Provides-Extra")
+        for name in ("polars", "peregrine-df")
+    ]
+    assert extras[0] == extras[1]
 
 
 @pytest.mark.parametrize(
