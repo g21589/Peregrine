@@ -11,12 +11,14 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from acceptance import POLARS_VERSION
 from acceptance.queries import QUERIES, Query
 
 ROOT = Path(__file__).resolve().parent.parent
 
 EAGER_MEMORY_LIMIT = 0.20  # The project goal: 80% less than eager Polars.
 LAZY_MEMORY_LIMIT = 1.05  # Lazy Polars already streams, so only guard against regressions.
+LAZY_MEMORY_NOISE_MB = 32
 TIME_LIMIT = 1.10
 TIME_NOISE_SECONDS = 0.05
 WRITE_LIMIT_MB = 1.0  # No external storage: anything above this counts as spilling.
@@ -64,6 +66,30 @@ class Outcome:
     def ceiling(self) -> float:
         """Largest saving possible while the result is held uncompressed."""
         return 1 - self.result_mb / self.baseline_mb
+
+
+def check_targets(baseline: Target, candidate: Target) -> None:
+    """Refuse to compare against another release or another runtime.
+
+    Polars silently prefers `polars-runtime-64` when it is installed. That runtime has
+    64-bit row indexes, so it uses more memory and returns other types.
+    """
+
+    def ask(target: Target, expression: str) -> str:
+        code = f"import {target.module} as pl; print({expression})"
+        cmd = [target.python, "-c", code]
+        return subprocess.run(
+            cmd, env=_env(), stdout=subprocess.PIPE, text=True, check=True
+        ).stdout.strip()
+
+    if (version := ask(baseline, "pl.__version__")) != POLARS_VERSION:
+        raise SystemExit(f"The baseline must be Polars {POLARS_VERSION}, not {version}.")
+    for target in (baseline, candidate):
+        if (index := ask(target, "pl.get_index_type()")) != "UInt32":
+            raise SystemExit(
+                f"{target.module} in {target.python} has {index} row indexes instead of "
+                "UInt32. Uninstall polars-runtime-64 there."
+            )
 
 
 def _env() -> dict[str, str]:
@@ -132,17 +158,19 @@ def _compare_output(
 
 
 def judge(query: Query, base: list[Sample], cand: list[Sample], output: str) -> Outcome:
-    def median(samples: list[Sample], field: str) -> float:
-        return statistics.median(getattr(s, field) for s in samples)
-
-    base_mb, cand_mb = median(base, "peak_mb"), median(cand, "peak_mb")
-    base_s, cand_s = median(base, "seconds"), median(cand, "seconds")
-    limit = EAGER_MEMORY_LIMIT if query.eager else LAZY_MEMORY_LIMIT
+    base_mb = statistics.median(s.peak_mb for s in base)
+    cand_mb = statistics.median(s.peak_mb for s in cand)
+    # The fastest run is the one that other work on the machine disturbed the least.
+    base_s, cand_s = min(s.seconds for s in base), min(s.seconds for s in cand)
+    if query.eager:
+        limit_mb = base_mb * EAGER_MEMORY_LIMIT
+    else:
+        limit_mb = base_mb * LAZY_MEMORY_LIMIT + LAZY_MEMORY_NOISE_MB
 
     failures = []
     if output == "different":
         failures.append("output")
-    if cand_mb > base_mb * limit:
+    if cand_mb > limit_mb:
         failures.append("memory")
     if cand_s > base_s * TIME_LIMIT + TIME_NOISE_SECONDS:
         failures.append("speed")

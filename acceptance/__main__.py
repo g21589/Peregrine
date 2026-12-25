@@ -35,6 +35,8 @@ def main() -> int:
     if args.command == "bench":
         if unknown := set(args.queries) - set(QUERIES):
             parser.error(f"unknown queries: {', '.join(sorted(unknown))}")
+    bench.check_targets(baseline, candidate)
+    if args.command == "bench":
         ok = bench.run(baseline, candidate, args.queries, args.rows, args.repeats, cache, args.out)
     else:
         ok = upstream.run(baseline, candidate, cache, args.out, args.pytest_args)

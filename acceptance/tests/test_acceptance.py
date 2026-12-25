@@ -147,6 +147,22 @@ def test_worker_sees_the_peak(tmp_path: Path, data: Path, monkeypatch) -> None:
     assert 380 < sample.peak_mb < 600
 
 
+@pytest.mark.parametrize(
+    ("patch", "message"),
+    [("__version__ = '1.0.0'", "must be Polars"), ("get_index_type = lambda: UInt64", "UInt64")],
+)
+def test_wrong_baseline_is_refused(
+    patch: str, message: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "fake.py").write_text(
+        f"from polars import *\nfrom polars import __version__\n{patch}\n"
+    )
+    monkeypatch.setattr(bench, "_env", lambda: {"PYTHONPATH": str(tmp_path)})
+    fake = bench.Target(sys.executable, "fake")
+    with pytest.raises(SystemExit, match=message):
+        bench.check_targets(fake, BASELINE)
+
+
 def test_regressions() -> None:
     baseline = {"a": "passed", "b": "passed", "c": "failed", "d": "skipped", "e": "passed"}
     candidate = {"a": "passed", "b": "failed", "c": "failed", "d": "failed"}
