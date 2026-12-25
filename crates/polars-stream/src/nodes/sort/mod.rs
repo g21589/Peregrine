@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
+use polars_arrow::array::builder::ShareStrategy;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::chunked_array::ops::sort::options::SortMultipleOptions;
@@ -23,6 +24,7 @@ use polars_core::prelude::{Column, Series};
 use polars_core::runtime::RAYON;
 use polars_core::schema::Schema;
 use polars_core::series::IsSorted;
+use polars_core::series::builder::SeriesBuilder;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_error::PolarsResult;
 use polars_ooc::{CompressedChunks, CompressedFrame};
@@ -148,9 +150,14 @@ fn key_parts(block: &BlockData, keys: &[SortKey]) -> (Vec<KeyPart>, Vec<usize>) 
 /// The first and the last value of a column that is not empty, and its number of nulls.
 fn ends_and_nulls(column: &Column) -> (Series, usize) {
     let series = column.as_materialized_series();
-    let mut ends = series.slice(Slice::head(1));
+    // Slices would keep the whole column in memory.
+    let mut builder = SeriesBuilder::new(series.dtype().clone());
+    builder.subslice_extend(series, 0, 1, ShareStrategy::Never);
     if series.len() > 1 {
-        ends.append(&series.slice((-1i64, 1usize))).unwrap();
+        builder.subslice_extend(series, series.len() - 1, 1, ShareStrategy::Never);
+    }
+    let mut ends = builder.freeze(series.name().clone());
+    if series.len() > 1 {
         ends.set_sorted_flag(series.is_sorted_flag());
     }
     (ends, series.null_count())
