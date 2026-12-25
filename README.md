@@ -18,7 +18,8 @@ its names (`year=2020/`). All files need the same columns. It keeps the files op
 half as many as the system lets a process open (`ulimit -n`); more than that are read at once.
 
 - Filters, sorts, joins and simple column expressions run together with the first operation
-  that uses their result. If a result is used again, the columns that are needed are kept.
+  that uses their result. If a result is used again, the columns that are needed are kept,
+  unless it takes hardly any time to compute them again.
 - `read_csv`, `read_ndjson` and `read_lines` read large files at once, so that errors are
   raised at once. They compress the contents while they arrive. `read_parquet` does the same
   with files that it cannot keep open, such as those in a cloud.
@@ -26,6 +27,8 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   from them.
 - Columns of a file that are read time and again stay in memory too, so many operations on
   the same DataFrame do not become slow. All that is kept is compressed, unless it is small.
+- An operation that has to run at once, as it can fail or needs whole columns, keeps its result
+  compressed too. If it only adds columns, just these are computed, large ones one at a time.
 - Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
   that are needed next. Group-bys, joins and window functions compress what they hold once a
   query uses more than 500 MB.

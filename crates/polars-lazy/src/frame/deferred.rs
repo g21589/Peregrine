@@ -22,8 +22,11 @@ use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::prelude::*;
 use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
 use polars_stream::adds_floats;
-use polars_stream::compressed_table::{CompressedScan, CompressedTable, CompressedTableBuilder};
+use polars_stream::compressed_table::{
+    CompressedScan, CompressedTable, CompressedTableBuilder, release_unused_memory,
+};
 use polars_utils::arena::{Arena, Node};
+use polars_utils::regex_cache::compile_regex;
 #[cfg(feature = "parquet")]
 use polars_utils::source_file::{FileCache, SourceFile};
 use polars_utils::unitvec;
@@ -276,6 +279,13 @@ const MAX_CONCATENATED: usize = 4096;
 /// loop.
 const MAX_DEFERRED_NODES: usize = 32;
 
+/// Large results of expressions that need whole columns are computed one after another, until they
+/// take less than this many bytes together.
+const MAX_COMPUTED_TOGETHER: usize = 64 << 20;
+
+/// Plans that compute more are not run again for every operation on their result.
+const MAX_CHEAP_OPERATIONS: usize = 8;
+
 /// What is known about the result of a plan without collecting it.
 pub struct Deferral {
     pub height: Option<usize>,
@@ -285,16 +295,6 @@ pub struct Deferral {
     /// Set if the result has the rows of the file. Lists the columns that are neither in the
     /// file nor in memory.
     pub computed_columns: Option<Vec<PlSmallStr>>,
-}
-
-/// The result of [`LazyFrame::collect_compressed`].
-pub enum Collected {
-    Plain(DataFrame),
-    /// A plan that reads the compressed result.
-    Compressed {
-        scan: LazyFrame,
-        height: usize,
-    },
 }
 
 #[cfg(feature = "parquet")]
@@ -399,47 +399,235 @@ impl LazyFrame {
         }))
     }
 
+    /// Computes the given columns of a plan, see [`Deferral`], and replaces them by their contents.
+    pub fn store_computed_columns(self, names: Vec<PlSmallStr>) -> PolarsResult<LazyFrame> {
+        let mut height = known_height(&self.deferred_ir()?);
+        if height.is_none()
+            && let DslPlan::HStack { input, .. } | DslPlan::Select { input, .. } =
+                &self.logical_plan
+        {
+            height = Some(LazyFrame::from(input.as_ref().clone()).count_rows()?);
+        }
+        let mut computed = Vec::new();
+        for names in self.columns_to_compute_together(names)? {
+            let columns: Vec<_> = names.into_iter().map(col).collect();
+            let rows = self.clone().select(columns).collect_compressed(None)?;
+            // Series can have any length.
+            polars_ensure!(
+                height.is_none_or(|height| height == rows.height()),
+                ShapeMismatch: "computed columns do not have the height of the DataFrame",
+            );
+            computed.push(rows);
+        }
+        self.with_computed_columns(computed)
+    }
+
+    fn count_rows(self) -> PolarsResult<usize> {
+        let ldf = self.select([len().cast(DataType::UInt64)]);
+        let height = ldf
+            .with_optimizations(deferred_opt_flags(false))
+            .collect()?;
+        Ok(height.columns()[0].get(0)?.extract::<usize>().unwrap())
+    }
+
+    /// Expressions that need whole columns can keep rows and results in memory until all of them
+    /// have run, so large ones run one after another.
+    fn columns_to_compute_together(
+        &self,
+        names: Vec<PlSmallStr>,
+    ) -> PolarsResult<Vec<Vec<PlSmallStr>>> {
+        let plan = self.deferred_ir()?;
+        let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+        let new = match ir.get(plan.lp_top) {
+            IR::Select { expr, .. } => expr.as_slice(),
+            IR::HStack { exprs, .. } => exprs.as_slice(),
+            _ => &[],
+        };
+        // Rows of 8 bytes. An unknown height is most likely large.
+        let max_columns = known_height(&plan).map_or(1, |n| MAX_COMPUTED_TOGETHER / (8 * n).max(1));
+
+        // User functions can depend on each other, and values without an order have to match.
+        let runs_with_others = |e: &ExprIR| {
+            is_elementwise_rec(e.node(), exprs)
+                || has_aexpr(e.node(), exprs, |ae| {
+                    matches!(
+                        ae,
+                        AExpr::AnonymousFunction { .. } | AExpr::AnonymousAgg { .. }
+                    ) || has_unordered_values(ae)
+                })
+        };
+        let mut groups = vec![Vec::new()];
+        let mut n_last = 0;
+        for name in names {
+            let expr = new.iter().find(|e| *e.output_name() == name);
+            if expr.is_none_or(runs_with_others) {
+                groups[0].push(name);
+            } else if groups.len() > 1 && n_last < max_columns {
+                groups.last_mut().unwrap().push(name);
+                n_last += 1;
+            } else {
+                groups.push(vec![name]);
+                n_last = 1;
+            }
+        }
+        groups.retain(|names| !names.is_empty());
+        Ok(groups)
+    }
+
+    /// If this plan adds columns to the rows of another one, returns a plan that adds them to the
+    /// stored result of that one. Then the other columns need not be computed at once. Returns
+    /// `None` for all other plans.
+    pub fn with_stored_input(&self) -> PolarsResult<Option<LazyFrame>> {
+        let (DslPlan::HStack { input, .. } | DslPlan::Select { input, .. }) = &self.logical_plan
+        else {
+            return Ok(None);
+        };
+        let mut input = LazyFrame::from(input.as_ref().clone());
+        let Some(deferral) = input.deferral()? else {
+            return Ok(None);
+        };
+        let plan = self.deferred_ir()?;
+        let keeps_rows = match plan.lp_arena.get(plan.lp_top) {
+            IR::HStack { .. } => true,
+            IR::Select { expr, .. } => {
+                (expr.iter()).all(|e| is_length_preserving_ae(e.node(), &plan.expr_arena))
+            },
+            _ => false,
+        };
+        if !keeps_rows || !deferral.can_defer || deferral.computed_columns.is_some() {
+            return Ok(None);
+        }
+        let input = if input.height_if_cheap()?.is_some() {
+            input.into_derived(deferral.height)?
+        } else {
+            // Computing its columns one after another would take long.
+            let schema = input.collect_schema()?;
+            input.collect_compressed(None)?.into_lazy(schema)?
+        };
+        let mut plan = self.logical_plan.clone();
+        let (DslPlan::HStack { input: old, .. } | DslPlan::Select { input: old, .. }) = &mut plan
+        else {
+            unreachable!()
+        };
+        *old = Arc::new(input.logical_plan);
+        Ok(Some(LazyFrame::from(plan)))
+    }
+
     /// Replaces the computed columns of a plan, see [`Deferral`], by their contents.
-    pub fn with_computed_columns(&self, computed: DataFrame) -> PolarsResult<LazyFrame> {
+    fn with_computed_columns(mut self, computed: Vec<Collected>) -> PolarsResult<LazyFrame> {
+        let schema = self.collect_schema()?;
         let plan = self.deferred_ir()?;
         let columns = stored_columns(plan.lp_top, &plan.lp_arena, &plan.expr_arena)
             .ok_or_else(|| polars_err!(InvalidOperation: "the plan does not keep its rows"))?;
 
+        // The columns of the file, or those of the derived DataFrame that are not stored yet.
         let mut from_source = Vec::new();
+        let mut source = None;
         let mut in_memory = Vec::new();
+        let mut table: Option<CompressedTable> = None;
+        let mut add_to_table = |column: CompressedTable| match &mut table {
+            Some(table) => table.extend(column),
+            None => table = Some(column),
+        };
         for (name, stored) in &columns {
             match stored {
-                Some(Stored::InSource(source)) => {
-                    from_source.push(col(source.clone()).alias(name.clone()))
+                Some(Stored::InFile(file_name)) => {
+                    from_source.push(col(file_name.clone()).alias(name.clone()));
+                    source = self
+                        .logical_plan
+                        .into_iter()
+                        .find(|p| is_pinned_file(p))
+                        .cloned();
+                },
+                Some(Stored::InDerived(scan, derived_name)) => {
+                    let derived: &DerivedFrame = scan.as_any().downcast_ref().unwrap();
+                    let contents = derived.contents.lock().unwrap();
+                    if let Some(table) = &contents.table
+                        && table.contains(derived_name)
+                    {
+                        add_to_table(table.select_as(derived_name, name.clone()));
+                    } else if let Some(column) = contents.columns.get(derived_name) {
+                        in_memory.push(column.clone().with_name(name.clone()));
+                    } else {
+                        from_source.push(col(derived_name.clone()).alias(name.clone()));
+                        let scan = scan_derived(scan.clone(), derived.schema.clone())?;
+                        source = Some(scan.logical_plan);
+                    }
                 },
                 Some(Stored::InMemory(column)) => {
                     in_memory.push(column.clone().with_name(name.clone()))
                 },
-                None => in_memory.push(computed.column(name)?.clone()),
+                None => match computed.iter().find(|rows| rows.contains(name)) {
+                    Some(Collected::Plain(df)) => in_memory.push(df.column(name)?.clone()),
+                    Some(Collected::Compressed(table)) => {
+                        add_to_table(table.select_as(name, name.clone()))
+                    },
+                    None => polars_bail!(ColumnNotFound: "{name}"),
+                },
             }
         }
-        if from_source.is_empty() {
-            return Ok(DataFrame::new_infer_height(in_memory)?.lazy());
+
+        let mut inputs = Vec::new();
+        if let Some(source) = source {
+            inputs.push(LazyFrame::from(source).select(from_source).logical_plan);
         }
-        let scan = self
-            .logical_plan
-            .into_iter()
-            .find(|plan| is_pinned_file(plan) || is_derived_frame(plan))
-            .unwrap();
-        let file = LazyFrame::from(scan.clone()).select(from_source);
-        if in_memory.is_empty() {
-            return Ok(file);
+        if let Some(table) = table {
+            let names = table.names().cloned();
+            let schema = names.map(|name| {
+                let dtype = schema.get(&name).unwrap().clone();
+                (name, dtype)
+            });
+            let scan = scan_table(table.clone(), Arc::new(schema.collect()))?;
+            inputs.push(scan.logical_plan);
         }
-        let memory = DataFrame::new_infer_height(in_memory)?.lazy();
-        let both = DslPlan::HConcat {
-            inputs: vec![file.logical_plan, memory.logical_plan],
+        if !in_memory.is_empty() {
+            let df = DataFrame::new_infer_height(in_memory)?;
+            inputs.push(df.lazy().logical_plan);
+        }
+        if inputs.len() == 1 {
+            // All columns are in order.
+            return Ok(inputs.pop().unwrap().into());
+        }
+        let all = DslPlan::HConcat {
+            inputs,
             options: HConcatOptions {
                 strict: true,
                 ..Default::default()
             },
         };
         let names = columns.into_iter().map(|(name, _)| col(name));
-        Ok(LazyFrame::from(both).select(names.collect::<Vec<_>>()))
+        Ok(LazyFrame::from(all).select(names.collect::<Vec<_>>()))
+    }
+
+    /// The most rows that a DataFrame which this plan reads has, if running this plan takes hardly
+    /// longer than reading that DataFrame: it only filters rows and computes simple columns.
+    pub fn height_if_cheap(&self) -> PolarsResult<Option<usize>> {
+        let plan = self.deferred_ir()?;
+        let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+        let mut max_height = 0;
+        let mut n_computed = 0;
+        for (node, input) in ir.iter(plan.lp_top) {
+            match input {
+                IR::Scan { .. } | IR::DataFrameScan { .. } => {
+                    let Some(Some(height)) = deferred_height(node, ir, exprs) else {
+                        return Ok(None);
+                    };
+                    max_height = max_height.max(height);
+                },
+                IR::SimpleProjection { .. } | IR::HConcat { .. } => {},
+                IR::Select { .. } | IR::HStack { .. } | IR::Filter { .. } => {
+                    let schema = ir.get(ir.get(node).inputs().next().unwrap()).schema(ir);
+                    for e in input.exprs() {
+                        let Some(n) = cheap_operations(e.node(), &schema, exprs) else {
+                            return Ok(None);
+                        };
+                        n_computed += n;
+                    }
+                },
+                _ => return Ok(None),
+            }
+        }
+        Ok((n_computed <= MAX_CHEAP_OPERATIONS).then_some(max_height))
     }
 
     /// Returns a plan that reads the result of this one, see [`DerivedFrame`].
@@ -449,7 +637,8 @@ impl LazyFrame {
             height,
             ..Default::default()
         };
-        DerivedFrame::new(self.logical_plan, schema, contents).into_scan()
+        let derived = DerivedFrame::new(self.logical_plan, schema.clone(), contents);
+        scan_derived(Arc::new(derived), schema)
     }
 
     /// The size of all files and buffers that this plan reads, or `None` if it is not known, as
@@ -482,29 +671,24 @@ impl LazyFrame {
         Ok(Some(size))
     }
 
-    /// Runs this plan, and compresses the result while it arrives if it takes `min_bytes` bytes
-    /// or more.
-    pub fn collect_compressed(mut self, min_bytes: usize) -> PolarsResult<Collected> {
+    /// Runs this plan, which reads files or is an eager operation on deferred DataFrames. The
+    /// result is compressed while it arrives if it takes `min_bytes` bytes or more, or by default
+    /// as many as other results that are kept compressed.
+    pub fn collect_compressed(mut self, min_bytes: Option<usize>) -> PolarsResult<Collected> {
         let schema = self.collect_schema()?;
-        let plan = self.deferred_ir()?;
-        let can_stream = (plan.lp_arena.iter(plan.lp_top)).all(|(_, ir)| can_stream(ir, &plan));
-        match collect_stored(self, &schema, can_stream, min_bytes)? {
-            StoredRows::Plain(df) => Ok(Collected::Plain(df)),
-            StoredRows::Compressed(table) => {
-                let height = table.height();
-                let contents = DerivedColumns {
-                    height: Some(height),
-                    table: Some(table),
-                    ..Default::default()
-                };
-                // All columns are there, so that the plan never runs. It could hold large buffers.
-                let plan = DataFrame::empty_with_schema(&schema).lazy().logical_plan;
-                Ok(Collected::Compressed {
-                    scan: DerivedFrame::new(plan, schema, contents).into_scan()?,
-                    height,
-                })
+        let eager = self.clone().with_optimizations(deferred_opt_flags(false));
+        let can_stream = match engine_for(&eager)? {
+            Some((engine, _)) => {
+                self = eager;
+                matches!(engine, Engine::Streaming)
             },
-        }
+            None => {
+                let plan = self.deferred_ir()?;
+                (plan.lp_arena.iter(plan.lp_top)).all(|(_, ir)| can_stream(ir, &plan))
+            },
+        };
+        let min_bytes = min_bytes.unwrap_or_else(min_compressed_bytes);
+        collect_stored(self, &schema, can_stream, min_bytes)
     }
 
     fn has_source(&self, f: impl Fn(&DslPlan) -> bool) -> bool {
@@ -663,8 +847,10 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
 
 #[derive(Clone)]
 enum Stored {
-    /// The name in the file or derived DataFrame.
-    InSource(PlSmallStr),
+    /// The name in the pinned files.
+    InFile(PlSmallStr),
+    /// The [`DerivedFrame`], and the name there.
+    InDerived(Arc<dyn AnonymousScan>, PlSmallStr),
     InMemory(Column),
 }
 
@@ -676,15 +862,24 @@ fn stored_columns(
     exprs: &Arena<AExpr>,
 ) -> Option<PlIndexMap<PlSmallStr, Option<Stored>>> {
     match ir.get(node) {
-        IR::Scan { file_info, .. } => {
+        IR::Scan {
+            file_info,
+            scan_type,
+            ..
+        } => {
             // Fails for scans that are not supported.
             deferred_height(node, ir, exprs)?;
             let names = file_info.schema.iter_names_cloned();
-            Some(
-                names
-                    .map(|n| (n.clone(), Some(Stored::InSource(n))))
-                    .collect(),
-            )
+            let stored = names.map(|name| {
+                let stored = match scan_type.as_ref() {
+                    FileScanIR::Anonymous { function, .. } => {
+                        Stored::InDerived(function.clone(), name.clone())
+                    },
+                    _ => Stored::InFile(name.clone()),
+                };
+                (name, Some(stored))
+            });
+            Some(stored.collect())
         },
         IR::DataFrameScan { df, .. } => {
             let columns = df.columns().iter().cloned();
@@ -702,7 +897,11 @@ fn stored_columns(
                 .collect()
         },
         IR::Select { input, expr, .. } => {
-            deferred_height(node, ir, exprs)?;
+            let keeps_rows = |e: &ExprIR| is_length_preserving_ae(e.node(), exprs);
+            if !expr.iter().all(keeps_rows) {
+                // Then this has the rows of its input or fails here.
+                deferred_height(node, ir, exprs)?;
+            }
             let stored = stored_columns(*input, ir, exprs)?;
             let output = expr.iter().map(|e| {
                 let column = match exprs.get(e.node()) {
@@ -730,20 +929,56 @@ fn stored_columns(
         },
         IR::HConcat { inputs, .. } => {
             // Other than our own plans, this can combine two files or extend columns by nulls.
-            let [file, memory] = inputs.as_slice() else {
-                return None;
-            };
-            let IR::DataFrameScan { df, .. } = ir.get(*memory) else {
-                return None;
-            };
-            if deferred_height(*file, ir, exprs)?.is_some_and(|height| height != df.height()) {
-                return None;
+            let mut height = None;
+            let mut stored = PlIndexMap::default();
+            for input in inputs {
+                let input_height = deferred_height(*input, ir, exprs)?;
+                if stored.is_empty() {
+                    height = input_height;
+                } else {
+                    // Only the first input can be one that has not run yet.
+                    is_stored(*input, ir).then_some(())?;
+                    (height.is_none() || height == input_height).then_some(())?;
+                    height = input_height;
+                }
+                stored.extend(stored_columns(*input, ir, exprs)?);
             }
-            let mut stored = stored_columns(*file, ir, exprs)?;
-            stored.extend(stored_columns(*memory, ir, exprs)?);
             Some(stored)
         },
         _ => None,
+    }
+}
+
+/// The height of a plan whose last operation can add columns that cannot be deferred.
+fn known_height(plan: &IRPlan) -> Option<usize> {
+    let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+    if let Some(height) = deferred_height(plan.lp_top, ir, exprs) {
+        return height;
+    }
+    let input = ir.get(plan.lp_top).inputs().next()?;
+    deferred_height(input, ir, exprs).flatten()
+}
+
+/// Whether all columns that a scan reads are in memory.
+fn is_stored(node: Node, ir: &Arena<IR>) -> bool {
+    match ir.get(node) {
+        IR::DataFrameScan { .. } => true,
+        IR::Scan {
+            file_info,
+            scan_type,
+            ..
+        } => {
+            let FileScanIR::Anonymous { options, function } = scan_type.as_ref() else {
+                return false;
+            };
+            derived(options, function).is_some_and(|derived| {
+                let contents = derived.contents.lock().unwrap();
+                (contents.height.is_some())
+                    && (file_info.schema.iter_names()).all(|name| contents.contains(name))
+            })
+        },
+        IR::SimpleProjection { input, .. } => is_stored(*input, ir),
+        _ => false,
     }
 }
 
@@ -783,7 +1018,7 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
         },
         IR::SimpleProjection { input, .. } => deferred_height(*input, ir, exprs),
         IR::HConcat { inputs, .. } if stored_columns(node, ir, exprs).is_some() => {
-            // The height of the file or derived DataFrame can be unknown.
+            // The height of the first can be unknown.
             deferred_height(*inputs.last()?, ir, exprs)
         },
         IR::Select { input, expr, .. } => {
@@ -866,17 +1101,40 @@ fn is_simple(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
                 dtype: to,
                 options: CastOptions::NonStrict,
             } => dtype(*expr).is_some_and(|from| {
-                let is_plain = |dtype: &DataType| {
-                    dtype.is_primitive_numeric() || dtype.is_bool() || dtype.is_string()
-                };
                 // Some casts are not supported, even if they are not strict.
-                is_plain(&from) && is_plain(to) && !(from.is_string() && to.is_bool())
+                let is_supported = |dtype: &DataType| is_plain(dtype) && !dtype.is_temporal();
+                is_supported(&from) && is_supported(to) && !(from.is_string() && to.is_bool())
             }),
             AExpr::Function {
                 input, function, ..
             } => {
                 let inputs: Option<Vec<_>> = input.iter().map(|e| dtype(e.node())).collect();
-                inputs.is_some_and(|inputs| is_simple_function(function, &inputs))
+                let Some(inputs) = inputs else {
+                    return false;
+                };
+                let literals: Vec<_> = input
+                    .iter()
+                    .map(|e| match exprs.get(e.node()) {
+                        AExpr::Literal(value) => Some(value),
+                        _ => None,
+                    })
+                    .collect();
+                #[cfg(feature = "is_in")]
+                if let IRFunctionExpr::Boolean(IRBooleanFunction::IsIn { needle_cast, .. }) =
+                    function
+                {
+                    let is_simple = needle_cast.is_none()
+                        && literals[1].is_some_and(|values| values.is_single_value())
+                        && matches!(&inputs[1], DataType::List(inner) if **inner == inputs[0])
+                        && is_plain(&inputs[0]);
+                    if !is_simple {
+                        return false;
+                    }
+                    // The other input is a list.
+                    stack.push(input[0].node());
+                    continue;
+                }
+                is_simple_function(function, &inputs, &literals)
             },
             _ => false,
         };
@@ -888,12 +1146,80 @@ fn is_simple(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
     true
 }
 
-fn is_simple_function(function: &IRFunctionExpr, inputs: &[DataType]) -> bool {
+/// The number of operations of a simple expression, or `None` if it can take much longer than
+/// reading its columns.
+fn cheap_operations(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> Option<usize> {
+    let ctx = ToFieldContext::new(exprs, schema);
+    // Other than strings, and lists in `is_in`.
+    let is_plain = |node: Node| {
+        let dtype = exprs.get(node).to_dtype(&ctx);
+        dtype.is_ok_and(|dtype| {
+            let dtype = dtype.materialize_unknown(true);
+            dtype.is_ok_and(|dtype| {
+                dtype.is_primitive_numeric() || dtype.is_bool() || dtype.is_temporal()
+            })
+        })
+    };
+    let mut n_operations = 0;
+    for (_, ae) in exprs.iter(node) {
+        let is_cheap = match ae {
+            AExpr::Column(_) | AExpr::Literal(_) => continue,
+            AExpr::BinaryExpr { left, right, .. } => is_plain(*left) && is_plain(*right),
+            AExpr::Cast { expr, .. } => is_plain(*expr),
+            AExpr::Ternary { .. } => true,
+            AExpr::Function {
+                input, function, ..
+            } => {
+                (input.iter().all(|e| is_plain(e.node())))
+                    && match function {
+                        IRFunctionExpr::Boolean(_) | IRFunctionExpr::FillNull => true,
+                        #[cfg(feature = "abs")]
+                        IRFunctionExpr::Abs => true,
+                        #[cfg(feature = "round_series")]
+                        IRFunctionExpr::Floor
+                        | IRFunctionExpr::Ceil
+                        | IRFunctionExpr::Round { .. } => true,
+                        _ => false,
+                    }
+            },
+            _ => false,
+        };
+        if !is_cheap {
+            return None;
+        }
+        n_operations += 1;
+    }
+    Some(n_operations)
+}
+
+/// Whether this is a number, boolean, string, date or time.
+fn is_plain(dtype: &DataType) -> bool {
+    dtype.is_primitive_numeric()
+        || dtype.is_bool()
+        || dtype.is_string()
+        || matches!(dtype, DataType::Date | DataType::Time)
+        || matches!(dtype, DataType::Datetime(_, _) | DataType::Duration(_))
+}
+
+/// Gets the dtypes of the inputs, and the values of those that are literals.
+fn is_simple_function(
+    function: &IRFunctionExpr,
+    inputs: &[DataType],
+    literals: &[Option<&LiteralValue>],
+) -> bool {
     match function {
+        IRFunctionExpr::FillNull => is_plain(&inputs[0]) && inputs[0] == inputs[1],
+        #[cfg(feature = "abs")]
+        IRFunctionExpr::Abs => inputs[0].is_primitive_numeric(),
+        #[cfg(feature = "round_series")]
+        IRFunctionExpr::Floor | IRFunctionExpr::Ceil => inputs[0].is_primitive_numeric(),
+        #[cfg(feature = "round_series")]
+        IRFunctionExpr::Round { .. } => inputs[0].is_primitive_numeric(),
         IRFunctionExpr::Boolean(f) => {
             use IRBooleanFunction as F;
             match f {
                 F::IsNull | F::IsNotNull => true,
+                F::IsNan | F::IsNotNan | F::IsFinite | F::IsInfinite => inputs[0].is_float(),
                 F::Not | F::AllHorizontal | F::AnyHorizontal => {
                     inputs.iter().all(|dtype| dtype.is_bool())
                 },
@@ -909,16 +1235,42 @@ fn is_simple_function(function: &IRFunctionExpr, inputs: &[DataType]) -> bool {
         #[cfg(feature = "strings")]
         IRFunctionExpr::StringExpr(f) => {
             use IRStringFunction as F;
-            let is_simple = matches!(
-                f,
+            let text = |i: usize| literals[i].and_then(|value| value.extract_str());
+            let number = |i: usize| literals[i].and_then(|value| value.extract_i64().ok());
+            let is_pattern = |i: usize, literal: bool| {
+                text(i).is_some_and(|text| literal || compile_regex(text).is_ok())
+            };
+            if !inputs[0].is_string() {
+                return false;
+            }
+            match f {
                 F::Uppercase
-                    | F::Lowercase
-                    | F::LenBytes
-                    | F::LenChars
-                    | F::StartsWith
-                    | F::EndsWith
-            );
-            is_simple && inputs.iter().all(|dtype| dtype.is_string())
+                | F::Lowercase
+                | F::LenBytes
+                | F::LenChars
+                | F::StartsWith
+                | F::EndsWith => inputs.iter().all(|dtype| dtype.is_string()),
+                #[cfg(feature = "concat_str")]
+                F::ConcatHorizontal { .. } => inputs.iter().all(|dtype| dtype.is_string()),
+                #[cfg(feature = "regex")]
+                F::Contains { literal, .. } => is_pattern(1, *literal),
+                #[cfg(feature = "regex")]
+                F::Replace { n: 1 | -1, literal } => is_pattern(1, *literal) && text(2).is_some(),
+                F::StripChars
+                | F::StripCharsStart
+                | F::StripCharsEnd
+                | F::StripPrefix
+                | F::StripSuffix => {
+                    matches!(inputs[1], DataType::String | DataType::Null) && literals[1].is_some()
+                },
+                F::Slice => {
+                    let has_length = number(2).is_some_and(|length| length >= 0);
+                    number(1).is_some()
+                        && (has_length || literals[2].is_some_and(|length| length.is_null()))
+                },
+                F::Head | F::Tail => number(1).is_some(),
+                _ => false,
+            }
         },
         #[cfg(all(
             feature = "temporal",
@@ -971,13 +1323,57 @@ fn derived<'a>(
     (options.fmt_str == DERIVED).then(|| function.as_any().downcast_ref())?
 }
 
-/// Rows of some columns.
-enum StoredRows {
+fn scan_derived(derived: Arc<dyn AnonymousScan>, schema: SchemaRef) -> PolarsResult<LazyFrame> {
+    let args = ScanArgsAnonymous {
+        schema: Some(schema),
+        name: DERIVED,
+        ..Default::default()
+    };
+    LazyFrame::anonymous_scan(derived, args)
+}
+
+/// Returns a plan that reads a table with this schema.
+fn scan_table(table: CompressedTable, schema: SchemaRef) -> PolarsResult<LazyFrame> {
+    let contents = DerivedColumns {
+        height: Some(table.height()),
+        table: Some(table),
+        ..Default::default()
+    };
+    // All columns are there, so that the plan never runs. It could hold large buffers.
+    let plan = DataFrame::empty_with_schema(&schema).lazy().logical_plan;
+    let derived = DerivedFrame::new(plan, schema.clone(), contents);
+    scan_derived(Arc::new(derived), schema)
+}
+
+/// Rows of some columns, see [`LazyFrame::collect_compressed`].
+pub enum Collected {
     Plain(DataFrame),
     Compressed(CompressedTable),
 }
 
-impl StoredRows {
+impl Collected {
+    fn height(&self) -> usize {
+        match self {
+            Self::Plain(df) => df.height(),
+            Self::Compressed(table) => table.height(),
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Plain(df) => df.schema().contains(name),
+            Self::Compressed(table) => table.contains(name),
+        }
+    }
+
+    /// Returns a plan that reads these rows, which have the given schema.
+    pub fn into_lazy(self, schema: SchemaRef) -> PolarsResult<LazyFrame> {
+        match self {
+            Self::Plain(df) => Ok(df.lazy()),
+            Self::Compressed(table) => scan_table(table, schema),
+        }
+    }
+
     /// Returns the first `n_rows` rows.
     fn read(self, n_rows: usize, schema: &Schema) -> PolarsResult<DataFrame> {
         match self {
@@ -1018,16 +1414,30 @@ fn collect_stored(
     schema: &Schema,
     can_stream: bool,
     min_compressed_bytes: usize,
-) -> PolarsResult<StoredRows> {
+) -> PolarsResult<Collected> {
+    let rows = run_and_store(ldf, schema, can_stream, min_compressed_bytes)?;
+    if matches!(rows, Collected::Compressed(_)) {
+        // The next operation adds to the memory that is in use now.
+        release_unused_memory();
+    }
+    Ok(rows)
+}
+
+fn run_and_store(
+    ldf: LazyFrame,
+    schema: &Schema,
+    can_stream: bool,
+    min_compressed_bytes: usize,
+) -> PolarsResult<Collected> {
     let has_objects = schema.iter_values().any(|dtype| dtype.contains_objects());
     if has_objects || !can_stream {
         let df = ldf.collect()?;
         let is_small = df.estimated_size(false) < min_compressed_bytes;
-        let rows = StoredRows::Plain(df);
+        let rows = Collected::Plain(df);
         return Ok(if has_objects || is_small {
             rows
         } else {
-            StoredRows::Compressed(rows.compress())
+            Collected::Compressed(rows.compress())
         });
     }
 
@@ -1066,9 +1476,9 @@ fn collect_stored(
     .collect_with_engine(Engine::Streaming)?;
     let sink = std::mem::take(&mut *sink.lock().unwrap());
     Ok(match sink.builder {
-        Some(builder) => StoredRows::Compressed(builder.finish()),
-        None if sink.frames.is_empty() => StoredRows::Plain(DataFrame::empty_with_schema(schema)),
-        None => StoredRows::Plain(accumulate_dataframes_vertical(sink.frames)?),
+        Some(builder) => Collected::Compressed(builder.finish()),
+        None if sink.frames.is_empty() => Collected::Plain(DataFrame::empty_with_schema(schema)),
+        None => Collected::Plain(accumulate_dataframes_vertical(sink.frames)?),
     })
 }
 
@@ -1080,9 +1490,9 @@ impl DerivedColumns {
         }
     }
 
-    fn insert(&mut self, rows: StoredRows) -> PolarsResult<()> {
+    fn insert(&mut self, rows: Collected) -> PolarsResult<()> {
         match rows {
-            StoredRows::Plain(df) if self.table.is_none() => {
+            Collected::Plain(df) if self.table.is_none() => {
                 self.height = Some(df.height());
                 let columns = df.into_columns().into_iter();
                 self.columns.extend(columns.map(|c| (c.name().clone(), c)));
@@ -1093,7 +1503,7 @@ impl DerivedColumns {
                 if !self.columns.is_empty() {
                     let columns = self.columns.drain().map(|(_, c)| c).collect();
                     table.extend(
-                        StoredRows::Plain(DataFrame::new(table.height(), columns)?).compress(),
+                        Collected::Plain(DataFrame::new(table.height(), columns)?).compress(),
                     );
                 }
                 match &mut self.table {
@@ -1105,12 +1515,12 @@ impl DerivedColumns {
         Ok(())
     }
 
-    fn select<'a>(&self, names: impl Iterator<Item = &'a PlSmallStr>) -> PolarsResult<StoredRows> {
+    fn select<'a>(&self, names: impl Iterator<Item = &'a PlSmallStr>) -> PolarsResult<Collected> {
         Ok(match &self.table {
-            Some(table) => StoredRows::Compressed(table.select(names)),
+            Some(table) => Collected::Compressed(table.select(names)),
             None => {
                 let columns = names.map(|name| self.columns[name].clone());
-                StoredRows::Plain(DataFrame::new(self.height.unwrap(), columns.collect())?)
+                Collected::Plain(DataFrame::new(self.height.unwrap(), columns.collect())?)
             },
         })
     }
@@ -1125,16 +1535,7 @@ impl DerivedFrame {
         }
     }
 
-    fn into_scan(self) -> PolarsResult<LazyFrame> {
-        let args = ScanArgsAnonymous {
-            schema: Some(self.schema.clone()),
-            name: DERIVED,
-            ..Default::default()
-        };
-        LazyFrame::anonymous_scan(Arc::new(self), args)
-    }
-
-    fn select(&self, schema: &Schema) -> PolarsResult<StoredRows> {
+    fn select(&self, schema: &Schema) -> PolarsResult<Collected> {
         let run = |exprs: Vec<Expr>| {
             LazyFrame::from(self.plan.clone())
                 .select(exprs)
@@ -1153,8 +1554,7 @@ impl DerivedFrame {
             contents.insert(rows)?;
         }
         if contents.height.is_none() {
-            let height = run(vec![len().cast(DataType::UInt64)]).collect()?;
-            contents.height = Some(height.columns()[0].get(0)?.extract::<usize>().unwrap());
+            contents.height = Some(LazyFrame::from(self.plan.clone()).count_rows()?);
         }
         contents.select(schema.iter_names())
     }
@@ -1264,7 +1664,7 @@ fn use_derived_columns(
 
 /// Replaces a scan by its rows in memory, which have the columns of the scan and those of its
 /// predicate.
-fn replace_scan(node: Node, rows: StoredRows, schema: SchemaRef, plan: &mut IRPlan) {
+fn replace_scan(node: Node, rows: Collected, schema: SchemaRef, plan: &mut IRPlan) {
     let IR::Scan {
         file_info,
         predicate,
@@ -1280,15 +1680,15 @@ fn replace_scan(node: Node, rows: StoredRows, schema: SchemaRef, plan: &mut IRPl
     let has_other_columns = schema.len() > output_schema.len();
 
     let height = match &rows {
-        StoredRows::Plain(df) => df.height(),
-        StoredRows::Compressed(table) => table.height(),
+        Collected::Plain(df) => df.height(),
+        Collected::Compressed(table) => table.height(),
     };
     let slice = match &unified_scan_args.pre_slice {
         Some(slice) => slice.resolve(height),
         None => 0..height,
     };
     let mut ir = match rows {
-        StoredRows::Compressed(table) if !slice.is_empty() => CompressedScan {
+        Collected::Compressed(table) if !slice.is_empty() => CompressedScan {
             table,
             rows: slice,
             schema,
@@ -1296,8 +1696,8 @@ fn replace_scan(node: Node, rows: StoredRows, schema: SchemaRef, plan: &mut IRPl
         .into_ir(),
         rows => {
             let df = match rows {
-                StoredRows::Plain(df) => df.slice((slice.start, slice.len())),
-                StoredRows::Compressed(_) => DataFrame::empty_with_schema(&schema),
+                Collected::Plain(df) => df.slice((slice.start, slice.len())),
+                Collected::Compressed(_) => DataFrame::empty_with_schema(&schema),
             };
             IR::DataFrameScan {
                 schema: df.schema().clone(),
@@ -1402,7 +1802,7 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
 
     let schema = Arc::new(file_info.schema.try_project(&needed)?);
     let table = cache.columns.as_ref().unwrap().select(needed.iter());
-    replace_scan(node, StoredRows::Compressed(table), schema, plan);
+    replace_scan(node, Collected::Compressed(table), schema, plan);
     Ok(())
 }
 

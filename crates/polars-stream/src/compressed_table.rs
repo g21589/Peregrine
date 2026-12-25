@@ -8,6 +8,7 @@ use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
 use polars_core::utils::accumulate_dataframes_vertical;
 use polars_ooc::CompressedFrame;
+pub use polars_ooc::release_unused_memory;
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::{AnonymousScan, AnonymousScanArgs, FileInfo, IR, ScanStats};
 use polars_plan::prelude::{AnonymousScanOptions, UnifiedScanArgs};
@@ -137,6 +138,14 @@ impl CompressedTable {
         }
     }
 
+    /// The column `name` under a new name. Panics if it is missing.
+    pub fn select_as(&self, name: &str, new_name: PlSmallStr) -> Self {
+        Self {
+            columns: PlIndexMap::from_iter([(new_name, self.columns[name].clone())]),
+            height: self.height,
+        }
+    }
+
     /// Decompresses the rows of one block that are in `rows`.
     pub fn read_block(&self, block: usize, rows: &Range<usize>) -> DataFrame {
         let first = block * Self::BLOCK_ROWS;
@@ -145,8 +154,12 @@ impl CompressedTable {
         let end = rows.end.clamp(start, last);
         let columns = self
             .columns
-            .values()
-            .map(|blocks| blocks[block].decompress().into_columns().pop().unwrap())
+            .iter()
+            .map(|(name, blocks)| {
+                let mut columns = blocks[block].decompress().into_columns();
+                // The column can have been renamed since.
+                columns.pop().unwrap().with_name(name.clone())
+            })
             .collect();
         // SAFETY: all columns have the same blocks.
         let df = unsafe { DataFrame::new_unchecked(last - first, columns) };

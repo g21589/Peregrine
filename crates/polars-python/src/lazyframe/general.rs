@@ -730,14 +730,27 @@ impl PyLazyFrame {
         }))
     }
 
-    /// Replaces the computed columns of a plan, see [`Deferral`], by their contents.
+    /// Computes the given columns of a plan, see [`Deferral`], and replaces them by their
+    /// contents, compressed if these are large.
     #[cfg(feature = "streaming")]
-    fn with_computed_columns(&self, py: Python<'_>, computed: PyDataFrame) -> PyResult<Self> {
-        py.enter_polars(|| {
-            let computed = computed.df.into_inner();
-            self.ldf.read().with_computed_columns(computed)
-        })
-        .map(Into::into)
+    fn store_computed_columns(&self, py: Python<'_>, names: Vec<String>) -> PyResult<Self> {
+        let ldf = self.ldf.read().clone();
+        let names = names.into_iter().map(Into::into).collect();
+        py.enter_polars(|| ldf.store_computed_columns(names))
+            .map(Into::into)
+    }
+
+    /// See [`LazyFrame::with_stored_input`].
+    #[cfg(feature = "streaming")]
+    fn with_stored_input(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_stored_input())?;
+        Ok(ldf.map(Into::into))
+    }
+
+    /// See [`LazyFrame::height_if_cheap`].
+    #[cfg(feature = "streaming")]
+    fn height_if_cheap(&self, py: Python<'_>) -> PyResult<Option<usize>> {
+        py.enter_polars(|| self.ldf.read().height_if_cheap())
     }
 
     /// Returns a plan that reads the result of this one and keeps the columns that it computed.
@@ -761,13 +774,18 @@ impl PyLazyFrame {
         py: Python<'_>,
         min_bytes: usize,
     ) -> PyResult<(Option<PyDataFrame>, Option<(Self, usize)>)> {
-        let ldf = self.ldf.read().clone();
-        Ok(
-            match py.enter_polars(|| ldf.collect_compressed(min_bytes))? {
+        let mut ldf = self.ldf.read().clone();
+        py.enter_polars(|| {
+            let schema = ldf.collect_schema()?;
+            PolarsResult::Ok(match ldf.collect_compressed(Some(min_bytes))? {
                 Collected::Plain(df) => (Some(df.into()), None),
-                Collected::Compressed { scan, height } => (None, Some((scan.into(), height))),
-            },
-        )
+                Collected::Compressed(table) => {
+                    let height = table.height();
+                    let scan = Collected::Compressed(table).into_lazy(schema)?;
+                    (None, Some((scan.into(), height)))
+                },
+            })
+        })
     }
 
     #[pyo3(signature = (engine, lambda_post_opt))]

@@ -227,6 +227,50 @@ def session_derived(pl, data):
     return pl.concat([r.with_columns(step=pl.lit(i)) for i, r in enumerate(results)])
 
 
+@query(float_sum=True)
+def cleanup(pl, data):
+    """Select rows by text, which has to run at once, and use the result twice."""
+    df = _fact(pl, data)
+    categories = df["category"].unique().sort().to_list()
+    df = df.filter(pl.col("category").is_in(categories[1:]) & pl.col("user").str.contains("[1-9]"))
+    prices = df.group_by("category").agg(value=pl.col("price").mean()).sort("category")
+    quantities = df.group_by("key_low").agg(value=pl.col("qty").mean()).sort("key_low")
+    return pl.concat([prices.select("value"), quantities.select("value")])
+
+
+@query(float_sum=True)
+def features(pl, data):
+    """Add and change columns step by step, in ways that need the whole column."""
+    df = _fact(pl, data)
+    df = df.with_columns(
+        pl.col("price").fill_null(0.0),
+        pl.col("qty").cast(pl.Int32),
+        total=(pl.col("price") * pl.col("qty")).round(2),
+    )
+    df = df.with_columns(
+        rank=pl.col("total").rank(),
+        share=pl.col("total") / pl.col("total").max().over("category"),
+        previous=pl.col("price").shift(1),
+        running=pl.col("qty").cum_sum(),
+        large=pl.col("total") > pl.col("total").mean(),
+    )
+    by_category = df.group_by("category").agg(
+        pl.col("share").mean(), pl.col("rank").min(), pl.col("running").max()
+    )
+    large = df.filter("large").group_by("category").agg(pl.col("previous").mean())
+    return by_category.join(large, on="category").sort("category")
+
+
+@query(float_sum=True)
+def first_rows(pl, data):
+    """Work on a large part of the rows."""
+    df = _fact(pl, data)
+    df = df.head(df.height * 3 // 5)
+    prices = df.group_by("category").agg(value=pl.col("price").mean()).sort("category")
+    quantities = df.group_by("key_low").agg(value=pl.col("qty").mean()).sort("key_low")
+    return pl.concat([prices.select("value"), quantities.select("value")])
+
+
 @query(eager=False, float_sum=True)
 def lazy_filter_sum(pl, data):
     lf = pl.scan_parquet(data / "fact.parquet")
