@@ -1,6 +1,6 @@
-use polars_arrow::array::View;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::DataType;
+
+use crate::utils::frame_size::size_in_memory;
 
 /// The size from which on morsels are split, if their rows are wide. Every pipeline has several
 /// morsels in memory.
@@ -18,14 +18,7 @@ pub(crate) fn split_to_morsels(
     last_morsel_pipelines: usize,
 ) -> impl Iterator<Item = DataFrame> + '_ {
     if split_wide_rows && df.height() > MIN_WIDE_MORSEL_ROWS {
-        // The estimate leaves out the views of strings.
-        let views = df
-            .columns()
-            .iter()
-            .filter(|c| matches!(c.dtype(), DataType::String | DataType::Binary))
-            .count();
-        let row_bytes = df.estimated_size(false).div_ceil(df.height()) + size_of::<View>() * views;
-        let row_bytes = row_bytes.max(1);
+        let row_bytes = size_in_memory(df).div_ceil(df.height()).max(1);
         let rows = (WIDE_MORSEL_BYTES / row_bytes).max(MIN_WIDE_MORSEL_ROWS);
         ideal_morsel_size = ideal_morsel_size.min(rows);
     }

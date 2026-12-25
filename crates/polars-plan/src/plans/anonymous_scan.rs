@@ -23,6 +23,10 @@ pub trait AnonymousScan: Send + Sync {
     fn schema(&self, _infer_schema_length: Option<usize>) -> PolarsResult<SchemaRef> {
         polars_bail!(ComputeError: "must supply either a schema or a schema function");
     }
+    /// All that `scan` returns, if a plan can be serialized with that instead of this function.
+    fn contents(&self) -> Option<PolarsResult<DataFrame>> {
+        None
+    }
     /// Specify if the scan provider should allow predicate pushdowns.
     ///
     /// Defaults to `false`

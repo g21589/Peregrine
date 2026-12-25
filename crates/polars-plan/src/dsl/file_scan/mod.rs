@@ -196,6 +196,27 @@ impl MetadataPerSource {
         matches!(self, Self::Full(_))
     }
 
+    /// The number of rows of all sources, if every footer is resolved.
+    pub fn num_rows(&self) -> Option<usize> {
+        self.is_full()
+            .then(|| self.resolved_metadata().iter().map(|md| md.num_rows).sum())
+    }
+
+    /// Whether every footer is resolved and has the same schema as the first one.
+    pub fn have_same_schema(&self) -> PolarsResult<bool> {
+        let infer = |md: &FileMetadataRef| polars_parquet::arrow::read::infer_schema(md);
+        let [first, others @ ..] = self.resolved_metadata() else {
+            return Ok(false);
+        };
+        let schema = infer(first)?;
+        for md in others {
+            if infer(md)? != schema {
+                return Ok(false);
+            }
+        }
+        Ok(self.is_full())
+    }
+
     /// The resolved footers, ascending by source index.
     pub fn resolved_metadata(&self) -> &[FileMetadataRef] {
         match self {

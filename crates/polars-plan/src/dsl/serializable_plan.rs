@@ -222,6 +222,16 @@ fn convert_dsl_plan_to_serializable_plan(
             input: dsl_plan_key(input, arenas),
             id: *id,
         },
+        DP::Scan { scan_type, .. }
+            if let FileScanDsl::Anonymous { function, .. } = scan_type.as_ref()
+                && let Some(Ok(df)) = function.contents() =>
+        {
+            let schema = df.schema().clone();
+            SP::DataFrameScan {
+                df: dataframe_key(&Arc::new(df), arenas),
+                schema,
+            }
+        },
         DP::Scan {
             sources,
             unified_scan_args,

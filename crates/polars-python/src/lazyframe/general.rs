@@ -706,19 +706,27 @@ impl PyLazyFrame {
         ldf.with_optimizations(optflags.inner.into_inner()).into()
     }
 
+    /// Returns this scan with its files opened, and their total size in bytes. Returns `None` if
+    /// they cannot be kept open or have less than `min_bytes` bytes. See [`LazyFrame::pin_files`].
+    #[cfg(all(feature = "streaming", feature = "parquet"))]
+    fn pin_files(&self, py: Python<'_>, min_bytes: u64) -> PyResult<Option<(Self, u64)>> {
+        let pinned = py.enter_polars(|| self.ldf.read().pin_files(min_bytes))?;
+        Ok(pinned.map(|(ldf, bytes)| (ldf.into(), bytes)))
+    }
+
     /// What is known without collecting this plan if it reads a deferred DataFrame.
     ///
-    /// Returns `(height, can_defer, computed_columns, reads_only_files)`, see [`Deferral`].
+    /// Returns `(height, can_defer, computed_columns)`, see [`Deferral`].
     #[cfg(feature = "streaming")]
     fn deferral(
         &self,
         py: Python<'_>,
-    ) -> PyResult<Option<(Option<usize>, bool, Option<Vec<String>>, bool)>> {
+    ) -> PyResult<Option<(Option<usize>, bool, Option<Vec<String>>)>> {
         let deferral = py.enter_polars(|| self.ldf.read().deferral())?;
         Ok(deferral.map(|d| {
             let names = |names: Vec<PlSmallStr>| names.into_iter().map(|n| n.into()).collect();
             let computed_columns = d.computed_columns.map(names);
-            (d.height, d.can_defer, computed_columns, d.reads_only_files)
+            (d.height, d.can_defer, computed_columns)
         }))
     }
 

@@ -10,6 +10,9 @@ import polars as pl
 
 SEED = 20261225
 
+# The number of files that `fact` is also split into.
+PARTS = 8
+
 
 def fact(rows: int) -> pl.DataFrame:
     rng = np.random.default_rng(SEED)
@@ -52,12 +55,20 @@ def dim(rows: int) -> pl.DataFrame:
     )
 
 
+def write(table: pl.DataFrame, path: Path) -> None:
+    tmp = path.with_suffix(".tmp")
+    table.write_parquet(tmp)
+    tmp.replace(path)
+
+
 def main(rows: int, out: Path) -> None:
-    out.mkdir(parents=True, exist_ok=True)
-    for name, table in {"fact": fact(rows), "dim": dim(rows)}.items():
-        tmp = out / f"{name}.tmp"
-        table.write_parquet(tmp)
-        tmp.replace(out / f"{name}.parquet")
+    parts = out / "fact_parts"
+    parts.mkdir(parents=True, exist_ok=True)
+    write(dim(rows), out / "dim.parquet")
+    table = fact(rows)
+    write(table, out / "fact.parquet")
+    for i, part in enumerate(table.iter_slices(max(-(-rows // PARTS), 1))):
+        write(part, parts / f"{i}.parquet")
 
 
 if __name__ == "__main__":

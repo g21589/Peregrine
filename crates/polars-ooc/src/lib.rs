@@ -11,7 +11,7 @@ mod spill_token;
 pub use compressed_frame::{CompressedChunks, CompressedFrame};
 pub use global_alloc::{Allocator, estimate_memory_usage};
 pub use memory_grant::MemoryGrant;
-pub use memory_manager::{MemoryReservation, QueryGuard, memory_manager};
+pub use memory_manager::{MemoryReservation, QueryGuard, ResultMemory, memory_manager};
 pub use spill_context::{
     LeastRecentSpillContext, MostRecentSpillContext, ParameterFreeSpillContext, RandomSpillContext,
     SpillContextParam, WeakSpillContext,

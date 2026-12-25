@@ -112,10 +112,11 @@ def run_worker(target: Target, query: Query, data: Path, save: Path | None = Non
 
 def ensure_data(target: Target, rows: int, cache: Path) -> Path:
     data = cache / f"rows-{rows}"
-    if not all((data / f"{name}.parquet").exists() for name in ("fact", "dim")):
+    # The last file that is written.
+    if not (data / "fact_parts" / "7.parquet").exists():
         cmd = [target.python, "-m", "acceptance.datagen", str(rows), str(data)]
         subprocess.run(cmd, env=_env(), check=True)
-    for file in data.glob("*.parquet"):
+    for file in data.rglob("*.parquet"):
         file.read_bytes()  # Warm the page cache, so no run pays for the disk.
     return data
 

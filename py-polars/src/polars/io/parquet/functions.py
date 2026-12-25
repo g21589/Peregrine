@@ -289,27 +289,27 @@ def read_parquet(
         return df
 
     # For other inputs, defer to `scan_parquet`
-    def scan(source: FileSource) -> LazyFrame:
-        lf = scan_parquet(
-            source,
-            n_rows=n_rows,
-            parallel=parallel,
-            use_statistics=use_statistics,
-            hive_partitioning=hive_partitioning,
-            schema=schema,
-            hive_schema=hive_schema,
-            try_parse_hive_dates=try_parse_hive_dates,
-            low_memory=low_memory,
-            cache=False,
-            storage_options=storage_options,
-            credential_provider=credential_provider,
-            glob=glob,
-            include_file_paths=include_file_paths,
-            missing_columns=missing_columns,
-            decryption=decryption,
-            _expand_paths=_expand_paths,
-        )
+    lf = scan_parquet(
+        source,
+        n_rows=n_rows,
+        parallel=parallel,
+        use_statistics=use_statistics,
+        hive_partitioning=hive_partitioning,
+        schema=schema,
+        hive_schema=hive_schema,
+        try_parse_hive_dates=try_parse_hive_dates,
+        low_memory=low_memory,
+        cache=False,
+        storage_options=storage_options,
+        credential_provider=credential_provider,
+        glob=glob,
+        include_file_paths=include_file_paths,
+        missing_columns=missing_columns,
+        decryption=decryption,
+        _expand_paths=_expand_paths,
+    )
 
+    def select(lf: LazyFrame) -> LazyFrame:
         if columns is None:
             return lf
         elif is_int_sequence(columns):
@@ -321,15 +321,13 @@ def read_parquet(
         n_rows is None
         and row_index is None
         and include_file_paths is None
-        and not hive_partitioning
-        and hive_schema is None
         and storage_options is None
         and decryption is None
-        and (df := _deferred.read_file(source, scan, glob=glob)) is not None
+        and (df := _deferred.read_files(lf, select)) is not None
     ):
         return df
 
-    lf = scan(source)
+    lf = select(lf)
 
     if row_index is not None:
         name, offset = row_index

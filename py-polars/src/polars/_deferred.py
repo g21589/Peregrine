@@ -1,35 +1,34 @@
 """
 DataFrames whose contents are not in memory yet.
 
-`read_parquet` of a large file returns a DataFrame that holds the opened file and reads
-what an operation needs when it runs. Results look the same as if the file had been read
-at once:
+`read_parquet` of large files returns a DataFrame that holds the opened files and
+reads what an operation needs when it runs. Results look the same as if the files had
+been read at once:
 
-* The file is pinned: it keeps its contents if it is deleted or overwritten later.
+* The files are pinned: they keep their contents if they are deleted or overwritten
+  later.
 * Only operations that cannot fail are deferred. All others run at once.
 * From the second time on that a deferred result is used, the columns that are needed
-  are computed and kept in memory. The columns of a file are kept once reading them
-  again has cost as much as reading the file.
+  are computed and kept in memory. The columns of files are kept once reading them
+  again has cost as much as reading the files.
 * Anything that needs the contents themselves reads them into memory.
 """
 
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from threading import RLock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
+import polars._plr as plr
 import polars._reexport as pl
 from polars import functions as F
-from polars._plr import PyPinnedFile
-from polars._utils.various import normalize_filepath
 from polars._utils.wrap import wrap_ldf
 from polars.datatypes import Array, Boolean, Categorical, Date, Enum, Struct
 from polars.exceptions import PolarsError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from polars import DataFrame, DataType, LazyFrame, Schema, Series
     from polars._plr import PyDataFrame
@@ -37,11 +36,19 @@ if TYPE_CHECKING:
 
 DEFAULT_MIN_MB = 64
 
+# Once the program has read as much as `min_size` from smaller files, these are deferred
+# too, from this size on. Together they can take much memory.
+MIN_SMALL_SIZE = 4 * 1024 * 1024
+
+# Few files are this much smaller than their contents.
+MAX_COMPRESSION = 100
+
 # Slices of a deferred result that run the plan, instead of storing the result.
 MAX_SLICES = 4
 MAX_SLICE_ROWS = 10_000
 
 _in_use = False
+_small_files_size = 0.0
 
 
 def in_use() -> bool:
@@ -50,7 +57,7 @@ def in_use() -> bool:
 
 
 def min_size() -> float:
-    """Return the estimated size in memory, in bytes, from which files are deferred."""
+    """Return the estimated size in memory, in bytes, from which data is deferred."""
     return float(os.environ.get("PEREGRINE_DEFER_MIN_MB", DEFAULT_MIN_MB)) * 1024 * 1024
 
 
@@ -63,14 +70,18 @@ class Deferred:
         height: int | None,
         computed_columns: list[str] | None,
         *,
-        reads_only_files: bool,
+        inputs: list[LazyFrame] | None = None,
+        rechunk: bool = False,
     ) -> None:
         self._plan = plan
         self._height = height
         # The columns to compute if the others can stay where they are, in a file or in
         # memory. `None` if the rows are not the same as there.
         self._computed_columns = computed_columns
-        self._reads_only_files = reads_only_files
+        # The plans that `plan` concatenates.
+        self._inputs = inputs
+        # Whether the columns have a single chunk once they are read.
+        self._rechunk = rechunk
         self._schema: Schema | None = None
         self._contents: PyDataFrame | None = None
         self._is_used = False
@@ -90,6 +101,10 @@ class Deferred:
             self._height = run(self._plan.select(F.len())).item()
         return self._height
 
+    def _size(self) -> float:
+        """Return the size in memory, in bytes, without variable-size data."""
+        return _row_width(self.schema) * self.height
+
     def contents(self) -> PyDataFrame:
         """Read or compute all contents and keep them in memory."""
         with self._lock:
@@ -100,11 +115,18 @@ class Deferred:
                     self._contents = run(self._plan)._df
                 else:
                     self._contents = _collect_in_memory(self._plan)._df
+                if self._rechunk:
+                    self._contents = self._contents.rechunk()
             return self._contents
 
     def _store_computed_columns(self) -> None:
         computed = run(self._plan.select(self._computed_columns))
         self._plan = wrap_ldf(self._plan._ldf.with_computed_columns(computed._df))
+        self._computed_columns = []
+
+    def _derive(self) -> None:
+        """Let the columns of the result be computed once, when they are needed."""
+        self._plan = wrap_ldf(self._plan._ldf.into_derived(self._height))
         self._computed_columns = []
 
     def plan(self) -> LazyFrame:
@@ -120,21 +142,45 @@ class Deferred:
                 return wrap_ldf(self._contents.lazy())
             if self._is_used:
                 if self._computed_columns is None:
-                    self._plan = wrap_ldf(self._plan._ldf.into_derived(self._height))
-                    self._computed_columns = []
-                    self._reads_only_files = False
+                    self._derive()
                 elif self._computed_columns:
                     self._store_computed_columns()
             self._is_used = True
             return self._plan
 
+    def concat_inputs(self) -> list[LazyFrame]:
+        """Return plans whose rows one after another are the contents, like `plan`."""
+        with self._lock:
+            if self._inputs is None or self._is_used or self._contents is not None:
+                return [self.plan()]
+            self._is_used = True
+            return self._inputs
+
+    def rechunk(self) -> DataFrame:
+        with self._lock:
+            deferred = Deferred(
+                self._plan,
+                self._height,
+                self._computed_columns,
+                inputs=self._inputs,
+                rechunk=True,
+            )
+            deferred._is_used = self._is_used
+            if self._contents is not None:
+                deferred._contents = self._contents.rechunk()
+        return frame(deferred)
+
     def reusable_plan(self) -> LazyFrame:
         """Return a plan for the contents that can run many times, in any query."""
         with self._lock:
-            if self._contents is None and self._computed_columns:
-                self._store_computed_columns()
-            if self._computed_columns is None or not self._reads_only_files:
-                self.contents()
+            if self._contents is None:
+                if self._computed_columns:
+                    self._store_computed_columns()
+                elif self._computed_columns is None:
+                    if self._height is not None and self._size() < min_size():
+                        self.contents()
+                    else:
+                        self._derive()
             if self._contents is not None:
                 return wrap_ldf(self._contents.lazy())
             return self._plan
@@ -165,7 +211,8 @@ class Deferred:
                 or name in self._computed_columns
             ):
                 plan = self.plan()
-        return _collect_in_memory(plan.select(F.col(name))).to_series()
+        column = _collect_in_memory(plan.select(F.col(name))).to_series()
+        return column.rechunk() if self._rechunk else column
 
     def tail(self, n: int) -> DataFrame:
         return self.slice(-n, n) if n else self.slice(0, 0)
@@ -243,10 +290,8 @@ def collect(plan: LazyFrame) -> DataFrame | None:
     """
     if (deferral := plan._ldf.deferral()) is None:
         return None
-    height, can_defer, computed_columns, reads_only_files = deferral
-    deferred = Deferred(
-        plan, height, computed_columns, reads_only_files=reads_only_files
-    )
+    height, can_defer, computed_columns = deferral
+    deferred = Deferred(plan, height, computed_columns)
     if can_defer:
         return frame(deferred)
     if computed_columns:
@@ -256,6 +301,51 @@ def collect(plan: LazyFrame) -> DataFrame | None:
             deferred._height = deferral[0]
             return frame(deferred)
     return run(deferred._plan)
+
+
+def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | None:
+    """
+    Return the rows of the DataFrames one after another, deferred if possible.
+
+    Returns `None` if the caller has to do this: there is no deferred DataFrame, or the
+    schemas differ.
+    """
+    if not _in_use or all(df._deferred is None for df in dfs):
+        return None
+    schema = dfs[0].schema
+    if any(df.schema != schema for df in dfs[1:]):
+        return None
+    inputs: list[LazyFrame] = []
+    for df in dfs:
+        if (deferred := df._deferred) is not None:
+            inputs += deferred.concat_inputs()
+        else:
+            inputs.append(wrap_ldf(df._df.lazy()))
+    plan = wrap_ldf(
+        plr.concat_lf(
+            inputs,
+            rechunk=False,
+            parallel=True,
+            to_supertypes=False,
+            maintain_order=True,
+        )
+    )
+    if (deferral := plan._ldf.deferral()) is None:
+        # All contents have been read by now.
+        return None
+    height, can_defer, _ = deferral
+    if not can_defer:
+        df = run(plan)
+        return df.rechunk() if rechunk else df
+    return frame(
+        Deferred(
+            plan,
+            height,
+            None,
+            inputs=inputs,
+            rechunk=rechunk,
+        )
+    )
 
 
 def join_order(
@@ -281,46 +371,50 @@ def join_order(
     return None
 
 
-def read_file(
-    source: Any, scan: Callable[[Any], LazyFrame], *, glob: bool
+def read_files(
+    scan: LazyFrame, select: Callable[[LazyFrame], LazyFrame]
 ) -> DataFrame | None:
     """
-    Return the deferred contents of a file.
+    Return the deferred contents of the files that a plan scans.
 
-    Returns `None` if the caller has to read it: it is small or not a local file.
+    Returns `None` if the caller has to read them: they are small or not local files.
 
     Parameters
     ----------
-    source
-        The source as passed by the user.
     scan
-        Returns the plan that reads a source.
-    glob
-        Whether the source can be a glob pattern.
+        The scan of the files, without any operation on it.
+    select
+        Selects the columns to read.
     """
-    if not isinstance(source, (str, Path)):
-        return None
-    path = normalize_filepath(source, check_not_directory=False)
-    if "://" in path or (glob and any(c in path for c in "*?[")):
+    global _small_files_size
+
+    min_bytes = min_size()
+    if min_bytes == float("inf"):
         return None
     try:
-        file_size = Path(path).stat().st_size
-        # Do not spend time on small files. Few files are this much smaller than their
-        # contents.
-        if not Path(path).is_file() or file_size * 100 < min_size():
+        # Do not spend time on small files.
+        min_file_bytes = int(min(min_bytes, MIN_SMALL_SIZE) / MAX_COMPRESSION)
+        if (pinned := scan._ldf.pin_files(min_file_bytes)) is None:
             return None
-        plan = scan(PyPinnedFile(path))
+        ldf, file_bytes = pinned
+        plan = select(wrap_ldf(ldf))
         deferral = plan._ldf.deferral()
         if deferral is None:
             return None
-        height, can_defer, computed_columns, _ = deferral
-        deferred = Deferred(plan, height, computed_columns, reads_only_files=True)
-        size = max(file_size, _row_width(deferred.schema) * (height or 0))
+        height, can_defer, computed_columns = deferral
+        if not can_defer or computed_columns != []:
+            return None
+        deferred = Deferred(plan, height, computed_columns)
+        size = max(file_bytes, deferred._size())
     except Exception:
-        # Reading the file raises the right error.
+        # Reading the files raises the right error.
         return None
-    if not can_defer or computed_columns != [] or size < min_size():
-        return None
+    if size < min_bytes:
+        if size < MIN_SMALL_SIZE:
+            return None
+        if _small_files_size < min_bytes:
+            _small_files_size += size
+            return None
     return frame(deferred)
 
 

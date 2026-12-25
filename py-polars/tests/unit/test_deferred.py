@@ -12,18 +12,20 @@ import numpy as np
 import pytest
 
 import polars as pl
+from polars import _deferred
 from polars.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
+    ShapeError,
 )
-from polars.testing import assert_frame_equal
+from polars.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import JoinStrategy
+    from polars._typing import ConcatMethod, EngineType, JoinStrategy
 
 N = 1000
 
@@ -63,7 +65,6 @@ def test_small_and_unsupported_sources_are_read_at_once(
     assert is_deferred(pl.read_parquet(str(path)))
     assert not is_deferred(pl.read_parquet(path, n_rows=3))
     assert not is_deferred(pl.read_parquet(path.read_bytes()))
-    assert not is_deferred(pl.read_parquet(path.parent / "*.parquet"))
     plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "1")
     assert not is_deferred(pl.read_parquet(path))
     plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
@@ -152,7 +153,8 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.pivot("b", index="c", values="a", aggregate_function="sum"),
     lambda df: df.null_count(),
     lambda df: df.sum(),
-    lambda df: df.describe(),
+    # The last digits of floats depend on how the data is split.
+    lambda df: df.describe().with_columns(pl.selectors.float().round(9)),
     lambda df: df.estimated_size() > 0,
     lambda df: df.to_dict(as_series=False),
     lambda df: df.to_pandas().shape,
@@ -281,6 +283,14 @@ def assert_same(actual: Any, expected: Any) -> None:
         lambda df: df.sort("c", "d"),
         lambda df: df.join(
             pl.DataFrame({"b": [3, 4, 3]}), on="b", how="semi", maintain_order="left"
+        ),
+        lambda df: pl.concat([df, df.filter(pl.col("d") > 1), df]),
+        lambda df: pl.concat(
+            [
+                pl.DataFrame({"a": [5], "b": [6], "c": ["x"], "d": [1.5]}),
+                df.with_columns(pl.col("b") % 7),
+                df.clear(),
+            ]
         ),
     ],
 )
@@ -605,3 +615,287 @@ def test_serialize_plan(path: Path, df: pl.DataFrame) -> None:
     assert_frame_equal(
         pickle.loads(pickle.dumps(lf)).collect(), df.filter(pl.col("a") > 5)
     )
+
+
+@pytest.fixture
+def paths(df: pl.DataFrame, tmp_path: Path) -> list[Path]:
+    """Files with the rows of `df`, one after another."""
+    directory = tmp_path / "parts"
+    directory.mkdir()
+    paths = []
+    for i, (offset, length) in enumerate([(0, 300), (300, 1), (301, 0), (301, 699)]):
+        paths.append(directory / f"{i}.parquet")
+        df.slice(offset, length).write_parquet(paths[-1], row_group_size=100)
+    return paths
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        lambda paths: paths,
+        lambda paths: [str(path) for path in paths],
+        lambda paths: paths[0].parent,
+        lambda paths: str(paths[0].parent) + "/*.parquet",
+        lambda paths: [paths[0].parent / "[01].parquet", paths[2], paths[3]],
+    ],
+)
+def test_several_files(
+    paths: list[Path], df: pl.DataFrame, source: Callable[[list[Path]], Any]
+) -> None:
+    deferred = pl.read_parquet(source(paths))
+    selected = pl.read_parquet(source(paths), columns=["c", "a"])
+    assert is_deferred(deferred)
+    assert is_deferred(selected)
+    # They were opened, so the contents stay the same.
+    for path in paths:
+        path.unlink()
+    assert deferred.shape == df.shape
+    assert deferred.schema == df.schema
+    condition = pl.col("a").is_between(250, 350)
+    for _ in range(20):
+        assert_frame_equal(deferred.filter(condition), df.filter(condition))
+        assert_frame_equal(deferred.slice(290, 20), df.slice(290, 20))
+        assert_frame_equal(deferred.tail(3), df.tail(3))
+        assert_frame_equal(deferred.sort("b", "c"), df.sort("b", "c"))
+        assert_series_equal(deferred["d"], df["d"])
+    assert is_deferred(deferred)
+    assert_frame_equal(deferred, df)
+    assert_frame_equal(selected, df.select("c", "a"))
+
+
+def outcome(function: Callable[[], Any]) -> Any:
+    try:
+        return function()
+    except Exception as exc:
+        return type(exc), str(exc)
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        lambda df: df.with_columns(e=1),
+        lambda df: df.drop("b"),
+        lambda df: df.select("b", "a", "c", "d"),
+        lambda df: df.with_columns(pl.col("b").cast(pl.Int32)),
+        lambda df: df.rename({"b": "e"}),
+    ],
+)
+def test_files_with_different_columns(
+    paths: list[Path],
+    df: pl.DataFrame,
+    other: Callable[[pl.DataFrame], pl.DataFrame],
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other(df).write_parquet(paths[1])
+    # The files are read at once, and errors are raised at once.
+    actual = outcome(lambda: pl.read_parquet(paths))
+    dfs = [pl.read_parquet(path) for path in paths]
+    actual_concat = outcome(lambda: pl.concat(dfs))
+    actual_relaxed = outcome(lambda: pl.concat(dfs, how="diagonal_relaxed"))
+
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    assert_same(actual, outcome(lambda: pl.read_parquet(paths)))
+    dfs = [pl.read_parquet(path) for path in paths]
+    assert_same(actual_concat, outcome(lambda: pl.concat(dfs)))
+    expected_relaxed = outcome(lambda: pl.concat(dfs, how="diagonal_relaxed"))
+    assert_same(actual_relaxed, expected_relaxed)
+
+
+def test_directories_with_columns_in_their_names(tmp_path: Path) -> None:
+    df = pl.DataFrame(
+        {"a": range(6), "year": [2020] * 3 + [2021] * 3, "b": ["x", "x", "y"] * 2}
+    )
+    stored = pl.DataFrame({"a": range(6), "year": [0] * 6})
+    for (year, b), part in df.group_by("year", "b", maintain_order=True):
+        (tmp_path / f"year={year}" / f"b={b}").mkdir(parents=True)
+        # The names of the directories win.
+        part = stored.join(part, on="a", how="semi")
+        part.write_parquet(tmp_path / f"year={year}" / f"b={b}" / "0.parquet")
+
+    pattern = str(tmp_path / "*" / "*" / "*.parquet")
+    schema = {"year": pl.Int16, "b": pl.Categorical}
+    for actual, expected in [
+        (pl.read_parquet(tmp_path), df),
+        (pl.read_parquet(tmp_path, columns=["b", "a"]), df.select("b", "a")),
+        (pl.read_parquet(tmp_path, hive_partitioning=False), stored),
+        # A glob pattern does not read the names by default.
+        (pl.read_parquet(pattern), stored),
+        (pl.read_parquet(pattern, hive_partitioning=True), df),
+        (pl.read_parquet(tmp_path, hive_schema=schema), df.cast(schema)),  # type: ignore[arg-type]
+    ]:
+        assert is_deferred(actual)
+        name = expected.columns[-1]
+        for _ in range(10):
+            assert_series_equal(actual[name], expected[name])
+            assert_frame_equal(
+                actual.sort(name, descending=True), expected.sort(name, descending=True)
+            )
+            assert_frame_equal(
+                actual.filter(pl.col("a") > 2), expected.filter(pl.col("a") > 2)
+            )
+            assert_frame_equal(
+                actual.select(name).unique(maintain_order=True),
+                expected.select(name).unique(maintain_order=True),
+            )
+        assert_frame_equal(
+            pickle.loads(pickle.dumps(actual.lazy())).collect(), expected
+        )
+        assert is_deferred(actual)
+        assert_frame_equal(actual, expected)
+
+
+def test_missing_files(paths: list[Path], plmonkeypatch: pytest.MonkeyPatch) -> None:
+    empty = paths[0].parent / "empty"
+    empty.mkdir()
+    sources: list[Any] = [
+        [],
+        [*paths, empty / "x.parquet"],
+        empty,
+        empty / "*.parquet",
+        empty / "x.parquet",
+    ]
+    actual = [outcome(lambda source=s: pl.read_parquet(source)) for s in sources]
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    expected = [outcome(lambda source=s: pl.read_parquet(source)) for s in sources]
+    assert actual == expected
+
+
+@pytest.mark.parametrize("how", ["vertical", "diagonal", "vertical_relaxed"])
+@pytest.mark.parametrize("rechunk", [False, True])
+def test_concat(
+    paths: list[Path], df: pl.DataFrame, how: ConcatMethod, rechunk: bool
+) -> None:
+    dfs = [pl.read_parquet(path) for path in paths]
+    result = pl.concat(dfs, how=how, rechunk=rechunk)
+    assert is_deferred(result)
+    assert all(is_deferred(part) for part in dfs)
+    assert result.shape == df.shape
+    for _ in range(3):
+        assert_frame_equal(
+            result.group_by("b").agg(pl.col("a").sum()).sort("b"),
+            df.group_by("b").agg(pl.col("a").sum()).sort("b"),
+        )
+        assert is_deferred(result)
+    if rechunk:
+        assert result["a"].n_chunks() == 1
+        assert result.n_chunks() == 1
+    assert_frame_equal(result, df)
+
+    # The parts can still be used, also in other results.
+    assert_frame_equal(dfs[0], df.head(300))
+    twice = pl.concat([dfs[0].filter(pl.col("a") > 5), result, dfs[0]])
+    expected = pl.concat([df.slice(6, 294), df, df.head(300)])
+    assert_frame_equal(twice, expected)
+
+
+def test_vstack(paths: list[Path], df: pl.DataFrame) -> None:
+    parts = [pl.read_parquet(path) for path in paths]
+    result = parts[0]
+    for part in parts[1:]:
+        result = result.vstack(part)
+    assert is_deferred(result)
+    assert_frame_equal(result, df)
+    with pytest.raises(ShapeError):
+        parts[0].vstack(parts[1].drop("a"))
+
+    result = parts[0].clone()
+    for part in parts[1:]:
+        assert result.vstack(part, in_place=True) is result
+    assert is_deferred(result)
+    assert_frame_equal(result, df)
+    assert_frame_equal(parts[0], df.head(300))
+
+
+def test_concat_many(path: Path, df: pl.DataFrame) -> None:
+    # One at a time.
+    result = pl.read_parquet(path)
+    for _ in range(100):
+        result = pl.concat([result, pl.read_parquet(path)])
+    assert is_deferred(result)
+    assert result.height == 101 * N
+    assert result["a"].sum() == 101 * sum(range(N))
+    assert_frame_equal(result, pl.concat([df] * 101))
+
+    # The plan of each part has several operations.
+    def prepare(df: pl.DataFrame, i: int) -> pl.DataFrame:
+        return df.filter(pl.col("a") % 100 == i).with_columns(i=pl.col("a") + i)
+
+    result = pl.concat([prepare(pl.read_parquet(path), i) for i in range(100)])
+    expected = pl.concat([prepare(df, i) for i in range(100)])
+    assert is_deferred(result)
+    assert_frame_equal(result.sort("d", "i"), expected.sort("d", "i"))
+    assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize("n_rows", [1, 2])
+@pytest.mark.parametrize("descending", [False, True])
+def test_concat_of_single_rows_counts_as_sorted(
+    tmp_path: Path, n_rows: int, descending: bool
+) -> None:
+    dfs = [
+        pl.DataFrame({"i": range(i * n_rows, (i + 1) * n_rows), "a": [1] * n_rows})
+        for i in range(4)
+    ]
+    for i, df in enumerate(dfs):
+        df.write_parquet(tmp_path / f"{i}.parquet")
+    expected = pl.concat(dfs).sort("a", descending=descending)
+    for df in [
+        pl.read_parquet(tmp_path),
+        pl.concat([pl.read_parquet(tmp_path / f"{i}.parquet") for i in range(4)]),
+    ]:
+        assert is_deferred(df)
+        assert_frame_equal(df.sort("a", descending=descending), expected)
+
+
+def test_small_files_are_deferred_once_there_are_many(
+    paths: list[Path], plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    size = 300 * (3 * 8 + 16)
+    plmonkeypatch.setattr(_deferred, "MIN_SMALL_SIZE", size // 2)
+    plmonkeypatch.setattr(_deferred, "_small_files_size", 0)
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", str(1.5 * size / 1024 / 1024))
+    actual = [is_deferred(pl.read_parquet(paths[0])) for _ in range(4)]
+    assert actual == [False, False, True, True]
+    # This one is too small.
+    assert not is_deferred(pl.read_parquet(paths[1]))
+
+
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize("engine", ["in-memory", "streaming"])
+def test_lazy_plans_of_results(
+    path: Path,
+    df: pl.DataFrame,
+    tmp_path: Path,
+    engine: EngineType,
+    compress: bool,
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if compress:
+        plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+    result = pl.read_parquet(path).filter(pl.col("a") > 10)
+    lf = result.lazy()
+    assert is_deferred(result)
+    path.unlink()
+    df = df.filter(pl.col("a") > 10)
+    for query in [
+        lambda lf: lf,
+        lambda lf: lf.head(5),
+        lambda lf: lf.slice(20, 5).select("d"),
+        lambda lf: lf.tail(5),
+        lambda lf: lf.select(pl.len()),
+        lambda lf: lf.filter(pl.col("b") == 3).select("a"),
+        lambda lf: lf.sort("d", descending=True).head(7),
+        lambda lf: lf.join(lf.select("a", x="b"), on="a", maintain_order="left"),
+        lambda lf: pl.concat([lf, lf.filter(pl.col("b") == 3)]),
+        lambda lf: lf.with_row_index().select("index", "c"),
+    ]:
+        expected = query(df.lazy()).collect()
+        assert_frame_equal(query(lf).collect(engine=engine), expected)
+        for actual in pl.collect_all([query(lf), query(lf)], engine=engine):
+            assert_frame_equal(actual, expected)
+        query(lf).sink_parquet(tmp_path / "out.parquet", engine=engine)
+        assert_frame_equal(pl.read_parquet(tmp_path / "out.parquet"), expected)
+        assert query(lf).collect_schema() == expected.schema
+        copy = pickle.loads(pickle.dumps(query(lf)))
+        assert_frame_equal(copy.collect(engine=engine), expected)
+    assert is_deferred(result)

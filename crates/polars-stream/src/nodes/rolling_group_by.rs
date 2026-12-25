@@ -3,7 +3,7 @@ use std::sync::Arc;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::DataFrame;
-use polars_core::prelude::{Column, DataType, GroupsType};
+use polars_core::prelude::{AnyValue, Column, DataType, GroupsType};
 use polars_core::schema::Schema;
 use polars_defs::time::duration::{Duration, ensure_duration_matches_dtype};
 use polars_defs::time::group_by::{ClosedWindow, IndexRange, RollingWindowPlacement};
@@ -38,6 +38,9 @@ pub struct RollingGroupBy {
     buf_key_column: Column,
 
     seq: MorselSeq,
+
+    /// The last index received, kept here as the input can take several phases, such as a union.
+    prev_max: Option<AnyValue<'static>>,
 
     /// The slice of the windows not yet sent, `None` if it selects every window.
     slice: Option<Slice>,
@@ -89,6 +92,7 @@ impl RollingGroupBy {
             buf_index_column,
             buf_key_column,
             seq: MorselSeq::default(),
+            prev_max: None,
             slice,
             index_column,
             space,
@@ -332,7 +336,6 @@ impl ComputeNode for RollingGroupBy {
         //
         // This finds boundaries to distribute to worker threads over.
         join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-            let mut prev_max = None;
             while let Ok(morsel) = recv.recv().await
                 && self.slice.is_none_or(|s| !s.is_empty())
                 && !self.is_past_range()
@@ -354,11 +357,11 @@ impl ComputeNode for RollingGroupBy {
                 morsel_index_column
                     .as_materialized_series()
                     .ensure_sorted_arg("rolling")?;
-                if let Some(prev_max) = prev_max {
-                    polars_ensure!(prev_max <= morsel_index_column.get(0)?,
+                if let Some(prev_max) = &self.prev_max {
+                    polars_ensure!(*prev_max <= morsel_index_column.get(0)?,
                         InvalidOperation: "argument in operation 'rolling' is not sorted, please sort the 'expr/series/column' first");
                 }
-                prev_max = Some(
+                self.prev_max = Some(
                     morsel_index_column
                         .get(morsel_index_column.len() - 1)?
                         .into_static(),
