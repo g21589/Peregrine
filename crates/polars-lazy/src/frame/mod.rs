@@ -570,7 +570,7 @@ impl LazyFrame {
         #[cfg(feature = "streaming")]
         if is_deferred {
             opt_flags -= OptFlags::EAGER;
-            deferred::make_sorts_stable(root, ir_arena);
+            deferred::make_sorts_stable(root, opt_flags, ir_arena);
         }
 
         let lp_top = optimize(
@@ -654,11 +654,12 @@ impl LazyFrame {
     /// The query is optimized prior to execution.
     pub fn collect_with_engine(mut self, engine: Engine) -> PolarsResult<QueryResult> {
         #[cfg(feature = "streaming")]
-        let engine = if self.opt_state.eager() && deferred::reads_pinned_file(&self.logical_plan) {
-            self.opt_state = deferred::deferred_opt_flags();
-            Engine::Streaming
-        } else {
-            engine
+        let engine = match deferred::engine_for(&self)? {
+            Some((engine, flags)) => {
+                self.opt_state = flags;
+                engine
+            },
+            None => engine,
         };
         let engine = match engine {
             Engine::Streaming => Engine::Streaming,
@@ -706,9 +707,9 @@ impl LazyFrame {
             }
         })?;
         ir_plan.ensure_root_node_is_sink();
-        #[cfg(all(feature = "streaming", feature = "parquet"))]
+        #[cfg(feature = "streaming")]
         if engine != Engine::Gpu {
-            deferred::use_cached_columns(&mut ir_plan).inspect_err(|err| {
+            deferred::use_stored_columns(&mut ir_plan).inspect_err(|err| {
                 if let Some(o) = observer.as_ref() {
                     o.on_query_failed(err)
                 }

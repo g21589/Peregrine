@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import io
 import json
 import sys
 import time
@@ -19,8 +20,18 @@ def _status_kb(field: str) -> int:
 
 def _bytes_written() -> int:
     """Bytes passed to write calls (tmpfs included), or dirtied through mmap."""
-    io = dict(line.split(": ") for line in Path("/proc/self/io").read_text().splitlines())
-    return max(int(io["wchar"]), int(io["write_bytes"]))
+    counters = dict(line.split(": ") for line in Path("/proc/self/io").read_text().splitlines())
+    return max(int(counters["wchar"]), int(counters["write_bytes"]))
+
+
+class _Discard(io.RawIOBase):
+    """A file that keeps nothing. Unlike `/dev/null`, it does not count as written bytes."""
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:
+        return len(data)
 
 
 def main(module: str, name: str, data: str, save: str) -> None:
@@ -37,9 +48,8 @@ def main(module: str, name: str, data: str, save: str) -> None:
     written_before = _bytes_written()
     start = time.perf_counter()
     df = q.run(pl, Path(data))
-    # Read every value of the result, so that a result that is not computed yet cannot hide its
-    # cost.
-    column_hashes = df.select(pl.all().hash().max()).row(0)
+    # Write out the whole result, so that one that is not computed yet cannot hide its cost.
+    df.write_ipc(_Discard(), compression="uncompressed")
     seconds = time.perf_counter() - start
     peak_kb = _status_kb("VmHWM") - rss_before
     written = _bytes_written() - written_before
@@ -56,7 +66,7 @@ def main(module: str, name: str, data: str, save: str) -> None:
                 "written_mb": written / 2**20,
                 "result_mb": df.estimated_size("mb"),
                 "rows": df.height,
-                "digest": f"{digest(df, ordered=q.ordered)} {column_hashes}",
+                "digest": digest(df, ordered=q.ordered),
             }
         )
     )

@@ -171,7 +171,8 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.head(30).join(df.head(20), how="cross"),
     # Rows with equal keys.
     lambda df: df.sort("b"),
-    lambda df: df.sort("c", descending=True, nulls_last=True, maintain_order=True),
+    lambda df: df.sort("c", descending=True, nulls_last=True),
+    lambda df: df.sort("c", "b"),
     lambda df: df.sort("b").head(20),
     lambda df: df.top_k(20, by="b"),
     lambda df: df.bottom_k(20, by="b"),
@@ -369,6 +370,66 @@ def test_only_new_columns_are_computed(path: Path) -> None:
     assert df.select(pl.sum_horizontal(pl.sum("x0", "x1", "x2"))).item() == expected
     assert df.group_by("b").agg(pl.col("x1").sum()).height == 10
     assert is_deferred(df)
+
+
+def test_only_used_columns_of_results_are_kept(path: Path, df: pl.DataFrame) -> None:
+    condition = pl.col("d") > 100
+    expected = df.filter(condition)
+    result = pl.read_parquet(path).filter(condition)
+    assert result.select(pl.sum("a")).equals(expected.select(pl.sum("a")))
+    for _ in range(3):
+        # New columns are based on those that are kept.
+        new = result.with_columns(e=pl.col("a").cum_sum().over("b"), a=pl.col("b"))
+        new_expected = expected.with_columns(
+            e=pl.col("a").cum_sum().over("b"), a=pl.col("b")
+        )
+        for _ in range(3):
+            assert result["a"].sum() == expected["a"].sum()
+            assert result.select(pl.sum("a", "b")).equals(
+                expected.select(pl.sum("a", "b"))
+            )
+            assert result.filter(pl.col("a") > 900).height == 99
+            assert (
+                new.group_by("b")
+                .agg(pl.sum("e"))
+                .sort("b")
+                .equals(new_expected.group_by("b").agg(pl.sum("e")).sort("b"))
+            )
+            assert result.height == len(expected)
+        assert is_deferred(result)
+        assert is_deferred(new)
+        assert_frame_equal(new, new_expected)
+    lf = result.lazy().select("c", "a")
+    assert_frame_equal(
+        pickle.loads(pickle.dumps(lf)).collect(), expected.select("c", "a")
+    )
+    assert_frame_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    "prepare",
+    [
+        lambda df: df,
+        lambda df: df.filter(pl.col("d") > 1),
+        lambda df: df.with_columns(b=pl.col("b") * 2),
+        lambda df: df.sort("c"),
+    ],
+)
+def test_many_slices(
+    path: Path, df: pl.DataFrame, prepare: Callable[[pl.DataFrame], pl.DataFrame]
+) -> None:
+    deferred = prepare(pl.read_parquet(path))
+    expected = prepare(df)
+    for offset in (0, 10, -15, 90, 700, 995, 2000):
+        assert_frame_equal(deferred.slice(offset, 20), expected.slice(offset, 20))
+        assert_frame_equal(deferred.slice(offset), expected.slice(offset))
+        assert_frame_equal(
+            deferred.select("b", "a").tail(3), expected.select("b", "a").tail(3)
+        )
+    for actual, part in zip(
+        deferred.iter_slices(7), expected.iter_slices(7), strict=True
+    ):
+        assert_frame_equal(actual, part)
 
 
 def test_in_place_changes(path: Path, df: pl.DataFrame) -> None:

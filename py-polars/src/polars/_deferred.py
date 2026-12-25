@@ -7,9 +7,9 @@ at once:
 
 * The file is pinned: it keeps its contents if it is deleted or overwritten later.
 * Only operations that cannot fail are deferred. All others run at once.
-* The second time that a deferred result is used, it is computed and kept in memory. The
-  columns of a file are kept once reading them again has cost as much as reading the
-  file.
+* From the second time on that a deferred result is used, the columns that are needed
+  are computed and kept in memory. The columns of a file are kept once reading them
+  again has cost as much as reading the file.
 * Anything that needs the contents themselves reads them into memory.
 """
 
@@ -37,6 +37,10 @@ if TYPE_CHECKING:
 
 DEFAULT_MIN_MB = 64
 
+# Slices of a deferred result that run the plan, instead of storing the result.
+MAX_SLICES = 4
+MAX_SLICE_ROWS = 10_000
+
 _in_use = False
 
 
@@ -58,13 +62,19 @@ class Deferred:
         plan: LazyFrame,
         height: int | None,
         computed_columns: list[str] | None,
+        *,
+        reads_only_files: bool,
     ) -> None:
         self._plan = plan
         self._height = height
+        # The columns to compute if the others can stay where they are, in a file or in
+        # memory. `None` if the rows are not the same as there.
         self._computed_columns = computed_columns
+        self._reads_only_files = reads_only_files
         self._schema: Schema | None = None
         self._contents: PyDataFrame | None = None
         self._is_used = False
+        self._n_slices = 0
         self._lock = RLock()
 
     @property
@@ -77,8 +87,7 @@ class Deferred:
     def height(self) -> int:
         if self._height is None:
             # Counting the rows takes less memory than keeping them.
-            count = run(self.plan().select(F.len()))
-            self._height = count.item()
+            self._height = run(self._plan.select(F.len())).item()
         return self._height
 
     def contents(self) -> PyDataFrame:
@@ -93,49 +102,69 @@ class Deferred:
                     self._contents = _collect_in_memory(self._plan)._df
             return self._contents
 
-    def _store_computed_columns(
-        self, run_plan: Callable[[LazyFrame], DataFrame] | None = None
-    ) -> None:
-        computed = (run_plan or run)(self._plan.select(self._computed_columns))
+    def _store_computed_columns(self) -> None:
+        computed = run(self._plan.select(self._computed_columns))
         self._plan = wrap_ldf(self._plan._ldf.with_computed_columns(computed._df))
         self._computed_columns = []
 
-    def plan(self, *, reusable: bool = False) -> LazyFrame:
+    def plan(self) -> LazyFrame:
         """
         Return the plan for an operation on the contents.
 
         A plan that runs only once is best run as a part of the operation, which then
         reads only what it needs. This cannot know what the program does next, so it
         does so for the first operation.
-
-        Parameters
-        ----------
-        reusable
-            Whether the returned plan itself can be used more than once.
         """
         with self._lock:
-            if (self._is_used or reusable) and self._contents is None:
+            if self._contents is not None:
+                return wrap_ldf(self._contents.lazy())
+            if self._is_used:
                 if self._computed_columns is None:
-                    self.contents()
+                    self._plan = wrap_ldf(self._plan._ldf.into_derived(self._height))
+                    self._computed_columns = []
+                    self._reads_only_files = False
                 elif self._computed_columns:
                     self._store_computed_columns()
             self._is_used = True
+            return self._plan
+
+    def reusable_plan(self) -> LazyFrame:
+        """Return a plan for the contents that can run many times, in any query."""
+        with self._lock:
+            if self._contents is None and self._computed_columns:
+                self._store_computed_columns()
+            if self._computed_columns is None or not self._reads_only_files:
+                self.contents()
             if self._contents is not None:
                 return wrap_ldf(self._contents.lazy())
             return self._plan
 
     def slice(self, offset: int, length: int | None) -> DataFrame:
-        # Reads only these rows, unless they depend on others.
-        plan = self.plan() if self._computed_columns is None else self._plan
+        with self._lock:
+            plan = self._plan
+            if self._contents is not None or self._computed_columns is None:
+                self._n_slices += 1
+                if (
+                    self._contents is not None
+                    or self._n_slices > MAX_SLICES
+                    or length is None
+                    or length > MAX_SLICE_ROWS
+                ):
+                    plan = self.plan()
         return run(plan.slice(offset, length))
 
     def column(self, name: str) -> Series:
         if name not in self.schema:
             # Raises the usual error.
             return pl.DataFrame(schema=self.schema).get_column(name)
-        plan = self._plan
-        if self._computed_columns is None or name in self._computed_columns:
-            plan = self.plan()
+        with self._lock:
+            plan = self._plan
+            if (
+                self._contents is not None
+                or self._computed_columns is None
+                or name in self._computed_columns
+            ):
+                plan = self.plan()
         return _collect_in_memory(plan.select(F.col(name))).to_series()
 
     def tail(self, n: int) -> DataFrame:
@@ -214,19 +243,19 @@ def collect(plan: LazyFrame) -> DataFrame | None:
     """
     if (deferral := plan._ldf.deferral()) is None:
         return None
-    height, can_defer, computed_columns, can_stream = deferral
+    height, can_defer, computed_columns, reads_only_files = deferral
+    deferred = Deferred(
+        plan, height, computed_columns, reads_only_files=reads_only_files
+    )
     if can_defer:
-        return frame(Deferred(plan, height, computed_columns))
-    run_plan = run if can_stream else _collect_in_memory
+        return frame(deferred)
     if computed_columns:
-        # Compute what changes and leave the other columns in the file.
-        deferred = Deferred(plan, height, computed_columns)
-        deferred._store_computed_columns(run_plan)
+        # Compute what changes and leave the other columns where they are.
+        deferred._store_computed_columns()
         if (deferral := deferred._plan._ldf.deferral()) is not None:
             deferred._height = deferral[0]
             return frame(deferred)
-        plan = deferred._plan
-    return run_plan(plan)
+    return run(deferred._plan)
 
 
 def join_order(
@@ -285,7 +314,7 @@ def read_file(
         if deferral is None:
             return None
         height, can_defer, computed_columns, _ = deferral
-        deferred = Deferred(plan, height, computed_columns)
+        deferred = Deferred(plan, height, computed_columns, reads_only_files=True)
         size = max(file_size, _row_width(deferred.schema) * (height or 0))
     except Exception:
         # Reading the file raises the right error.

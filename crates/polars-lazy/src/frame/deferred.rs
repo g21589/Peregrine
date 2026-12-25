@@ -3,9 +3,11 @@
 //! A deferred DataFrame stands for the result of a plan over pinned files (see
 //! [`SourceFile`](polars_utils::source_file::SourceFile)) that has not been collected. This
 //! module decides which operations can stay deferred, and keeps the columns in memory that are
-//! read time and again.
+//! read time and again: those of a file in a [`ColumnCache`], those of a result in a
+//! [`DerivedFrame`].
 
-use std::sync::Arc;
+use std::any::Any;
+use std::sync::{Arc, Mutex};
 
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::prelude::*;
@@ -20,15 +22,27 @@ use polars_utils::unitvec;
 use super::run_in_memory_query;
 use crate::prelude::*;
 
-/// The flags to run an operation on a deferred DataFrame with. The operation has to raise the
-/// same errors as on any other DataFrame (`EAGER`), but its plan is optimized as a lazy one.
-pub(super) fn deferred_opt_flags() -> OptFlags {
+/// The flags to run an operation on deferred DataFrames with. The operation has to raise the same
+/// errors as on any other DataFrame (`EAGER`), but its plan is optimized as a lazy one.
+fn deferred_opt_flags(engine: Engine) -> OptFlags {
     // Reordered joins return their rows in another order.
-    (OptFlags::default() | OptFlags::EAGER | OptFlags::STREAMING) - OptFlags::JOIN_ORDER
+    let flags = (OptFlags::default() | OptFlags::EAGER) - OptFlags::JOIN_ORDER;
+    match engine {
+        // This engine keeps rows with equal keys in their order in most sorts, even if it was not
+        // asked to. So the order of the rows that are sorted matters, which these ignore.
+        Engine::InMemory => {
+            flags
+                - OptFlags::SORT_COLLAPSE
+                - OptFlags::CHECK_ORDER_OBSERVE
+                - OptFlags::SLICE_PUSHDOWN
+        },
+        // Here, `make_sorts_stable` has that effect.
+        _ => flags,
+    }
 }
 
 pub(super) fn is_deferred(flags: OptFlags) -> bool {
-    flags.contains(deferred_opt_flags())
+    flags.contains(deferred_opt_flags(Engine::InMemory))
 }
 
 fn pin(sources: &ScanSources) -> Option<&Arc<Pin>> {
@@ -41,9 +55,12 @@ fn pin(sources: &ScanSources) -> Option<&Arc<Pin>> {
     }
 }
 
-/// Keeps rows with equal sort keys in their order. The in-memory engine does so for one key, even
-/// if it was not asked to. The streaming engine would return them in any order.
-pub(super) fn make_sorts_stable(top: Node, ir: &mut Arena<IR>) {
+/// Keeps rows with equal keys in their order if the streaming engine sorts them. It would return
+/// them in any order.
+pub(super) fn make_sorts_stable(top: Node, flags: OptFlags, ir: &mut Arena<IR>) {
+    if !flags.contains(OptFlags::CHECK_ORDER_OBSERVE) {
+        return;
+    }
     let nodes: Vec<Node> = ir.iter(top).map(|(node, _)| node).collect();
     for node in nodes {
         if let IR::Sort { sort_options, .. } = ir.get_mut(node) {
@@ -52,9 +69,47 @@ pub(super) fn make_sorts_stable(top: Node, ir: &mut Arena<IR>) {
     }
 }
 
-pub(super) fn reads_pinned_file(plan: &DslPlan) -> bool {
-    plan.into_iter()
-        .any(|plan| matches!(plan, DslPlan::Scan { sources, .. } if pin(sources).is_some()))
+/// The engine and flags for an eager operation, or `None` if it reads no deferred DataFrame.
+pub(super) fn engine_for(ldf: &LazyFrame) -> PolarsResult<Option<(Engine, OptFlags)>> {
+    if !ldf.opt_state.eager()
+        || !ldf.has_source(|plan| is_pinned_file(plan) || is_derived_frame(plan))
+    {
+        return Ok(None);
+    }
+    let plan = ldf.deferred_ir()?;
+    let mut nodes = plan.lp_arena.iter(plan.lp_top);
+    let mut can_stream = nodes.all(|(_, node)| can_stream(node, &plan.expr_arena));
+
+    let is_sort = |(_, node): (Node, &IR)| matches!(node, IR::Sort { slice: None, .. });
+    if can_stream && plan.lp_arena.iter(plan.lp_top).any(is_sort) {
+        // Sorting all rows is slower in the streaming engine. This is not needed if the operation
+        // ignores the order or needs only some of the rows.
+        let ldf = ldf.clone();
+        let plan = ldf
+            .with_optimizations(deferred_opt_flags(Engine::Streaming))
+            .to_alp_optimized()?;
+        can_stream = !plan.lp_arena.iter(plan.lp_top).any(is_sort);
+    }
+    let engine = if can_stream {
+        Engine::Streaming
+    } else {
+        Engine::InMemory
+    };
+    Ok(Some((engine, deferred_opt_flags(engine))))
+}
+
+fn is_pinned_file(plan: &DslPlan) -> bool {
+    matches!(plan, DslPlan::Scan { sources, .. } if pin(sources).is_some())
+}
+
+fn is_derived_frame(plan: &DslPlan) -> bool {
+    let DslPlan::Scan { scan_type, .. } = plan else {
+        return false;
+    };
+    matches!(
+        scan_type.as_ref(),
+        FileScanDsl::Anonymous { options, function, .. } if derived(options, function).is_some()
+    )
 }
 
 /// Longer plans are run, so that they do not grow without bounds when a DataFrame is changed in a
@@ -70,16 +125,16 @@ pub struct Deferral {
     /// Set if the result has the rows of the file. Lists the columns that are neither in the
     /// file nor in memory.
     pub computed_columns: Option<Vec<PlSmallStr>>,
-    /// Whether the streaming engine gives the same result as the in-memory engine, which runs
-    /// operations on other DataFrames.
-    pub can_stream: bool,
+    /// Whether the plan only reads files, so that it can become a part of any query.
+    pub reads_only_files: bool,
 }
 
 impl LazyFrame {
     /// Returns `None` if this plan does not read a deferred DataFrame. Fails if an eager
     /// operation with this plan fails before it runs.
     pub fn deferral(&self) -> PolarsResult<Option<Deferral>> {
-        if !reads_pinned_file(&self.logical_plan) {
+        let reads_only_files = !self.has_source(is_derived_frame);
+        if reads_only_files && !self.has_source(is_pinned_file) {
             return Ok(None);
         }
         let plan = self.deferred_ir()?;
@@ -91,7 +146,7 @@ impl LazyFrame {
                 height: None,
                 can_defer: false,
                 computed_columns: None,
-                can_stream: false,
+                reads_only_files,
             }));
         }
         let height = deferred_height(plan.lp_top, ir, exprs);
@@ -103,9 +158,7 @@ impl LazyFrame {
                 let computed = columns.into_iter().filter(|c| c.1.is_none());
                 computed.map(|c| c.0).collect()
             }),
-            can_stream: ir
-                .iter(plan.lp_top)
-                .all(|(_, node)| can_stream(node, exprs)),
+            reads_only_files,
         }))
     }
 
@@ -115,12 +168,12 @@ impl LazyFrame {
         let columns = stored_columns(plan.lp_top, &plan.lp_arena, &plan.expr_arena)
             .ok_or_else(|| polars_err!(InvalidOperation: "the plan does not keep its rows"))?;
 
-        let mut from_file = Vec::new();
+        let mut from_source = Vec::new();
         let mut in_memory = Vec::new();
         for (name, stored) in &columns {
             match stored {
-                Some(Stored::InFile(source)) => {
-                    from_file.push(col(source.clone()).alias(name.clone()))
+                Some(Stored::InSource(source)) => {
+                    from_source.push(col(source.clone()).alias(name.clone()))
                 },
                 Some(Stored::InMemory(column)) => {
                     in_memory.push(column.clone().with_name(name.clone()))
@@ -128,15 +181,15 @@ impl LazyFrame {
                 None => in_memory.push(computed.column(name)?.clone()),
             }
         }
-        if from_file.is_empty() {
+        if from_source.is_empty() {
             return Ok(DataFrame::new_infer_height(in_memory)?.lazy());
         }
         let scan = self
             .logical_plan
             .into_iter()
-            .find(|plan| matches!(plan, DslPlan::Scan { sources, .. } if pin(sources).is_some()))
+            .find(|plan| is_pinned_file(plan) || is_derived_frame(plan))
             .unwrap();
-        let file = LazyFrame::from(scan.clone()).select(from_file);
+        let file = LazyFrame::from(scan.clone()).select(from_source);
         if in_memory.is_empty() {
             return Ok(file);
         }
@@ -152,13 +205,38 @@ impl LazyFrame {
         Ok(LazyFrame::from(both).select(names.collect::<Vec<_>>()))
     }
 
+    /// Returns a plan that reads the result of this one, see [`DerivedFrame`].
+    pub fn into_derived(mut self, height: Option<usize>) -> PolarsResult<LazyFrame> {
+        let schema = self.collect_schema()?;
+        let derived = DerivedFrame {
+            plan: self.logical_plan,
+            schema: schema.clone(),
+            contents: Mutex::new(DerivedColumns {
+                height,
+                columns: PlHashMap::default(),
+            }),
+        };
+        let args = ScanArgsAnonymous {
+            schema: Some(schema),
+            name: DERIVED,
+            ..Default::default()
+        };
+        LazyFrame::anonymous_scan(Arc::new(derived), args)
+    }
+
+    fn has_source(&self, f: impl Fn(&DslPlan) -> bool) -> bool {
+        self.logical_plan.into_iter().any(f)
+    }
+
     fn deferred_ir(&self) -> PolarsResult<IRPlan> {
         self.clone()
-            .with_optimizations(deferred_opt_flags())
+            .with_optimizations(deferred_opt_flags(Engine::Streaming))
             .to_alp()
     }
 }
 
+/// Whether the streaming engine gives the same result as the in-memory engine, which runs
+/// operations on other DataFrames.
 fn can_stream(node: &IR, exprs: &Arena<AExpr>) -> bool {
     // A user function has to get whole columns, and to be called as often as before.
     let is_user_function = |ae: &AExpr| {
@@ -192,8 +270,8 @@ fn can_stream(node: &IR, exprs: &Arena<AExpr>) -> bool {
 
 #[derive(Clone)]
 enum Stored {
-    /// The name in the file.
-    InFile(PlSmallStr),
+    /// The name in the file or derived DataFrame.
+    InSource(PlSmallStr),
     InMemory(Column),
 }
 
@@ -207,11 +285,11 @@ fn stored_columns(
     match ir.get(node) {
         IR::Scan { file_info, .. } => {
             // Fails for scans that are not supported.
-            deferred_height(node, ir, exprs)??;
+            deferred_height(node, ir, exprs)?;
             let names = file_info.schema.iter_names_cloned();
             Some(
                 names
-                    .map(|n| (n.clone(), Some(Stored::InFile(n))))
+                    .map(|n| (n.clone(), Some(Stored::InSource(n))))
                     .collect(),
             )
         },
@@ -265,7 +343,7 @@ fn stored_columns(
             let IR::DataFrameScan { df, .. } = ir.get(*memory) else {
                 return None;
             };
-            if deferred_height(*file, ir, exprs)?? != df.height() {
+            if deferred_height(*file, ir, exprs)?.is_some_and(|height| height != df.height()) {
                 return None;
             }
             let mut stored = stored_columns(*file, ir, exprs)?;
@@ -289,22 +367,24 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
             unified_scan_args,
             predicate: None,
             ..
-        } if pin(sources).is_some() && !unified_scan_args.has_row_index_or_slice() => {
-            match scan_type.as_ref() {
-                #[cfg(feature = "parquet")]
-                FileScanIR::Parquet {
-                    metadata_per_source,
-                    ..
-                } => metadata_per_source
-                    .first_metadata()
-                    .map(|metadata| Some(metadata.num_rows)),
-                _ => None,
-            }
+        } if !unified_scan_args.has_row_index_or_slice() => match scan_type.as_ref() {
+            FileScanIR::Anonymous { options, function } => {
+                Some(derived(options, function)?.contents.lock().unwrap().height)
+            },
+            #[cfg(feature = "parquet")]
+            FileScanIR::Parquet {
+                metadata_per_source,
+                ..
+            } if pin(sources).is_some() => metadata_per_source
+                .first_metadata()
+                .map(|metadata| Some(metadata.num_rows)),
+            _ => None,
         },
         IR::DataFrameScan { df, .. } => Some(Some(df.height())),
         IR::SimpleProjection { input, .. } => deferred_height(*input, ir, exprs),
         IR::HConcat { inputs, .. } if stored_columns(node, ir, exprs).is_some() => {
-            deferred_height(*inputs.first()?, ir, exprs)
+            // The height of the file or derived DataFrame can be unknown.
+            deferred_height(*inputs.last()?, ir, exprs)
         },
         IR::Select { input, expr, .. } => {
             // Without a column, the result has one row.
@@ -461,6 +541,83 @@ fn is_simple_function(function: &IRFunctionExpr, inputs: &[DataType]) -> bool {
     }
 }
 
+/// The result of a deferred plan that is used more than once.
+///
+/// Its columns are computed when an operation needs them, and kept from then on. Every run of
+/// the plan gives the same rows in the same order, so that columns from several runs fit
+/// together.
+struct DerivedFrame {
+    plan: DslPlan,
+    schema: SchemaRef,
+    contents: Mutex<DerivedColumns>,
+}
+
+struct DerivedColumns {
+    height: Option<usize>,
+    columns: PlHashMap<PlSmallStr, Column>,
+}
+
+const DERIVED: &str = "DERIVED DATAFRAME";
+
+fn derived<'a>(
+    options: &AnonymousScanOptions,
+    function: &'a Arc<dyn AnonymousScan>,
+) -> Option<&'a DerivedFrame> {
+    // Not all implementations support `as_any`.
+    (options.fmt_str == DERIVED).then(|| function.as_any().downcast_ref())?
+}
+
+impl DerivedFrame {
+    fn select<'a>(&self, names: impl Iterator<Item = &'a PlSmallStr>) -> PolarsResult<DataFrame> {
+        let run = |exprs: Vec<Expr>| {
+            LazyFrame::from(self.plan.clone())
+                .select(exprs)
+                .with_optimizations(deferred_opt_flags(Engine::Streaming))
+                .collect()
+        };
+        let mut contents = self.contents.lock().unwrap();
+        let names: Vec<&PlSmallStr> = names.collect();
+        let missing = names
+            .iter()
+            .filter(|name| !contents.columns.contains_key(**name))
+            .map(|name| col((*name).clone()))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            let df = run(missing)?;
+            contents.height = Some(df.height());
+            let columns = df.into_columns().into_iter();
+            contents
+                .columns
+                .extend(columns.map(|c| (c.name().clone(), c)));
+        }
+        let height = match contents.height {
+            Some(height) => height,
+            None => {
+                let height = run(vec![len().cast(DataType::UInt64)])?;
+                let height = height.columns()[0].get(0)?.extract::<usize>().unwrap();
+                *contents.height.insert(height)
+            },
+        };
+        let columns = names.iter().map(|name| contents.columns[*name].clone());
+        DataFrame::new(height, columns.collect())
+    }
+}
+
+impl AnonymousScan for DerivedFrame {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn scan(&self, args: AnonymousScanArgs) -> PolarsResult<DataFrame> {
+        let schema = args.output_schema.as_ref().unwrap_or(&self.schema);
+        self.select(schema.iter_names())
+    }
+
+    fn allows_projection_pushdown(&self) -> bool {
+        true
+    }
+}
+
 /// The columns of a pinned file that are kept in memory.
 ///
 /// Reading a column for every operation would be slow. Without deferral, every column is decoded
@@ -472,26 +629,99 @@ struct ColumnCache {
     columns: PlHashMap<PlSmallStr, Column>,
 }
 
-/// Replaces the scans of pinned files whose columns are in memory, and loads those that it pays
-/// to keep.
-#[cfg(feature = "parquet")]
-pub(super) fn use_cached_columns(plan: &mut IRPlan) -> PolarsResult<()> {
+/// Replaces the scans of deferred DataFrames whose columns are in memory, and loads those that
+/// it pays to keep.
+pub(super) fn use_stored_columns(plan: &mut IRPlan) -> PolarsResult<()> {
     let scans: Vec<Node> = plan
         .lp_arena
         .iter(plan.lp_top)
-        .filter(|(_, ir)| matches!(ir, IR::Scan { sources, .. } if pin(sources).is_some()))
+        .filter(|(_, ir)| matches!(ir, IR::Scan { .. }))
         .map(|(node, _)| node)
         .collect();
     for node in scans {
-        use_cached_columns_in_scan(node, plan)?;
+        // The same scan can be used twice, and is replaced by then.
+        let IR::Scan {
+            sources, scan_type, ..
+        } = plan.lp_arena.get(node)
+        else {
+            continue;
+        };
+        match scan_type.as_ref() {
+            FileScanIR::Anonymous { options, function } => {
+                if derived(options, function).is_some() {
+                    let function = function.clone();
+                    use_derived_columns(node, &function, plan)?;
+                }
+            },
+            #[cfg(feature = "parquet")]
+            FileScanIR::Parquet { .. } => {
+                if let Some(pin) = pin(sources).cloned() {
+                    use_cached_columns(node, &pin, plan)?;
+                }
+            },
+            _ => {},
+        }
     }
     Ok(())
 }
 
-#[cfg(feature = "parquet")]
-fn use_cached_columns_in_scan(node: Node, plan: &mut IRPlan) -> PolarsResult<()> {
+fn use_derived_columns(
+    node: Node,
+    function: &Arc<dyn AnonymousScan>,
+    plan: &mut IRPlan,
+) -> PolarsResult<()> {
+    let derived: &DerivedFrame = function.as_any().downcast_ref().unwrap();
+    let IR::Scan { output_schema, .. } = plan.lp_arena.get(node) else {
+        unreachable!()
+    };
+    let output_schema = output_schema.as_ref().unwrap_or(&derived.schema);
+    let df = derived.select(output_schema.iter_names())?;
+    replace_scan(node, df, plan);
+    Ok(())
+}
+
+/// Replaces a scan by a DataFrame, which has the columns of the scan and those of its predicate.
+fn replace_scan(node: Node, df: DataFrame, plan: &mut IRPlan) {
     let IR::Scan {
-        sources,
+        file_info,
+        predicate,
+        output_schema,
+        unified_scan_args,
+        ..
+    } = plan.lp_arena.get(node)
+    else {
+        unreachable!()
+    };
+    let predicate = predicate.clone();
+    let output_schema = output_schema.as_ref().unwrap_or(&file_info.schema).clone();
+    let has_other_columns = df.width() > output_schema.len();
+
+    let df = match unified_scan_args.pre_slice {
+        Some(slice) => df.slice(slice),
+        None => df,
+    };
+    let mut ir = IR::DataFrameScan {
+        schema: df.schema().clone(),
+        df: Arc::new(df),
+        output_schema: None,
+    };
+    if let Some(predicate) = predicate {
+        let input = plan.lp_arena.add(ir);
+        ir = IR::Filter { input, predicate };
+    }
+    if has_other_columns {
+        let input = plan.lp_arena.add(ir);
+        ir = IR::SimpleProjection {
+            input,
+            columns: output_schema,
+        };
+    }
+    plan.lp_arena.replace(node, ir);
+}
+
+#[cfg(feature = "parquet")]
+fn use_cached_columns(node: Node, pin: &Pin, plan: &mut IRPlan) -> PolarsResult<()> {
+    let IR::Scan {
         file_info,
         predicate,
         output_schema,
@@ -500,32 +730,26 @@ fn use_cached_columns_in_scan(node: Node, plan: &mut IRPlan) -> PolarsResult<()>
         ..
     } = plan.lp_arena.get(node)
     else {
-        // The same scan can be used twice, and is replaced by now.
-        return Ok(());
-    };
-    let Some(pin) = pin(sources).cloned() else {
-        return Ok(());
+        unreachable!()
     };
     let FileScanIR::Parquet {
         metadata_per_source,
         ..
     } = scan_type.as_ref()
     else {
-        return Ok(());
+        unreachable!()
     };
     let Some(metadata) = metadata_per_source.first_metadata() else {
         return Ok(());
     };
-    // These read few rows, or only parts of a column.
-    if unified_scan_args.has_row_index_or_slice() || unified_scan_args.field_selection.is_some() {
+    // The cache holds whole columns.
+    if unified_scan_args.row_index.is_some() || unified_scan_args.field_selection.is_some() {
         return Ok(());
     }
 
-    let output_schema = output_schema.as_ref().unwrap_or(&file_info.schema).clone();
+    let output_schema = output_schema.as_ref().unwrap_or(&file_info.schema);
     let mut needed: PlIndexSet<PlSmallStr> = output_schema.iter_names_cloned().collect();
-    let n_output = needed.len();
-    let predicate = predicate.clone();
-    if let Some(predicate) = &predicate {
+    if let Some(predicate) = predicate {
         needed.extend(aexpr_to_leaf_names_iter(predicate.node(), &plan.expr_arena).cloned());
     }
     if needed.is_empty() {
@@ -543,17 +767,23 @@ fn use_cached_columns_in_scan(node: Node, plan: &mut IRPlan) -> PolarsResult<()>
         .cloned()
         .collect();
     if !missing.is_empty() {
+        let rows = match &unified_scan_args.pre_slice {
+            Some(slice) => slice.resolve(metadata.num_rows),
+            None => 0..metadata.num_rows,
+        };
         let mut bytes_total = 0;
         let mut bytes_needed = 0;
-        for column in metadata
-            .row_groups
-            .iter()
-            .flat_map(|rg| rg.parquet_columns())
-        {
-            let bytes = column.uncompressed_size()?.max(0) as u64;
-            bytes_total += bytes;
-            let name = column.descriptor().path_in_schema[0].as_str();
-            bytes_needed += needed.contains(name) as u64 * bytes;
+        let mut first_row = 0;
+        for row_group in &metadata.row_groups {
+            let last_row = first_row + row_group.num_rows();
+            let is_read = first_row < rows.end && rows.start < last_row;
+            first_row = last_row;
+            for column in row_group.parquet_columns() {
+                let bytes = column.uncompressed_size()?.max(0) as u64;
+                bytes_total += bytes;
+                let name = column.descriptor().path_in_schema[0].as_str();
+                bytes_needed += (is_read && needed.contains(name)) as u64 * bytes;
+            }
         }
         if cache.bytes_read + bytes_needed <= bytes_total {
             cache.bytes_read += bytes_needed;
@@ -566,23 +796,7 @@ fn use_cached_columns_in_scan(node: Node, plan: &mut IRPlan) -> PolarsResult<()>
 
     let columns = needed.iter().map(|name| cache.columns[name].clone());
     let df = DataFrame::new_infer_height(columns.collect())?;
-    let mut ir = IR::DataFrameScan {
-        schema: df.schema().clone(),
-        df: Arc::new(df),
-        output_schema: None,
-    };
-    if let Some(predicate) = predicate {
-        let input = plan.lp_arena.add(ir);
-        ir = IR::Filter { input, predicate };
-        if needed.len() > n_output {
-            let input = plan.lp_arena.add(ir);
-            ir = IR::SimpleProjection {
-                input,
-                columns: output_schema,
-            };
-        }
-    }
-    plan.lp_arena.replace(node, ir);
+    replace_scan(node, df, plan);
     Ok(())
 }
 
@@ -607,6 +821,7 @@ fn read_columns(scan: Node, plan: &IRPlan, names: Vec<PlSmallStr>) -> PolarsResu
     *maintain_order = true;
     *output_schema = Some(Arc::new(file_info.schema.try_project(&names)?));
     unified_scan_args.projection = Some(names.into());
+    unified_scan_args.pre_slice = None;
 
     let mut ir_arena = Arena::with_capacity(2);
     let input = ir_arena.add(ir);

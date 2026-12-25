@@ -708,7 +708,7 @@ impl PyLazyFrame {
 
     /// What is known without collecting this plan if it reads a deferred DataFrame.
     ///
-    /// Returns `(height, can_defer, computed_columns, can_stream)`, see [`Deferral`].
+    /// Returns `(height, can_defer, computed_columns, reads_only_files)`, see [`Deferral`].
     #[cfg(feature = "streaming")]
     fn deferral(
         &self,
@@ -718,7 +718,7 @@ impl PyLazyFrame {
         Ok(deferral.map(|d| {
             let names = |names: Vec<PlSmallStr>| names.into_iter().map(|n| n.into()).collect();
             let computed_columns = d.computed_columns.map(names);
-            (d.height, d.can_defer, computed_columns, d.can_stream)
+            (d.height, d.can_defer, computed_columns, d.reads_only_files)
         }))
     }
 
@@ -730,6 +730,13 @@ impl PyLazyFrame {
             self.ldf.read().with_computed_columns(computed)
         })
         .map(Into::into)
+    }
+
+    /// Returns a plan that reads the result of this one and keeps the columns that it computed.
+    #[cfg(feature = "streaming")]
+    fn into_derived(&self, py: Python<'_>, height: Option<usize>) -> PyResult<Self> {
+        py.enter_polars(|| self.ldf.read().clone().into_derived(height))
+            .map(Into::into)
     }
 
     #[pyo3(signature = (engine, lambda_post_opt))]

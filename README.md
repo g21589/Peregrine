@@ -14,9 +14,9 @@ reads the columns and rows that an operation needs when that operation runs, on 
 streaming engine that Polars uses for lazy queries.
 
 - Filters, sorts, joins and simple column expressions run together with the first operation
-  that uses their result. If a result is used again, it is computed and kept.
-- Columns that are read time and again stay in memory, so many operations on the same
-  DataFrame do not become slow.
+  that uses their result. If a result is used again, the columns that are needed are kept.
+- Columns of a file that are read time and again stay in memory too, so many operations on
+  the same DataFrame do not become slow.
 - Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
   as much memory as Polars.
 
@@ -48,10 +48,9 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
 - `df.lazy().explain()` shows a scan of the file instead of a DataFrame if `df` was not read
   into memory. Damaged data in a Parquet file is noticed by the first operation that reads it.
 - Where Polars leaves the row order open, it can differ if a DataFrame was not read into
-  memory. This affects rows with equal keys in `top_k`, `bottom_k`, sorts by several columns
-  and sorts of data that is sorted in the opposite direction, and joins on two columns that
-  are both flagged as sorted. Pass `maintain_order=True` to sorts and `maintain_order="left"`
-  to joins that rely on it.
+  memory. This affects rows with equal keys in `top_k` and `bottom_k`, and joins on two
+  columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on
+  it.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
 - The installed distribution is `peregrine-df`, so `importlib.metadata.version("polars")`
   fails. `polars.__version__` gives the Polars version that Peregrine is based on.

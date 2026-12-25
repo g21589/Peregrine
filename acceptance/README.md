@@ -13,8 +13,9 @@ Peregrine is accepted when it beats these limits against Polars 2.2.0 on the sam
 
 Three details affect how to read the results:
 
-- **Unused results.** After each query, the benchmark reads every value of the result once.
-  Peregrine can put off work until a result is used, and this makes it count.
+- **Unused results.** After each query, the benchmark writes the whole result out, in order,
+  and discards the bytes. Peregrine can put off work until a result is used, and this makes
+  it count.
 - **Float sums.** Polars adds floats in parallel, so two runs of Polars itself can differ in
   the last bits. Queries marked `float_sum` may differ by a relative 1e-12, and the report
   then says `float noise`. All other queries must be bit-identical.

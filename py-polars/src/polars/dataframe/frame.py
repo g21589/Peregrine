@@ -10683,7 +10683,7 @@ class DataFrame:
         <LazyFrame at ...>
         """
         if (deferred := self._deferred) is not None:
-            return deferred.plan(reusable=True)
+            return deferred.reusable_plan()
         return wrap_ldf(self._df.lazy())
 
     def _replace_contents(self, other: DataFrame) -> None:
