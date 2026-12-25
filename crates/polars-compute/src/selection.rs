@@ -27,6 +27,10 @@ const SELECT_MAX_DRAWS: usize = 64 * SELECT_SAMPLE_LEN;
 /// Three standard deviations of the position in the sample of the value at a rank, at most
 /// `sqrt(SELECT_SAMPLE_LEN) / 2` each.
 const SELECT_SLACK: usize = 3 * SELECT_SAMPLE_LEN.isqrt() / 2;
+/// From this many values on, ranks that lie far apart are selected in up to
+/// [`SELECT_MAX_PASSES`] passes, which saves a copy of all values.
+const SELECT_MIN_PASSES_LEN: usize = 1 << 20;
+const SELECT_MAX_PASSES: usize = 8;
 
 /// A value with an unsigned integer key that orders like the value under `TotalOrd`, breaking
 /// some of its ties.
@@ -376,9 +380,36 @@ fn select_keys<K: Key>(
         select_many_unstable(&mut valid, ranks, out);
         return SelectPath::Sequential;
     }
-    let rank = ranks[ranks.len() / 2];
-    if let Some(bracket) = sample_bracket(draw_sample(blocks, 0), n_valid, rank) {
-        return select_blocks(blocks, bracket, n_valid, ranks, out);
+    let sample = draw_sample(blocks, 0);
+    let bracket_of = |ranks: &[usize]| {
+        let rank = ranks[ranks.len() / 2];
+        sample_bracket(sample.clone(), n_valid, rank)
+    };
+    if let Some(bracket) = bracket_of(ranks) {
+        let runs: Vec<_> = ranks
+            // Ranks further apart would often fall outside of the bracket of the middle one.
+            .chunk_by(|a, b| (b - a) as u64 <= max_rank_distance(n_valid) / 8)
+            .collect();
+        // The sample most likely has a value on either side of ranks this far from the ends.
+        let margin = 8 * n_valid.div_ceil(SELECT_SAMPLE_LEN);
+        let in_passes = n_valid >= SELECT_MIN_PASSES_LEN
+            && (2..=SELECT_MAX_PASSES).contains(&runs.len())
+            && ranks[0] >= margin
+            && ranks[ranks.len() - 1] < n_valid - margin;
+        if !in_passes {
+            return select_blocks(blocks, bracket, n_valid, ranks, out);
+        }
+        let mut path = SelectPath::Bracket;
+        let mut out = out;
+        for ranks in runs {
+            let (out_run, rest) = out.split_at_mut(ranks.len());
+            let bracket = bracket_of(ranks).expect("the sample is full");
+            if select_blocks(blocks, bracket, n_valid, ranks, out_run) != SelectPath::Bracket {
+                path = SelectPath::Split;
+            }
+            out = rest;
+        }
+        return path;
     }
     // Too few of the drawn values counted, so select from a copy of only those that do.
     let mut valid: Vec<Vec<K>> = (0..blocks.n_blocks())
@@ -393,6 +424,12 @@ fn select_keys<K: Key>(
     let segs = valid.iter_mut().map(|v| &mut v[..]).collect();
     select_many_rec(segs, n_valid, ranks, 0, out);
     SelectPath::Unsampled
+}
+
+/// Half of the slack of a bracket, as a distance between ranks of `len` values.
+fn max_rank_distance(len: usize) -> u64 {
+    // In `u64`, as the product overflows a 32-bit `usize` from a few million values.
+    len as u64 * SELECT_SLACK as u64 / (2 * SELECT_SAMPLE_LEN as u64)
 }
 
 /// [`select_keys`] on `blocks`, given the [`sample_bracket`] of their middle rank.
@@ -410,11 +447,7 @@ fn select_blocks<K: Key>(
     // deviations) on either side of the bracket, so they most likely lie from `lo` to `hi` and only
     // the values between them need copying; with repeated values, those equal to either are only
     // counted.
-    // Compared in `u64`, as the products overflow a 32-bit `usize` from a few million values.
-    let near = |r: usize| {
-        2 * r.abs_diff(ranks[mid]) as u64 * SELECT_SAMPLE_LEN as u64
-            <= len as u64 * SELECT_SLACK as u64
-    };
+    let near = |r: usize| r.abs_diff(ranks[mid]) as u64 <= max_rank_distance(len);
     if near(ranks[0]) && near(ranks[ranks.len() - 1]) {
         let mut between: Vec<(Vec<K>, [usize; 5])> = (0..blocks.n_blocks())
             .into_par_iter()
@@ -1070,6 +1103,40 @@ mod tests {
             ),
         ] {
             assert_eq!(check_masked(v, &mask[..v.len()], &ranks), path);
+        }
+    }
+
+    #[test]
+    fn test_select_many_in_passes() {
+        let mut rng = SmallRng::seed_from_u64(0);
+        let n = SELECT_MIN_PASSES_LEN / 8 * 9;
+        let masks = [1.0, 0.95].map(|share| (0..n).map(|_| rng.random_bool(share)).collect());
+        let distinct: Vec<i64> = (0..n)
+            .map(|_| rng.random_range(i64::MIN..i64::MAX))
+            .collect();
+        let few_values: Vec<i64> = (0..n).map(|_| rng.random_range(0..5)).collect();
+        for mask in masks as [Vec<bool>; 2] {
+            let n_valid = mask.iter().filter(|m| **m).count();
+            let last = n_valid - 1;
+            let quarters = [last / 4, last / 4 + 1, last / 2, last / 4 * 3];
+            let tails = [last / 100, last / 2, last / 100 * 99];
+            // As far apart as ranks of one pass can be.
+            let step = max_rank_distance(n_valid) as usize / 8;
+            let close = [0, step, 2 * step + 1, 3 * step + 1].map(|i| last / 3 + i);
+            for ranks in [&quarters[..], &tails, &close] {
+                for v in [&distinct, &few_values] {
+                    let path = check_masked(v, &mask, ranks);
+                    assert_eq!(path, SelectPath::Bracket, "{ranks:?}");
+                }
+            }
+            let many: Vec<usize> = (1..SELECT_MAX_PASSES + 2)
+                .map(|i| i * last / (SELECT_MAX_PASSES + 2))
+                .collect();
+            // The sample tells nothing about the first and last values.
+            let ends = [0, last / 2, last];
+            for ranks in [&many[..], &ends] {
+                assert_eq!(check_masked(&distinct, &mask, ranks), SelectPath::Split);
+            }
         }
     }
 }
