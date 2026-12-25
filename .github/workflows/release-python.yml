@@ -1,0 +1,540 @@
+name: Release Python
+
+on:
+  workflow_dispatch:
+    inputs:
+      # Latest commit to include with the release. If omitted, use the latest commit on the main branch.
+      sha:
+        description: Commit SHA
+        type: string
+      # Create the sdist and build the wheels, but do not publish to PyPI / GitHub.
+      dry-run:
+        description: Dry run
+        type: boolean
+        default: false
+      # For polars-database changes since its tested release that don't affect the plugin's
+      # behaviour (docs, comments): warn instead of failing.
+      allow-unreleased-database-changes:
+        description: Allow unreleased polars-database changes
+        type: boolean
+        default: false
+      allow-unreleased-iceberg-changes:
+        description: Allow unreleased polars-iceberg changes
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: '3.11'
+  FREE_THREADED_PYTHON_VERSION: '3.15t'
+  POLARS_BUILD_COMMIT: ${{ inputs.sha || github.sha }}
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+
+  COMPAT_TUNE_CPU: ''
+  COMPAT_FEATURES: '+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cmpxchg16b'
+  COMPAT_CC_FEATURES: '-msse3 -mssse3 -msse4.1 -msse4.2 -mpopcnt -mcx16'
+
+  NONCOMPAT_TUNE_CPU: 'skylake'
+  NONCOMPAT_FEATURES: '+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cmpxchg16b,+avx,+avx2,+fma,+bmi1,+bmi2,+lzcnt,+pclmulqdq,+movbe'
+  NONCOMPAT_CC_FEATURES: '-msse3 -mssse3 -msse4.1 -msse4.2 -mpopcnt -mcx16 -mavx -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpclmul -mmovbe'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  base-package:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install yq
+        run: pip install yq
+
+      - name: Check runtime versions
+        env:
+          POLARS_PYPROJECT_TOML: py-polars/pyproject.toml
+        run: |
+          set -e
+
+          VERSION=$(tomlq '.project.version' "$POLARS_PYPROJECT_TOML" | tr -d '"')
+          CARGO_32_VERSION=$(tomlq '.package.version' py-polars/runtime/polars-runtime-32/Cargo.toml | tr -d '"')
+          CARGO_64_VERSION=$(tomlq '.package.version' py-polars/runtime/polars-runtime-64/Cargo.toml | tr -d '"')
+          CARGO_COMPAT_VERSION=$(tomlq '.package.version' py-polars/runtime/polars-runtime-compat/Cargo.toml | tr -d '"')
+
+          RT32_VERSION=($(tomlq '.project.dependencies[0]' "$POLARS_PYPROJECT_TOML" | tr -d '"'))
+          RT64_VERSION=($(tomlq '.project."optional-dependencies".rt64[0]' "$POLARS_PYPROJECT_TOML" | tr -d '"'))
+          COMPAT_VERSION=($(tomlq '.project."optional-dependencies".rtcompat[0]' "$POLARS_PYPROJECT_TOML" | tr -d '"'))
+
+          [[ "$VERSION" == "$(echo $CARGO_32_VERSION | sed -e 's/-alpha\./a/' -e 's/-beta\./b/' -e 's/-rc\./rc/')" ]] || (echo "Incorrect cargo 32 version" && exit 1)
+          [[ "$VERSION" == "$(echo $CARGO_64_VERSION | sed -e 's/-alpha\./a/' -e 's/-beta\./b/' -e 's/-rc\./rc/')" ]] || (echo "Incorrect cargo 64 version" && exit 1)
+          [[ "$VERSION" == "$(echo $CARGO_COMPAT_VERSION | sed -e 's/-alpha\./a/' -e 's/-beta\./b/' -e 's/-rc\./rc/')" ]] || (echo "Incorrect cargo compat version" && exit 1)
+          [[ "$VERSION" == "${RT32_VERSION[2]}" ]] || (echo "Incorrect rt32 version" && exit 1)
+          [[ "$VERSION" == "${RT64_VERSION[2]}" ]] || (echo "Incorrect rt64 version" && exit 1)
+          [[ "$VERSION" == "${COMPAT_VERSION[2]}" ]] || (echo "Incorrect rtcompat version" && exit 1)
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Build sdist and wheel
+        run: |
+          uv build py-polars --out-dir dist
+
+      - name: Upload base package
+        uses: actions/upload-artifact@v7
+        with:
+          name: base-package
+          path: dist
+
+  create-sdist:
+    needs: [base-package]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [polars-runtime-32, polars-runtime-64, polars-runtime-compat]
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Download base package
+        uses: actions/download-artifact@v8
+        with:
+          name: base-package
+          path: dist
+
+      # Avoid potential out-of-memory errors
+      - name: Set swap space for Linux
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 10
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install yq
+        run: |
+          pip install --force-reinstall --no-dependencies dist/polars-*.whl
+          rm -rf dist/*
+          pip install yq
+
+      - name: Create source distribution
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: >
+            --manifest-path py-polars/runtime/${{ matrix.package }}/Cargo.toml
+            --out dist
+          maturin-version: 1.15.0
+
+      - name: Test sdist
+        run: |
+          pip install --force-reinstall --verbose dist/*.tar.gz
+          python -c 'import polars; polars.show_versions()'
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdist-${{ matrix.package }}
+          path: dist/*.tar.gz
+
+  build-wheels:
+    needs: [base-package]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [polars-runtime-32, polars-runtime-64, polars-runtime-compat]
+        job_config: [linux-x64, linux-arm64, linux-musl-x64, linux-musl-arm64, macos-x64, macos-arm64, win-x64, win-arm64]
+        # abi3 covers GIL-enabled Python, abi3t covers free-threaded Python 3.15+.
+        # abi3t is disabled for now.
+        abi: [abi3]
+        include:
+          - job_config: linux-x64
+            os: ubuntu-latest
+            architecture: x86-64
+            target: x86_64-unknown-linux-gnu
+          - job_config: linux-arm64
+            os: linux-arm-large
+            architecture: aarch64
+            target: aarch64-unknown-linux-gnu
+          - job_config: linux-musl-x64
+            os: ubuntu-latest
+            architecture: x86-64
+            target: x86_64-unknown-linux-musl
+          - job_config: linux-musl-arm64
+            os: linux-arm-large
+            architecture: aarch64
+            target: aarch64-unknown-linux-musl
+          - job_config: macos-x64
+            os: macos-15-intel
+            architecture: x86-64
+            target: x86_64-apple-darwin
+          - job_config: macos-arm64
+            os: macos-15
+            architecture: aarch64
+            target: aarch64-apple-darwin
+          - job_config: win-x64
+            os: windows-latest
+            architecture: x86-64
+            target: x86_64-pc-windows-msvc
+          - job_config: win-arm64
+            os: windows-11-arm
+            architecture: aarch64
+            target: aarch64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      # After the checkout, which the local action needs.
+      - name: Setup build environment (ARM64 Windows)
+        if: matrix.os == 'windows-11-arm'
+        uses: ./.github/actions/setup-windows-arm64
+
+      - name: Free some disk space (remove unused packages)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        if: ${{ runner.os == 'Linux' }}
+
+      - name: Download base package
+        uses: actions/download-artifact@v8
+        with:
+          name: base-package
+          path: dist
+
+      # Avoid potential out-of-memory errors
+      - name: Set swap space for Linux
+        if: runner.os == 'Linux'
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 10
+
+      # Set up before the default Python so that `python` stays the default version.
+      - name: Set up free-threaded Python
+        id: setup-free-threaded-python
+        if: matrix.abi == 'abi3t'
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.FREE_THREADED_PYTHON_VERSION }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # Otherwise can't find `tomlq` after `pip install yq`
+      - name: Add Python scripts folder to GITHUB_PATH (ARM64 Windows)
+        if: matrix.os == 'windows-11-arm'
+        run: |
+          python -c "import sysconfig; print(sysconfig.get_path('scripts'))" >> $GITHUB_PATH
+
+      - name: Install yq
+        env:
+          FREE_THREADED_PYTHON: ${{ steps.setup-free-threaded-python.outputs.python-path }}
+        run: |
+          pip install --force-reinstall --no-dependencies dist/polars-*.whl
+          if [[ -n "$FREE_THREADED_PYTHON" ]]; then
+            "$FREE_THREADED_PYTHON" -m pip install --force-reinstall --no-dependencies dist/polars-*.whl
+          fi
+          rm -rf dist/*
+          pip install yq
+
+      - name: Determine CPU features for x86-64
+        id: features
+        if: matrix.architecture == 'x86-64'
+        env:
+          IS_RT_COMPAT: ${{ matrix.package == 'polars-runtime-compat' }}
+        # IMPORTANT: All features enabled here should also be included in py-polars/polars/_cpu_check.py
+        run: |
+          if [[ "$IS_RT_COMPAT" = true ]]; then
+            TUNE_CPU="$COMPAT_TUNE_CPU"
+            FEATURES="$COMPAT_FEATURES"
+            CC_FEATURES="$COMPAT_CC_FEATURES"
+          else
+            TUNE_CPU="$NONCOMPAT_TUNE_CPU"
+            FEATURES="$NONCOMPAT_FEATURES"
+            CC_FEATURES="$NONCOMPAT_CC_FEATURES"
+          fi
+          echo "features=$FEATURES" >> $GITHUB_OUTPUT
+          echo "tune_cpu=$TUNE_CPU" >> $GITHUB_OUTPUT
+          echo "cc_features=$CC_FEATURES" >> $GITHUB_OUTPUT
+
+      - name: Set RUSTFLAGS for x86-64
+        if: matrix.architecture == 'x86-64'
+        env:
+          FEATURES: ${{ steps.features.outputs.features }}
+          TUNE_CPU: ${{ steps.features.outputs.tune_cpu }}
+          CC_FEATURES: ${{ steps.features.outputs.cc_features }}
+          CFG: ${{ matrix.package == 'polars-runtime-compat' && '--cfg allocator="default"' || '' }}
+        run: |
+          if [[ -z "$TUNE_CPU" ]]; then
+            echo "RUSTFLAGS=-C target-feature=$FEATURES $CFG" >> $GITHUB_ENV
+            echo "CFLAGS=$CC_FEATURES" >> $GITHUB_ENV
+          else
+            echo "RUSTFLAGS=-C target-feature=$FEATURES -Z tune-cpu=$TUNE_CPU $CFG" >> $GITHUB_ENV
+            echo "CFLAGS=$CC_FEATURES -mtune=$TUNE_CPU" >> $GITHUB_ENV
+          fi
+
+      - name: Set jemalloc for aarch64 Linux
+        if: matrix.architecture == 'aarch64' && runner.os == 'Linux'
+        run: |
+          echo "JEMALLOC_SYS_WITH_LG_PAGE=16" >> $GITHUB_ENV
+
+      - name: Copy toolchain to py-polars/ (ARM64 Windows)
+        # Manual fix for:
+        #   TomlError: Unknown character "46" at row 1, col 2, pos 1:
+        #   1> ../rust-toolchain.toml
+        if: matrix.os == 'windows-11-arm'
+        run: cp rust-toolchain.toml py-polars/runtime/${{ matrix.package }}/rust-toolchain.toml
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          # `maturin-action` only forwards environment variables matching a
+          # fixed prefix allowlist into the manylinux/musllinux container, so
+          # `POLARS_BUILD_COMMIT` has to be passed through explicitly.
+          docker-options: -e POLARS_BUILD_COMMIT
+          # The interpreter decides between the abi3 and abi3t wheel, so always pin it.
+          args: >
+            --profile ${{ inputs.dry-run == true && 'dev' || 'dist-release' }}
+            --manifest-path py-polars/runtime/${{ matrix.package }}/Cargo.toml
+            --compression-level 9
+            --interpreter python${{ matrix.abi == 'abi3t' && env.FREE_THREADED_PYTHON_VERSION || env.PYTHON_VERSION }}
+            --out dist
+          manylinux: auto
+          maturin-version: 1.15.0
+
+      - name: Check wheel tag
+        env:
+          TAG: ${{ matrix.abi == 'abi3t' && 'cp315-abi3.abi3t' || 'cp311-abi3' }}
+        run: |
+          for wheel in dist/*.whl; do
+            if [[ "$(basename "$wheel")" != *"-$TAG-"* ]]; then
+              echo "::error::$wheel does not have the $TAG tag"
+              exit 1
+            fi
+          done
+
+      - name: Test wheel
+        # Testing on entire matrix except musl targets, which are missing on all ubuntu-x images.
+        if: endsWith(matrix.target, '-musl') == false
+        env:
+          PYTHON: ${{ matrix.abi == 'abi3t' && steps.setup-free-threaded-python.outputs.python-path || 'python' }}
+        run: |
+          "$PYTHON" -m pip install --force-reinstall --verbose dist/*.whl
+          "$PYTHON" -c 'import polars; polars.show_versions()' | tee versions.txt
+
+          if ! grep -qE "^Build: +$POLARS_BUILD_COMMIT\$" versions.txt; then
+            echo "::error::show_versions() does not report build commit $POLARS_BUILD_COMMIT"
+            exit 1
+          fi
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.package }}-${{ matrix.job_config }}-${{ matrix.abi }}
+          path: dist/*.whl
+
+  plugin-versions:
+    runs-on: ubuntu-latest
+    outputs:
+      iceberg: ${{ steps.iceberg.outputs.version }}
+      database: ${{ steps.database.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Get polars-iceberg version
+        id: iceberg
+        uses: ./.github/actions/optional-dependency-version
+        with:
+          package: polars-iceberg
+          extra: iceberg
+
+      - name: Get polars-database version
+        id: database
+        uses: ./.github/actions/optional-dependency-version
+        with:
+          package: polars-database
+          extra: database
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # The tests below run against the released plugins. Compare their wheel build commits with
+      # this checkout so a plugin change (or its test) cannot be tested against old code.
+      # Not compared: the statically linked shared crates (polars-core, polars-arrow,
+      # polars-utils, polars-config, polars-error, the rest of polars-io-ext-ffi), Cargo.lock and
+      # the workspace's Cargo.toml, which would differ at nearly every release.
+      - name: Check for unreleased plugin changes
+        env:
+          DATABASE_VERSION: ${{ steps.database.outputs.version }}
+          ICEBERG_VERSION: ${{ steps.iceberg.outputs.version }}
+          ALLOW_DATABASE: ${{ inputs.allow-unreleased-database-changes }}
+          ALLOW_ICEBERG: ${{ inputs.allow-unreleased-iceberg-changes }}
+        run: |
+          check_plugin() {
+            local extra=$1 version=$2 allow=$3 ffi_file=$4
+            local package="polars-$extra" module="polars_$extra"
+            local base tag msg
+            local paths=("crates/$package" "py-polars/$package" "crates/polars-io-ext-ffi/src/$ffi_file")
+
+            # A wheel only: a source build would embed nothing, or not the original build commit.
+            pip install --only-binary :all: --no-deps "$package==$version"
+            base=$(python -I -c 'import importlib, sys; print(getattr(importlib.import_module(sys.argv[1]), "__build_commit__", ""))' "$module")
+            if [[ -n "$base" ]]; then
+              if [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::$package $version has an invalid __build_commit__"
+                exit 1
+              fi
+              echo "$package $version was built from $base (its __build_commit__)"
+            elif [[ "$package/$version" == polars-iceberg/0.1.0 ]]; then
+              # The wheel used a separate plugin repo. Use its Polars checkout, which provided
+              # the FFI contract. Inlining the plugin appears in the diff as added paths.
+              # https://github.com/pola-rs/polars/actions/runs/38728466535
+              base=bc7ab1054522f1c59356ac3666997eb4d0b50e7d
+              echo "$package $version used Polars checkout $base before the plugin was inlined"
+            else
+              tag="$package-$version"
+              if ! git fetch --no-tags --depth=1 origin "refs/tags/$tag:refs/tags/$tag"; then
+                echo "::error::$package $version has no build commit and there is no tag $tag to compare with"
+                exit 1
+              fi
+              base=$(git rev-parse "$tag^{commit}")
+              echo "$package $version has no build commit; using the commit of tag $tag: $base"
+            fi
+
+            git fetch --no-tags --depth=1 origin "$base"
+            if git diff --quiet "$base" HEAD -- "${paths[@]}"; then
+              echo "$package sources are unchanged since $version"
+              return
+            fi
+
+            git diff --stat "$base" HEAD -- "${paths[@]}"
+            msg="Unreleased $package changes since $version (Polars checkout $base): release $package and raise the lower bound of the '$extra' extra, or rerun with allow-unreleased-$extra-changes"
+            if [[ "$allow" == "true" ]]; then
+              echo "::warning::$msg"
+            else
+              echo "::error::$msg"
+              exit 1
+            fi
+          }
+
+          check_plugin database "$DATABASE_VERSION" "$ALLOW_DATABASE" lazyframe_resolver_v1.rs
+          check_plugin iceberg "$ICEBERG_VERSION" "$ALLOW_ICEBERG" iceberg_v1.rs
+
+  # Full Python test suite, with the polars-iceberg and polars-database plugins installed from PyPI
+  # at the versions required in pyproject.toml.
+  test-python:
+    needs: [plugin-versions]
+    uses: ./.github/workflows/test-python.yml
+    with:
+      sha: ${{ inputs.sha }}
+      polars-iceberg-version: ${{ needs.plugin-versions.outputs.iceberg }}
+      polars-database-version: ${{ needs.plugin-versions.outputs.database }}
+
+  publish-to-pypi:
+    needs: [base-package, create-sdist, build-wheels, test-python]
+    environment:
+      name: release-python
+      url: https://pypi.org/project/polars
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download sdists and wheels
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Remove Emscripten wheel
+        run: rm -f dist/*emscripten*.whl
+
+      - name: Publish to PyPI
+        if: inputs.dry-run == false
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+          verbose: true
+
+  publish-to-github:
+    needs: [publish-to-pypi]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Get version from Cargo.toml
+        id: version
+        run: |
+          VERSION=$(grep -m 1 -oP 'version = "\K[^"]+' py-polars/runtime/template/Cargo.template.toml)
+          if [[ "$VERSION" == *"-"* ]]; then
+            IS_PRERELEASE=true
+          else
+            IS_PRERELEASE=false
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "is_prerelease=$IS_PRERELEASE" >> $GITHUB_OUTPUT
+
+      - name: Create GitHub release
+        id: github-release
+        uses: release-drafter/release-drafter@v6
+        with:
+          config-name: release-drafter-python.yml
+          name: Python Polars ${{ steps.version.outputs.version }}
+          tag: py-${{ steps.version.outputs.version }}
+          version: ${{ steps.version.outputs.version }}
+          prerelease: ${{ steps.version.outputs.is_prerelease }}
+          commitish: ${{ inputs.sha || github.sha }}
+          disable-autolabeler: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish GitHub release
+        if: inputs.dry-run == false
+        run: gh release edit $TAG --draft=false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.github-release.outputs.tag_name }}
+
+      - name: Trigger other workflows related to the release
+        if: inputs.dry-run == false
+        uses: peter-evans/repository-dispatch@v4
+        with:
+          event-type: python-release
+          client-payload: >
+            {
+              "version": "${{ steps.version.outputs.version }}",
+              "is_prerelease": "${{ steps.version.outputs.is_prerelease }}",
+              "tag": "${{ steps.github-release.outputs.tag_name }}",
+              "sha": "${{ inputs.sha || github.sha }}"
+            }

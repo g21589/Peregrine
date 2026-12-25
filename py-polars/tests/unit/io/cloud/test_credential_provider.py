@@ -1,0 +1,1222 @@
+import io
+import os
+import pickle
+import sys
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+import polars as pl
+import polars.io.cloud.credential_provider
+import polars.io.cloud.credential_provider._builder as credential_provider_builder
+from polars.io.cloud._utils import NoPickleOption
+from polars.io.cloud.credential_provider._builder import (
+    AutoInit,
+    CredentialProviderBuilder,
+    _init_credential_provider_builder,
+)
+from polars.io.cloud.credential_provider._providers import (
+    CachedCredentialProvider,
+    CachingCredentialProvider,
+    UserProvidedGCPToken,
+)
+from tests.conftest import PlMonkeyPatch
+
+
+@pytest.mark.parametrize(
+    "io_func",
+    [
+        *[pl.scan_parquet, pl.read_parquet],
+        pl.scan_csv,
+        *[pl.scan_ndjson, pl.read_ndjson],
+        pl.scan_ipc,
+    ],
+)
+def test_credential_provider_scan(io_func: Any, plmonkeypatch: PlMonkeyPatch) -> None:
+    err_magic = "err_magic_3"
+
+    def raises(*_: None, **__: None) -> None:
+        raise AssertionError(err_magic)
+
+    from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
+
+    plmonkeypatch.setattr(CredentialProviderBuilder, "__init__", raises)
+
+    with pytest.raises(AssertionError, match=err_magic):
+        io_func("s3://bucket/path", credential_provider="auto")
+
+    with pytest.raises(AssertionError, match=err_magic):
+        io_func(
+            "s3://bucket/path",
+            credential_provider="auto",
+            storage_options={"aws_region": "eu-west-1"},
+        )
+
+    # We can't test these with the `read_` functions as they end up executing
+    # the query
+    if io_func.__name__.startswith("scan_"):
+        # Passing `None` should disable the automatic instantiation of
+        # `CredentialProviderAWS`
+        io_func("s3://bucket/path", credential_provider=None)
+
+    err_magic = "err_magic_7"
+
+    def raises_2() -> pl.CredentialProviderFunctionReturn:
+        raise AssertionError(err_magic)
+
+    with pytest.raises(AssertionError, match=err_magic):
+        io_func("s3://bucket/path", credential_provider=raises_2).collect()
+
+
+@pytest.mark.parametrize(
+    ("provider_class", "path"),
+    [
+        (polars.io.cloud.credential_provider.CredentialProviderAWS, "s3://.../..."),
+        (polars.io.cloud.credential_provider.CredentialProviderGCP, "gs://.../..."),
+        (polars.io.cloud.credential_provider.CredentialProviderAzure, "az://.../..."),
+    ],
+)
+def test_credential_provider_serialization_auto_init(
+    provider_class: polars.io.cloud.credential_provider.CredentialProvider,
+    path: str,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    def raises_1(*a: Any, **kw: Any) -> None:
+        msg = "err_magic_1"
+        raise AssertionError(msg)
+
+    plmonkeypatch.setattr(provider_class, "__init__", raises_1)
+
+    # If this is not set we will get an error before hitting the credential
+    # provider logic when polars attempts to retrieve the region from AWS.
+    plmonkeypatch.setenv("AWS_REGION", "eu-west-1")
+
+    # Credential provider should not be initialized during query plan construction.
+    q = pl.scan_parquet(path)
+
+    # Check baseline - query plan is configured to auto-initialize the credential
+    # provider.
+    with pytest.raises(AssertionError, match="err_magic_1"):
+        q.collect()
+
+    q = pickle.loads(pickle.dumps(q))
+
+    def raises_2(*a: Any, **kw: Any) -> None:
+        msg = "err_magic_2"
+        raise AssertionError(msg)
+
+    plmonkeypatch.setattr(provider_class, "__init__", raises_2)
+
+    # Check that auto-initialization happens upon executing the deserialized
+    # query.
+    with pytest.raises(AssertionError, match="err_magic_2"):
+        q.collect()
+
+
+@pytest.mark.parametrize(
+    ("path", "storage_options", "expected"),
+    [
+        (
+            "s3://bucket/path",
+            {"aws_profile": "p", "aws_region": "eu-west-1"},
+            {
+                "aws": {
+                    "auto_init_unhandled_key": None,
+                    "profile_name": "p",
+                    "region_name": "eu-west-1",
+                    "storage_options": {"region": "eu-west-1"},
+                }
+            },
+        ),
+        (
+            "abfss://container@account.dfs.core.windows.net/path",
+            {"azure_tenant_id": "t"},
+            {"azure": {"storage_account": "account", "tenant_id": "t"}},
+        ),
+        ("gs://bucket/path", None, {"gcp": {}}),
+        ("gs://bucket/path", {"token": "A"}, {"gcp_token": {"token": "A"}}),
+    ],
+)
+def test_credential_provider_auto_init_plain_config(
+    path: str,
+    storage_options: dict[str, str] | None,
+    expected: dict[str, Any],
+) -> None:
+    import json
+
+    builder = _init_credential_provider_builder("auto", path, storage_options, "test")
+    assert builder is not None
+
+    config_json = builder._auto_init_config_json()
+    assert config_json is not None
+    assert json.loads(config_json) == expected
+
+    v = AutoInit.from_config_json(config_json)
+    assert isinstance(builder.credential_provider_init, AutoInit)
+    assert v.cls is builder.credential_provider_init.cls
+    assert v.kw == builder.credential_provider_init.kw
+    assert v.to_config_json() == config_json
+
+    # The query plan holds the plain config, not a pickled Python object.
+    serialized = pl.scan_parquet(
+        path, storage_options=storage_options, credential_provider="auto"
+    ).serialize()
+    ((kind, config),) = expected.items()
+    assert b"AutoInit" in serialized
+    assert kind.encode() in serialized
+    assert all(k.encode() in serialized for k in config)
+    assert b"CredentialProviderBuilder" not in serialized
+    assert b"cloudpickle" not in serialized
+
+
+def test_credential_provider_not_plain_config() -> None:
+    builder = _init_credential_provider_builder(
+        lambda: ({}, None), "s3://bucket/path", None, "test"
+    )
+    assert builder is not None
+    assert builder._auto_init_config_json() is None
+
+    # Arguments the Rust-side config doesn't hold must not be dropped.
+    v = AutoInit(
+        polars.io.cloud.credential_provider.CredentialProviderAWS,
+        assume_role={"RoleArn": "..."},
+    )
+    assert v.to_config_json() is None
+    assert CredentialProviderBuilder(v)._auto_init_config_json() is None
+
+
+@pytest.mark.slow
+def test_credential_provider_serialization_custom_provider() -> None:
+    err_magic = "err_magic_3"
+
+    class ErrCredentialProvider(pl.CredentialProvider):
+        def __call__(self) -> pl.CredentialProviderFunctionReturn:
+            raise AssertionError(err_magic)
+
+    lf = pl.scan_parquet(
+        "s3://bucket/path",
+        storage_options={"region": "eu-west-1"},
+        credential_provider=ErrCredentialProvider(),
+    )
+    serialized = lf.serialize()
+
+    lf = pl.LazyFrame.deserialize(io.BytesIO(serialized))
+
+    with pytest.raises(AssertionError, match=err_magic):
+        lf.collect()
+
+
+def test_credential_provider_gcp_skips_config_autoload(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("GOOGLE_SERVICE_ACCOUNT_PATH", "__non_existent")
+
+    with pytest.raises(OSError, match="__non_existent"):
+        pl.scan_parquet("gs://.../...", credential_provider=None).collect()
+
+    err_magic = "err_magic_3"
+
+    def raises() -> pl.CredentialProviderFunctionReturn:
+        raise AssertionError(err_magic)
+
+    with pytest.raises(AssertionError, match=err_magic):
+        pl.scan_parquet("gs://.../...", credential_provider=raises).collect()
+
+
+def test_credential_provider_aws_import_error_with_requested_profile(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    def _session(self: Any) -> None:
+        msg = "err_magic_3"
+        raise ImportError(msg)
+
+    plmonkeypatch.setattr(pl.CredentialProviderAWS, "_session", _session)
+    plmonkeypatch.setenv("AWS_REGION", "eu-west-1")
+
+    q = pl.scan_parquet(
+        "s3://.../...",
+        credential_provider=pl.CredentialProviderAWS(profile_name="test_profile"),
+    )
+
+    with pytest.raises(
+        pl.exceptions.ComputeError,
+        match=(
+            "cannot load requested aws_profile 'test_profile': ImportError: err_magic_3"
+        ),
+    ):
+        q.collect()
+
+    q = pl.scan_parquet(
+        "s3://.../...",
+        storage_options={"aws_profile": "test_profile"},
+    )
+
+    with pytest.raises(
+        pl.exceptions.ComputeError,
+        match=(
+            "cannot load requested aws_profile 'test_profile': ImportError: err_magic_3"
+        ),
+    ):
+        q.collect()
+
+
+@pytest.fixture
+def isolated_aws_config(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> Path:
+    import botocore.session
+
+    for name in tuple(os.environ):
+        if name.startswith("AWS_"):
+            plmonkeypatch.delenv(name)
+
+    config_path = tmp_path / "aws-config"
+    config_path.touch()
+    credentials_path = tmp_path / "aws-credentials"
+    credentials_path.touch()
+
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(config_path))
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials_path))
+    plmonkeypatch.setattr(
+        botocore.session.Session,
+        "get_credentials",
+        Mock(side_effect=AssertionError("endpoint resolution loaded credentials")),
+    )
+    return config_path
+
+
+def _build_aws_provider(
+    storage_options: dict[str, str],
+    credential_provider: Any = "auto",
+) -> pl.CredentialProviderAWS:
+    builder = _init_credential_provider_builder(
+        credential_provider,
+        "s3://bucket/path",
+        storage_options=storage_options,
+        caller_name="test",
+    )
+    assert builder is not None
+    provider = builder.build_credential_provider()
+    assert isinstance(provider, pl.CredentialProviderAWS)
+    return provider
+
+
+@pytest.mark.parametrize(
+    ("region", "dns_suffix"),
+    [
+        ("cn-north-1", "amazonaws.com.cn"),
+        ("cn-northwest-1", "amazonaws.com.cn"),
+        ("eu-isoe-west-1", "cloud.adc-e.uk"),
+        ("eu-west-1", "amazonaws.com"),
+        ("eusc-de-east-1", "amazonaws.eu"),
+        ("me-central-1", "amazonaws.com"),
+        ("us-iso-east-1", "c2s.ic.gov"),
+        ("us-isob-east-1", "sc2s.sgov.gov"),
+        ("us-isof-south-1", "csp.hci.ic.gov"),
+        ("unknown", None),
+        (None, None),
+    ],
+)
+def test_credential_provider_aws_resolves_region_endpoint(
+    region: str | None,
+    dns_suffix: str | None,
+    isolated_aws_config: Path,
+) -> None:
+    options = pl.CredentialProviderAWS(region_name=region)._storage_update_options()
+    expected = {} if region is None else {"region": region}
+    if dns_suffix is not None:
+        expected["endpoint_url"] = f"https://s3.{region}.{dns_suffix}"
+    assert options == expected
+
+
+def test_credential_provider_aws_resolves_profile_region(
+    isolated_aws_config: Path,
+) -> None:
+    isolated_aws_config.write_text("[profile china]\nregion = cn-north-1\n")
+    assert pl.CredentialProviderAWS(profile_name="china")._storage_update_options() == {
+        "region": "cn-north-1",
+        "endpoint_url": "https://s3.cn-north-1.amazonaws.com.cn",
+    }
+
+
+@pytest.mark.parametrize(
+    "endpoint_variable",
+    ["AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"],
+)
+def test_credential_provider_aws_preserves_native_endpoint(
+    endpoint_variable: str,
+    isolated_aws_config: Path,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("AWS_DEFAULT_REGION", "cn-north-1")
+    plmonkeypatch.setenv(endpoint_variable, "http://native")
+    assert pl.CredentialProviderAWS()._storage_update_options() == {
+        "region": "cn-north-1"
+    }
+
+
+@pytest.mark.parametrize(
+    ("storage_options", "environment", "expected_region"),
+    [
+        ({"region": "cn-northwest-1"}, ("AWS_REGION", "eu-west-1"), "cn-northwest-1"),
+        ({"default_region": "eu-west-1"}, ("AWS_REGION", "cn-north-1"), "cn-north-1"),
+        (
+            {"default_region": "cn-north-1"},
+            ("AWS_DEFAULT_REGION", "eu-west-1"),
+            "eu-west-1",
+        ),
+        ({"default_region": "cn-north-1"}, None, "cn-north-1"),
+    ],
+)
+def test_credential_provider_aws_region_precedence(
+    storage_options: dict[str, str],
+    environment: tuple[str, str] | None,
+    expected_region: str,
+    isolated_aws_config: Path,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    if environment is not None:
+        plmonkeypatch.setenv(*environment)
+
+    options = _build_aws_provider(storage_options)._storage_update_options()
+    assert options["region"] == expected_region
+    assert options["endpoint_url"].startswith(f"https://s3.{expected_region}.")
+
+
+def test_credential_provider_aws_virtual_hosted_style(
+    isolated_aws_config: Path,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("AWS_REGION", "cn-north-1")
+    plmonkeypatch.setenv("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "true")
+    assert pl.CredentialProviderAWS()._storage_update_options() == {
+        "region": "cn-north-1"
+    }
+    assert (
+        _build_aws_provider(
+            {"region": "cn-north-1", "virtual_hosted_style_request": "false"}
+        )
+        ._storage_update_options()["endpoint_url"]
+        .endswith(".amazonaws.com.cn")
+    )
+
+
+@pytest.mark.parametrize(
+    "endpoint_key",
+    [
+        "aws_endpoint",
+        "aws_endpoint_url",
+        "aws_endpoint_url_s3",
+        "endpoint",
+        "endpoint_url",
+    ],
+)
+def test_credential_provider_aws_storage_endpoint_precedence(
+    endpoint_key: str,
+    isolated_aws_config: Path,
+) -> None:
+    provider = _build_aws_provider(
+        {"region": "cn-north-1", endpoint_key: "http://storage"}
+    )
+    assert provider._storage_update_options() == {}
+
+
+@pytest.mark.parametrize("provider_source", ["argument", "default"])
+def test_credential_provider_aws_binds_storage_region(
+    provider_source: str,
+    isolated_aws_config: Path,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    original = pl.CredentialProviderAWS(region_name="cn-north-1")
+    credential_provider: Any = original
+    if provider_source == "default":
+        plmonkeypatch.setattr(
+            credential_provider_builder, "DEFAULT_CREDENTIAL_PROVIDER", original
+        )
+        credential_provider = "auto"
+
+    provider = _build_aws_provider({"region": "eu-west-1"}, credential_provider)
+    assert provider is not original
+    assert original.region_name == "cn-north-1"
+    assert provider._storage_update_options()["endpoint_url"] == (
+        "https://s3.eu-west-1.amazonaws.com"
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_credential_provider_aws_endpoint_url_scan_no_parameters(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+
+    _set_default_credentials(tmp_path, plmonkeypatch)
+    cfg_file_path = tmp_path / "config"
+
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(cfg_file_path))
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    cfg_file_path.write_text("""\
+[default]
+endpoint_url = http://localhost:333
+""")
+
+    # Scan with no parameters should load via CredentialProviderAWS. Polars
+    # config keys like `max_retries` don't count, as the provider ignores them.
+    q = pl.scan_parquet("s3://.../...", storage_options={"max_retries": 0})
+
+    capfd.readouterr()
+
+    with pytest.raises(IOError, match=r"Error performing \w+ http://localhost:333"):
+        q.collect()
+
+    capture = capfd.readouterr().err
+    lines = capture.splitlines()
+
+    assert "[CredentialProviderAWS]: Loaded endpoint_url: http://localhost:333" in lines
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_credential_provider_aws_endpoint_url_serde(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+
+    _set_default_credentials(tmp_path, plmonkeypatch)
+    cfg_file_path = tmp_path / "config"
+
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(cfg_file_path))
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    cfg_file_path.write_text("""\
+[default]
+endpoint_url = http://localhost:333
+""")
+
+    q = pl.scan_parquet("s3://.../...", storage_options={"max_retries": 0})
+    q = pickle.loads(pickle.dumps(q))
+
+    cfg_file_path.write_text("""\
+[default]
+endpoint_url = http://localhost:777
+""")
+
+    capfd.readouterr()
+
+    with pytest.raises(IOError, match=r"Error performing \w+ http://localhost:777"):
+        q.collect()
+
+
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_credential_provider_aws_endpoint_url_with_storage_options(
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+
+    _set_default_credentials(tmp_path, plmonkeypatch)
+    cfg_file_path = tmp_path / "config"
+
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(cfg_file_path))
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    cfg_file_path.write_text("""\
+[default]
+endpoint_url = http://localhost:333
+""")
+
+    # Previously we would not initialize a credential provider at all if secrets
+    # were given under `storage_options`. Now we always initialize so that we
+    # can load the `endpoint_url`, but we decide at the very last second whether
+    # to also retrieve secrets using the credential provider.
+    q = pl.scan_parquet(
+        "s3://.../...",
+        storage_options={
+            "aws_access_key_id": "...",
+            "aws_secret_access_key": "...",
+            "max_retries": 0,
+        },
+    )
+
+    with pytest.raises(IOError, match=r"Error performing \w+ http://localhost:333"):
+        q.collect()
+
+    capture = capfd.readouterr().err
+    lines = capture.splitlines()
+
+    assert (
+        "[CredentialProviderAWS]: Will not be used as a provider: unhandled key "
+        "in storage_options: 'aws_secret_access_key'"
+    ) in lines
+    assert "[CredentialProviderAWS]: Loaded endpoint_url: http://localhost:333" in lines
+
+
+@pytest.mark.parametrize(
+    "storage_options",
+    [
+        {"aws_endpoint_url": "http://localhost:777"},
+        {
+            "aws_access_key_id": "...",
+            "aws_secret_access_key": "...",
+            "aws_endpoint_url": "http://localhost:777",
+        },
+    ],
+)
+@pytest.mark.slow
+@pytest.mark.write_disk
+def test_credential_provider_aws_endpoint_url_passed_in_storage_options(
+    storage_options: dict[str, str],
+    tmp_path: Path,
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    tmp_path.mkdir(exist_ok=True)
+
+    _set_default_credentials(tmp_path, plmonkeypatch)
+    cfg_file_path = tmp_path / "config"
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(cfg_file_path))
+
+    cfg_file_path.write_text("""\
+[default]
+endpoint_url = http://localhost:333
+""")
+
+    q = pl.scan_parquet("s3://.../...", storage_options={"max_retries": 0})
+
+    with pytest.raises(IOError, match=r"Error performing \w+ http://localhost:333"):
+        q.collect()
+
+    # An endpoint_url passed in `storage_options` should take precedence.
+    q = pl.scan_parquet(
+        "s3://.../...",
+        storage_options={**storage_options, "max_retries": 0},
+    )
+
+    with pytest.raises(IOError, match=r"Error performing \w+ http://localhost:777"):
+        q.collect()
+
+
+def _set_default_credentials(tmp_path: Path, plmonkeypatch: PlMonkeyPatch) -> None:
+    creds_file_path = tmp_path / "credentials"
+
+    creds_file_path.write_text("""\
+[default]
+aws_access_key_id=Z
+aws_secret_access_key=Z
+""")
+
+    plmonkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds_file_path))
+
+
+@pytest.mark.slow
+def test_credential_provider_python_builder_cache(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Tests caching of building credential providers.
+    def dummy_static_aws_credentials(*a: Any, **kw: Any) -> Any:
+        return {
+            "aws_access_key_id": "...",
+            "aws_secret_access_key": "...",
+        }, None
+
+    with plmonkeypatch.context() as cx:
+        provider_init = Mock(wraps=pl.CredentialProviderAWS.__init__)
+
+        cx.setattr(
+            pl.CredentialProviderAWS,
+            "__init__",
+            lambda *a, **kw: provider_init(*a, **kw),
+        )
+
+        cx.setattr(
+            pl.CredentialProviderAWS,
+            "retrieve_credentials_impl",
+            dummy_static_aws_credentials,
+        )
+
+        # Ensure we are building a new query every time.
+        def get_q() -> pl.LazyFrame:
+            return pl.scan_parquet(
+                "s3://.../...",
+                storage_options={
+                    "aws_profile": "A",
+                    "aws_endpoint_url": "http://localhost",
+                    "max_retries": 0,
+                },
+                credential_provider="auto",
+            )
+
+        assert provider_init.call_count == 0
+
+        with pytest.raises(OSError):
+            get_q().collect()
+
+        assert provider_init.call_count == 1
+
+        with pytest.raises(OSError):
+            get_q().collect()
+
+        assert provider_init.call_count == 1
+
+        with pytest.raises(OSError):
+            pl.scan_parquet(
+                "s3://.../...",
+                storage_options={
+                    "aws_profile": "B",
+                    "aws_endpoint_url": "http://localhost",
+                    "max_retries": 0,
+                },
+                credential_provider="auto",
+            ).collect()
+
+        assert provider_init.call_count == 2
+
+        with pytest.raises(OSError):
+            get_q().collect()
+
+        assert provider_init.call_count == 2
+
+        cx.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
+
+        with pytest.raises(OSError):
+            get_q().collect()
+
+        # Note: Increments by 1
+        # +0 due to Rust-side object store cache-hit on build
+        # +1 due to Rust-side object store rebuilding on error
+
+        assert provider_init.call_count == 3
+
+        with pytest.raises(OSError):
+            get_q().collect()
+
+        assert provider_init.call_count == 4
+
+    with plmonkeypatch.context() as cx:
+        cx.setenv("POLARS_VERBOSE", "1")
+        builder = _init_credential_provider_builder(
+            "auto",
+            "s3://.../...",
+            None,
+            "test",
+        )
+        assert builder is not None
+
+        capfd.readouterr()
+
+        builder.build_credential_provider()
+        builder.build_credential_provider()
+
+        capture = capfd.readouterr().err
+
+        # Ensure cache key is memoized on generation
+        assert capture.count("AutoInit cache key") == 1
+
+        pickle.loads(pickle.dumps(builder)).build_credential_provider()
+
+        capture = capfd.readouterr().err
+
+        # Ensure cache key is not serialized
+        assert capture.count("AutoInit cache key") == 1
+
+
+@pytest.mark.slow
+def test_credential_provider_python_credentials_cache(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    credentials_func = Mock(
+        wraps=lambda: (
+            {
+                "aws_access_key_id": "...",
+                "aws_secret_access_key": "...",
+            },
+            None,
+        )
+    )
+
+    plmonkeypatch.setattr(
+        pl.CredentialProviderAWS,
+        "retrieve_credentials_impl",
+        credentials_func,
+    )
+
+    assert credentials_func.call_count == 0
+
+    provider = pl.CredentialProviderAWS()
+
+    provider()
+    assert credentials_func.call_count == 1
+
+    provider()
+    assert credentials_func.call_count == 1
+
+    plmonkeypatch.setenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING", "1")
+
+    provider()
+    assert credentials_func.call_count == 2
+
+    provider()
+    assert credentials_func.call_count == 3
+
+    plmonkeypatch.delenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING")
+
+    provider()
+    assert credentials_func.call_count == 4
+
+    provider()
+    assert credentials_func.call_count == 4
+
+    assert provider._cached_credentials.get() is not None
+    assert pickle.loads(pickle.dumps(provider))._cached_credentials.get() is None
+
+    assert provider() == (
+        {
+            "aws_access_key_id": "...",
+            "aws_secret_access_key": "...",
+        },
+        None,
+    )
+
+    provider()[0]["A"] = "A"
+
+    assert provider() == (
+        {
+            "aws_access_key_id": "...",
+            "aws_secret_access_key": "...",
+        },
+        None,
+    )
+
+
+def test_no_pickle_option() -> None:
+    v = NoPickleOption(3)
+    assert v.get() == 3
+
+    out = pickle.loads(pickle.dumps(v))
+
+    assert out.get() is None
+
+
+@pytest.mark.write_disk
+def test_credential_provider_aws_expiry(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch
+) -> None:
+    credential_file_path = tmp_path / "credentials.json"
+
+    credential_file_path.write_text(
+        """\
+{
+    "Version": 1,
+    "AccessKeyId": "123",
+    "SecretAccessKey": "456",
+    "SessionToken": "789",
+    "Expiration": "2099-01-01T00:00:00+00:00"
+}
+"""
+    )
+
+    cfg_file_path = tmp_path / "config"
+
+    credential_file_path_str = str(credential_file_path).replace("\\", "/")
+
+    cfg_file_path.write_text(f"""\
+[profile cred_process]
+credential_process = "{sys.executable}" -c "from pathlib import Path; print(Path('{credential_file_path_str}').read_text())"
+""")
+
+    plmonkeypatch.setenv("AWS_CONFIG_FILE", str(cfg_file_path))
+
+    creds, expiry = pl.CredentialProviderAWS(profile_name="cred_process")()
+
+    assert creds == {
+        "aws_access_key_id": "123",
+        "aws_secret_access_key": "456",
+        "aws_session_token": "789",
+    }
+
+    assert expiry is not None
+
+    assert datetime.fromtimestamp(expiry, tz=UTC) == datetime.fromisoformat(
+        "2099-01-01T00:00:00+00:00"
+    )
+
+    credential_file_path.write_text(
+        """\
+{
+    "Version": 1,
+    "AccessKeyId": "...",
+    "SecretAccessKey": "...",
+    "SessionToken": "..."
+}
+"""
+    )
+
+    creds, expiry = pl.CredentialProviderAWS(profile_name="cred_process")()
+
+    assert creds == {
+        "aws_access_key_id": "...",
+        "aws_secret_access_key": "...",
+        "aws_session_token": "...",
+    }
+
+    assert expiry is None
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    (
+        "credential_provider_class",
+        "scan_path",
+        "initial_credentials",
+        "updated_credentials",
+    ),
+    [
+        (
+            pl.CredentialProviderAWS,
+            "s3://.../...",
+            {"aws_access_key_id": "initial", "aws_secret_access_key": "initial"},
+            {"aws_access_key_id": "updated", "aws_secret_access_key": "updated"},
+        ),
+        (
+            pl.CredentialProviderAzure,
+            "abfss://container@storage_account.dfs.core.windows.net/bucket",
+            {"bearer_token": "initial"},
+            {"bearer_token": "updated"},
+        ),
+        (
+            pl.CredentialProviderGCP,
+            "gs://.../...",
+            {"bearer_token": "initial"},
+            {"bearer_token": "updated"},
+        ),
+    ],
+)
+def test_credential_provider_rebuild_clears_cache(
+    credential_provider_class: type[CachingCredentialProvider],
+    scan_path: str,
+    initial_credentials: dict[str, str],
+    updated_credentials: dict[str, str],
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    assert initial_credentials != updated_credentials
+
+    plmonkeypatch.setattr(
+        credential_provider_class,
+        "retrieve_credentials_impl",
+        lambda *_: (initial_credentials, None),
+    )
+
+    storage_options: dict[str, Any] = {"max_retries": 0}
+    if credential_provider_class == pl.CredentialProviderAWS:
+        storage_options["aws_endpoint_url"] = "http://localhost:333"
+
+    builder = _init_credential_provider_builder(
+        "auto",
+        scan_path,
+        storage_options=storage_options,
+        caller_name="test",
+    )
+
+    assert builder is not None
+
+    # This is a separate one for testing local to this function.
+    provider_local = credential_provider_class()
+
+    # Set the cache
+    provider_local()
+
+    # Now update the retrieval function to return updated credentials.
+    plmonkeypatch.setattr(
+        credential_provider_class,
+        "retrieve_credentials_impl",
+        lambda *_: (updated_credentials, None),
+    )
+
+    # Despite "retrieve_credentials_impl" being updated, the providers should
+    # still return the initial credentials, as they were cached with an expiry
+    # of None.
+    assert provider_local() == (initial_credentials, None)
+
+    q = pl.scan_parquet(
+        scan_path,
+        storage_options=storage_options,
+        credential_provider="auto",
+    )
+
+    with pytest.raises(OSError):
+        q.collect()
+
+    provider_at_scan = builder.build_credential_provider()
+
+    assert provider_at_scan is not None
+    assert provider_at_scan() == (updated_credentials, None)
+
+    assert provider_local() == (initial_credentials, None)
+
+    provider_local.clear_cached_credentials()
+
+    assert provider_local() == (updated_credentials, None)
+
+
+def test_gcp_token_with_client_options() -> None:
+    # client options, with or without the prefix, don't conflict with a token
+    for key in (
+        "timeout",
+        "google_timeout",
+        "google_proxy_url",
+        "google_base_url",
+        "read_timeout",
+        "google_read_timeout",
+        "google_randomize_addresses",
+        "disable_system_certificates",
+    ):
+        builder = _init_credential_provider_builder(
+            "auto", "gs://bucket/a.parquet", {"bearer_token": "A", key: "x"}, "test"
+        )
+        assert builder is not None
+        assert isinstance(builder.credential_provider_init, AutoInit)
+        assert builder.credential_provider_init.cls is UserProvidedGCPToken
+
+    # without a token they leave the credentials to the rust side, as before
+    path = "gs://bucket/a.parquet"
+    for key in ("google_timeout", "read_timeout"):
+        assert _init_credential_provider_builder("auto", path, {key: "x"}, "t") is None
+
+    # a credential next to the token still does
+    with pytest.raises(ValueError, match="cannot combine token"):
+        _init_credential_provider_builder(
+            "auto",
+            "gs://bucket/a.parquet",
+            {"bearer_token": "A", "google_service_account": "sa.json"},
+            "test",
+        )
+
+
+def test_user_gcp_token_provider(
+    plmonkeypatch: PlMonkeyPatch,
+) -> None:
+    provider = UserProvidedGCPToken("A")
+    assert provider() == ({"bearer_token": "A"}, None)
+    plmonkeypatch.setenv("POLARS_DISABLE_PYTHON_CREDENTIAL_CACHING", "1")
+    assert provider() == ({"bearer_token": "A"}, None)
+
+
+def test_auto_init_cache_key_memoize(plmonkeypatch: PlMonkeyPatch) -> None:
+    get_cache_key_impl = Mock(wraps=AutoInit.get_cache_key_impl)
+    plmonkeypatch.setattr(
+        AutoInit,
+        "get_cache_key_impl",
+        lambda *a, **kw: get_cache_key_impl(*a, **kw),
+    )
+
+    v = AutoInit(int)
+
+    assert get_cache_key_impl.call_count == 0
+
+    v.get_or_init_cache_key()
+    assert get_cache_key_impl.call_count == 1
+
+    v.get_or_init_cache_key()
+    assert get_cache_key_impl.call_count == 1
+
+
+def test_cached_credential_provider_returns_copied_creds() -> None:
+    provider_func = Mock(wraps=lambda: ({"A": "A"}, None))
+    provider = CachedCredentialProvider(provider_func)
+
+    assert provider_func.call_count == 0
+
+    provider()
+    assert provider() == ({"A": "A"}, None)
+
+    assert provider_func.call_count == 1
+
+    provider()[0]["B"] = "B"
+
+    assert provider() == ({"A": "A"}, None)
+
+    assert provider_func.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "partition_target",
+    [
+        pl.PartitionBy("s3://.../...", key=""),
+    ],
+)
+def test_credential_provider_init_from_partition_target(
+    partition_target: pl.PartitionBy,
+) -> None:
+    assert isinstance(
+        _init_credential_provider_builder(
+            "auto",
+            partition_target,
+            None,
+            "test",
+        ),
+        CredentialProviderBuilder,
+    )
+
+
+@pytest.mark.slow
+def test_cache_user_credential_provider(plmonkeypatch: PlMonkeyPatch) -> None:
+    user_provider = Mock(
+        return_value=(
+            {"aws_access_key_id": "...", "aws_secret_access_key": "..."},
+            None,
+        )
+    )
+
+    def get_q() -> pl.LazyFrame:
+        return pl.scan_parquet(
+            "s3://.../...",
+            storage_options={
+                "aws_endpoint_url": "http://localhost:333",
+                "max_retries": 0,
+            },
+            credential_provider=user_provider,
+        )
+
+    assert user_provider.call_count == 0
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        get_q().collect()
+
+    # 1x build (Rust object_store cache_miss) + 1x rebuild on error
+    assert user_provider.call_count == 2
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        get_q().collect()
+
+    # 0x build (Rust object_store cache_hit) + 1x rebuild on error
+    assert user_provider.call_count == 3
+
+    plmonkeypatch.setenv("POLARS_CREDENTIAL_PROVIDER_BUILDER_CACHE_SIZE", "0")
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        get_q().collect()
+
+    # 0x build (Rust object_store cache_hit) + 1x rebuild on error
+    assert user_provider.call_count == 4
+
+
+@pytest.mark.slow
+def test_credential_provider_global_config(plmonkeypatch: PlMonkeyPatch) -> None:
+    import polars as pl
+    import polars.io.cloud.credential_provider._builder
+
+    plmonkeypatch.setattr(
+        polars.io.cloud.credential_provider._builder,
+        "DEFAULT_CREDENTIAL_PROVIDER",
+        None,
+    )
+
+    provider = Mock(
+        return_value=(
+            {"aws_access_key_id": "...", "aws_secret_access_key": "..."},
+            None,
+        )
+    )
+
+    pl.Config.set_default_credential_provider(provider)
+
+    plmonkeypatch.setenv("AWS_ACCESS_KEY_ID", "...")
+    plmonkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "...")
+
+    storage_options = {"aws_endpoint_url": "http://localhost:333", "max_retries": 0}
+
+    def get_q() -> pl.LazyFrame:
+        return pl.scan_parquet("s3://.../...", storage_options=storage_options)
+
+    def get_q_disable_cred_provider() -> pl.LazyFrame:
+        return pl.scan_parquet(
+            "s3://.../...",
+            credential_provider=None,
+            storage_options=storage_options,
+        )
+
+    assert provider.call_count == 0
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        get_q().collect()
+
+    assert provider.call_count == 2
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        get_q_disable_cred_provider().collect()
+
+    assert provider.call_count == 2
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        get_q().collect()
+
+    assert provider.call_count == 3
+
+    pl.Config.set_default_credential_provider("auto")
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        get_q().collect()
+
+    assert provider.call_count == 3
+
+    err_magic = "err_magic_3"
+
+    def raises(*_: None, **__: None) -> None:
+        raise AssertionError(err_magic)
+
+    plmonkeypatch.setattr(CredentialProviderBuilder, "__init__", raises)
+
+    with pytest.raises(AssertionError, match=err_magic):
+        get_q().collect()
+
+    pl.Config.set_default_credential_provider(None)
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        get_q().collect()
+
+
+@pytest.mark.slow
+def test_cache_user_credential_provider_pickle(
+    plmonkeypatch: PlMonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+
+    plmonkeypatch.setenv("AWS_ACCESS_KEY_ID", "...")
+    plmonkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "...")
+    plmonkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+    prefix = uuid.uuid4()
+
+    q = pl.scan_parquet(
+        f"s3://{prefix}/...",
+        storage_options={
+            "aws_endpoint_url": "http://localhost:333",
+            "max_retries": 0,
+        },
+        credential_provider="auto",
+    )
+
+    capfd.readouterr()
+
+    with pytest.raises(OSError, match="http://localhost:333"):
+        q.collect()
+    capture = capfd.readouterr().err
+    assert capture.count("build object-store") == 2  # build + rebuild
+
+    q = pickle.loads(pickle.dumps(q))
+
+    capfd.readouterr()
+    with pytest.raises(OSError, match="http://localhost:333"):
+        q.collect()
+    capture = capfd.readouterr().err
+    assert capture.count("build object-store") == 1  # rebuild only
