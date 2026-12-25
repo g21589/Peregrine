@@ -763,6 +763,20 @@ impl PyLazyFrame {
         Ok(ldf.map(Into::into))
     }
 
+    /// See [`LazyFrame::with_computed_scalars`].
+    #[cfg(feature = "streaming")]
+    fn with_computed_scalars(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_computed_scalars())?;
+        Ok(ldf.map(Into::into))
+    }
+
+    /// See [`LazyFrame::with_distinct_rows`].
+    #[cfg(feature = "streaming")]
+    fn with_distinct_rows(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_distinct_rows())?;
+        Ok(ldf.map(Into::into))
+    }
+
     /// See [`LazyFrame::height_if_cheap`].
     #[cfg(feature = "streaming")]
     fn height_if_cheap(&self, py: Python<'_>) -> PyResult<Option<usize>> {
@@ -821,6 +835,25 @@ impl PyLazyFrame {
             ldf.gather_rows(positions, height, min_bytes)
                 .and_then(collected)
         })
+    }
+
+    /// Returns the number of rows that `unique` keeps, and which they are, unless it keeps all. See
+    /// [`LazyFrame::distinct_rows`].
+    #[cfg(feature = "streaming")]
+    fn distinct_rows(
+        &self,
+        py: Python<'_>,
+        keys: Vec<PyBackedStr>,
+        keep: Wrap<UniqueKeepStrategy>,
+        height: usize,
+    ) -> PyResult<Option<(usize, Option<PySeries>)>> {
+        let ldf = self.ldf.read().clone();
+        let keys = keys.iter().map(|key| (&**key).into()).collect();
+        let rows = py.enter_polars(|| ldf.distinct_rows(keys, keep.0, height))?;
+        Ok(rows.map(|rows| {
+            let mask = rows.mask.map(|mask| mask.take_materialized_series().into());
+            (rows.count, mask)
+        }))
     }
 
     #[pyo3(signature = (engine, lambda_post_opt))]

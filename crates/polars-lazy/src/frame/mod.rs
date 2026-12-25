@@ -5,6 +5,8 @@ mod python;
 mod cached_arenas;
 #[cfg(feature = "streaming")]
 mod deferred;
+#[cfg(feature = "streaming")]
+mod distinct_rows;
 mod err;
 #[cfg(not(target_arch = "wasm32"))]
 mod exitable;
@@ -18,6 +20,8 @@ pub use anonymous_scan::*;
 pub use csv::*;
 #[cfg(feature = "streaming")]
 pub use deferred::{Collected, Deferral};
+#[cfg(feature = "streaming")]
+pub use distinct_rows::DistinctRows;
 #[cfg(not(target_arch = "wasm32"))]
 pub use exitable::*;
 pub use file_list_reader::*;

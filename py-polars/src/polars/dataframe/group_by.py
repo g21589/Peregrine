@@ -466,6 +466,8 @@ class GroupBy:
             msg = "cannot call `map_groups` when grouping by an expression"
             raise TypeError(msg)
 
+        if (df := _deferred.map_groups(self.df, by, function)) is not None:
+            return df
         return self.df.__class__._from_pydf(
             self.df._df.group_by_map_groups(by, function, self.maintain_order)
         )

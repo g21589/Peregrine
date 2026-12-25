@@ -5405,6 +5405,8 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        if (df := _deferred.reverse(self)) is not None:
+            return df
         return (
             self._lazy().reverse()._collect_eager(optimizations=QueryOptFlags._eager())
         )
@@ -6679,6 +6681,9 @@ class DataFrame:
         False
         """
         require_same_type(self, other)
+        is_equal = _deferred.equals(self, other, null_equal=null_equal)
+        if is_equal is not None:
+            return is_equal
         return self._df.equals(other._df, null_equal=null_equal)
 
     def slice(self, offset: int, length: int | None = None) -> DataFrame:
@@ -10567,6 +10572,8 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        if fill_value is None and (df := _deferred.shift(self, n)) is not None:
+            return df
         return (
             self._lazy()
             .shift(n, fill_value=fill_value)
@@ -10661,6 +10668,8 @@ class DataFrame:
             )
 
         if self._deferred is not None:
+            if (mask := _deferred.is_unique(self)) is not None:
+                return ~mask
             return self.select((F.len().over(self.columns) > 1).alias("")).to_series()
         return wrap_s(self._df.is_duplicated())
 
@@ -10706,6 +10715,8 @@ class DataFrame:
             )
 
         if self._deferred is not None:
+            if (mask := _deferred.is_unique(self)) is not None:
+                return mask
             return self.select((F.len().over(self.columns) == 1).alias("")).to_series()
         return wrap_s(self._df.is_unique())
 
@@ -11776,6 +11787,8 @@ class DataFrame:
         """
         from polars.lazyframe.opt_flags import QueryOptFlags
 
+        if (df := _deferred.unique(self, subset, keep)) is not None:
+            return df
         return (
             self._lazy()
             .unique(subset=subset, keep=keep, maintain_order=maintain_order)
@@ -11839,6 +11852,8 @@ class DataFrame:
         ... )
         3
         """
+        if (count := _deferred.n_unique(self, subset)) is not None:
+            return count
         parsed_subset = (
             None
             if subset is None

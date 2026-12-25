@@ -143,6 +143,18 @@ def unique(pl, data):
     return df.select("key_low", "category").unique()
 
 
+@query(float_sum=True)
+def duplicates(pl, data):
+    """The first row of each user, and those that cost more than the average."""
+    df = _fact(pl, data)
+    first = df.unique(subset="user", keep="first", maintain_order=True)
+    expensive = first.filter(pl.col("price") > pl.col("price").mean())
+    n_repeated = df.select(pl.col("id").is_duplicated().sum()).item()
+    return expensive.group_by("category", maintain_order=True).agg(
+        pl.len(), pl.col("price").sum(), n_repeated=n_repeated
+    )
+
+
 @query()
 def by_day(pl, data):
     df = _fact(pl, data)

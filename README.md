@@ -42,6 +42,11 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 - `sample()` and `df[indices]` first put the rows that end up near each other together, and then
   order a part of them at a time. The DataFrames that `partition_by` and `group_by` divide the
   rows into are only decompressed while they are used.
+- `unique`, `n_unique`, `is_duplicated` and the like first keep eight bytes per row, a hash of its
+  values. Only rows with the same hash are then compared, and `unique` reads the rows that stay
+  when they are needed.
+- `df.filter(pl.col("price") > pl.col("price").mean())` first computes the mean, and then looks at
+  a few rows at a time. This works for all aggregations of whole columns.
 - A pivot first aggregates the rows of each cell, and then moves the few values into columns.
 - Values that need a whole column, such as a median or the number of unique values, are computed
   one column at a time. `describe()` does this too.
@@ -51,9 +56,9 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 - Aggregations that need all values of a group, such as a median, split the rows into parts by
   key, hold the parts compressed, and aggregate a few of them at a time.
 - Window functions that give one value per group, such as `mean().over()`, aggregate the rows
-  as they arrive and keep only the columns of the result. Joins read the smaller table first,
-  also if the result has the order of its rows. Tables with many columns are processed in
-  smaller pieces.
+  as they arrive and keep only the columns of the result, and with many groups those of the keys.
+  Joins read the smaller table first, also if the result has the order of its rows. Tables with
+  many columns are processed in smaller pieces.
 - Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
   as much memory as Polars.
 
