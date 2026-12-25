@@ -701,9 +701,12 @@ impl LazyFrame {
             return Ok(None);
         }
         let values = (scalars.iter().enumerate())
-            .map(|(i, node)| node_to_expr(*node, &operation.arena).alias(i.to_string()));
+            .map(|(i, node)| Some(to_valid_expr(*node, &operation.arena)?.alias(i.to_string())));
+        let Some(values) = values.collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
         let values = (operation.input.clone())
-            .select(values.collect::<Vec<_>>())
+            .select(values)
             .collect_compressed(Some(usize::MAX))?;
         let Collected::Plain(values) = values else {
             unreachable!()
@@ -713,7 +716,7 @@ impl LazyFrame {
             let value = AExpr::Literal(LiteralValue::Scalar(value));
             operation.arena.replace(node, value);
         }
-        Ok(Some(self.with_operation(operation)))
+        Ok(self.with_operation(operation))
     }
 
     /// If the last operation uses functions such as `is_duplicated()`, computes them and returns
@@ -755,8 +758,11 @@ impl LazyFrame {
         let mut names = Vec::new();
         for function in functions {
             let keys = (function.keys.iter().enumerate())
-                .map(|(i, key)| node_to_expr(*key, &operation.arena).alias(i.to_string()));
-            let keys = input.clone().select(keys.collect::<Vec<_>>());
+                .map(|(i, key)| Some(to_valid_expr(*key, &operation.arena)?.alias(i.to_string())));
+            let Some(keys) = keys.collect::<Option<Vec<_>>>() else {
+                return Ok(None);
+            };
+            let keys = input.clone().select(keys);
             let key_names = (0..function.keys.len()).map(|i| i.to_string().into());
             let Some(rows) = keys.distinct_rows(key_names.collect(), function.keep, height)? else {
                 return Ok(None);
@@ -772,7 +778,9 @@ impl LazyFrame {
             operation.arena.replace(function.node, AExpr::Column(name));
         }
         operation.input = input.with_columns(masks).store_computed_columns(names)?;
-        let mut new = self.with_operation(operation);
+        let Some(mut new) = self.with_operation(operation) else {
+            return Ok(None);
+        };
         if !matches!(self.logical_plan, DslPlan::Select { .. }) {
             let schema = self.clone().collect_schema()?;
             new = new.select(schema.iter_names_cloned().map(col).collect::<Vec<_>>());
@@ -804,12 +812,14 @@ impl LazyFrame {
         }))
     }
 
-    /// Replaces the input and the expressions of the last operation.
-    fn with_operation(&self, new: Operation) -> LazyFrame {
-        let exprs = new.exprs.iter();
-        let mut exprs: Vec<_> = exprs
-            .map(|e| node_to_expr(e.node(), &new.arena).alias(e.output_name().clone()))
-            .collect();
+    /// Replaces the input and the expressions of the last operation. Returns `None` if an
+    /// expression only has a form for the engine.
+    fn with_operation(&self, new: Operation) -> Option<LazyFrame> {
+        let exprs = new.exprs.iter().map(|e| {
+            let expr = to_valid_expr(e.node(), &new.arena)?;
+            Some(expr.alias(e.output_name().clone()))
+        });
+        let mut exprs = exprs.collect::<Option<Vec<_>>>()?;
         let mut plan = self.logical_plan.clone();
         let input = match &mut plan {
             DslPlan::Filter { input, predicate } => {
@@ -828,7 +838,7 @@ impl LazyFrame {
             _ => unreachable!(),
         };
         *input = Arc::new(new.input.logical_plan);
-        plan.into()
+        Some(plan.into())
     }
 
     /// Replaces the computed columns of a plan, see [`Deferral`], by their contents.
@@ -1140,6 +1150,13 @@ impl LazyFrame {
             .with_optimizations(deferred_opt_flags(false))
             .to_alp()
     }
+}
+
+/// Returns `None` if a part of the expression only has a form for the engine.
+fn to_valid_expr(node: Node, exprs: &Arena<AExpr>) -> Option<Expr> {
+    let expr = node_to_expr(node, exprs);
+    let is_valid = !(expr.into_iter()).any(|e| matches!(e, Expr::Display { .. }));
+    is_valid.then_some(expr)
 }
 
 /// An operation that evaluates expressions on the rows of its input.

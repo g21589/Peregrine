@@ -218,6 +218,7 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df.filter(pl.col("a").max() > 3),
     lambda df: df.filter(pl.col("a") > pl.col("a").mean().over("b")),
     lambda df: df.filter(pl.col("a") > pl.col("a").max() / 2 - pl.len() / 7),
+    lambda df: df.select(pl.col("a").approx_quantile(pl.col("d").mean() / 1000)),
     # Polars does not always add up the parts of `std` in the same order.
     lambda df: df.with_columns(
         ((pl.col("a").mean() - pl.col("a")) / pl.col("a").std()).round(9),
