@@ -105,6 +105,16 @@ It cannot share an environment with Polars itself, so run `pip uninstall polars`
   fails. `polars.__version__` gives the Polars version that Peregrine is based on.
 - The GPU engine and Polars Cloud are not available. Their packages depend on Polars itself.
 
+## Installing on Windows
+
+The workflow [Windows](https://github.com/g21589/Peregrine/actions/workflows/windows.yml) builds
+wheels for 64-bit Windows and Python 3.11 or later, runs the tests of Polars with them, and keeps
+them as `wheels-windows-x64` with each run. In an environment without Polars:
+
+```sh
+pip install peregrine_runtime-2.2.0-cp311-abi3-win_amd64.whl peregrine_df-2.2.0-py3-none-any.whl
+```
+
 ## Building
 
 Needs Rust and [maturin](https://www.maturin.rs). In a virtual environment:

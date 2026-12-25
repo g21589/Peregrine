@@ -11,8 +11,6 @@ on:
       wheel-run:
         description: Test the wheels of this earlier run (the number in its URL) instead of building.
         type: string
-  push:
-    branches: [windows]
 
 permissions:
   actions: read
