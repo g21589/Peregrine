@@ -149,8 +149,10 @@ a buffer, where Peregrine cannot leave the data in a file, a process holds 1,302
 ## Compared with Polars, operation by operation
 
 Peak memory and run time of every operation in the public API that works on data, with Polars 2.2.0
-and `pereg` 2.2.0, which has the same engine as 0.0.1. Each is one line of code, measured on its own
-together with reading the table that it uses:
+and `pereg` 2.2.0, which has the same engine as 0.0.1. The tables on groups, statistics of groups,
+text, lists, structs and the whole programs without TPC-H are newer. They are of the `main` branch
+after 0.0.1, which is faster at `all`, `head`, `tail` and `n_unique` after a `group_by`. Each
+operation is one line of code, measured on its own together with reading the table that it uses:
 
 ```python
 df = pl.read_parquet("fact.parquet")
@@ -182,9 +184,9 @@ df.sort("price")
 | Writing files, and converting to and from other formats | 72% | 12 of 34 | 1.1× | 1 of 34 |
 | DataFrames: rows and columns | 89% | 77 of 90 | 1.6× | 4 of 90 |
 | Joins, and putting tables together | 81% | 12 of 23 | 1.1× | 5 of 23 |
-| Groups: methods of `group_by` | 91% | 17 of 24 | 2.1× | 5 of 24 |
-| Statistics of 500 groups, `df.group_by("key_low").agg(…)` | 97% | 46 of 46 | 3.9× | 0 of 46 |
-| Statistics of 5 million groups, `df.group_by("key_high").agg(…)` | 93% | 46 of 46 | 2.6× | 0 of 46 |
+| Groups: methods of `group_by` | 92% | 19 of 24 | 2.2× | 1 of 24 |
+| Statistics of 500 groups, `df.group_by("key_low").agg(…)` | 98% | 46 of 46 | 4.3× | 0 of 46 |
+| Statistics of 5 million groups, `df.group_by("key_high").agg(…)` | 92% | 46 of 46 | 2.6× | 0 of 46 |
 | Window functions, `df.select(…)` | 84% | 13 of 17 | 1.7× | 1 of 17 |
 | Expressions: arithmetic, `df.select(…)` | 89% | 47 of 47 | 3.1× | 0 of 47 |
 | Expressions: comparisons and conditions, `df.select(…)` | 98% | 23 of 27 | 4.7× | 0 of 27 |
@@ -192,17 +194,17 @@ df.sort("price")
 | Expressions: order and selection, `df.select(…)` | 85% | 26 of 38 | 2.9× | 0 of 38 |
 | Expressions: running and moving values, `df.select(…)` | 88% | 27 of 39 | 2.9× | 1 of 39 |
 | Expressions: missing values, conversions and own functions, `df.select(…)` | 93% | 23 of 24 | 3.0× | 0 of 24 |
-| Text: `.str`, `text.select(…)` | 91% | 49 of 49 | 2.5× | 4 of 49 |
+| Text: `.str`, `text.select(…)` | 91% | 49 of 49 | 2.6× | 1 of 49 |
 | Dates and times: `.dt`, `types.select(…)` | 95% | 47 of 47 | 3.5× | 0 of 47 |
-| Lists: `.list`, `nested.select(…)` | 91% | 44 of 44 | 1.9× | 0 of 44 |
+| Lists: `.list`, `nested.select(…)` | 91% | 44 of 44 | 3.0× | 0 of 44 |
 | Arrays: `.arr`, `nested.select(…)` | 92% | 32 of 32 | 2.2× | 0 of 32 |
-| Structs, maps, categories and binary data: `.struct`, `.map`, `.cat`, `.bin` | 93% | 33 of 33 | 3.0× | 0 of 33 |
+| Structs, maps, categories and binary data: `.struct`, `.map`, `.cat`, `.bin` | 92% | 33 of 33 | 3.1× | 0 of 33 |
 | Single columns: `df["price"]` | 90% | 27 of 32 | 3.9× | 0 of 32 |
 | Functions | 91% | 34 of 45 | 2.6× | 3 of 45 |
 | Lazy queries | 1% | no goal | 1.0× | 1 of 19 |
-| Whole programs | 90% | 34 of 36 | 1.7× | 2 of 40 |
+| Whole programs | 89% | 34 of 36 | 1.7× | 3 of 40 |
 | The 22 queries of TPC-H | 93% | 18 of 20 | 2.8× | 0 of 20 |
-| **All single operations, except lazy queries** | 91% | 681 of 797 | 2.8× | 28 of 797 |
+| **All single operations, except lazy queries** | 92% | 683 of 797 | 2.9× | 21 of 797 |
 
 19 operations need about as much memory as with Polars. They save less than 10%:
 
@@ -226,21 +228,15 @@ df.sort("price")
 - `df.head(df.height // 2).extend(df.tail(df.height // 2))`
 - `pl.concat([df, dim], how="diagonal")`
 
-14 operations take at least 1.5 times as long as with Polars, the slowest first:
+8 operations take at least 1.5 times as long as with Polars, the slowest first:
 
 - `df.select(pl.col("price").head(1_000_000).rolling_map(lambda s: s.max(), 10))`
-- `df.group_by("key_low").all()`
 - `df.fill_null(strategy="forward")`
 - `pl.union([df, df])`
-- `df.group_by("key_low").head(2)`
-- `df.group_by("key_low").tail(2)`
 - `sum(part["qty"].sum() for part in df.iter_slices(100_000))`
 - `df.reverse()`
-- `df.group_by("key_low").n_unique()`
 - `df.join_asof(df.gather_every(10).select("ts", "key_low", last="price"), on="ts", by="key_low")`
 - `df.select(pl.col("price").implode())`
-- `text.select(pl.col("words").str.splitn(" ", 2))`
-- `[(key, group["qty"].sum()) for (key,), group in df.group_by("category", maintain_order=True)]`
 - `df.join_asof(df.gather_every(10).select("ts", last="price"), on="ts")`
 
 All results:
@@ -441,30 +437,30 @@ All results:
 
 | Operation | Polars MB | Peregrine MB | Saved | Polars s | Peregrine s | Speed |
 |---|--:|--:|--:|--:|--:|--:|
-| `df.group_by("key_low").agg(pl.col("price").mean(), pl.col("qty").sum(), pl.len())` | 3,373 | 72 | 98% | 0.64 | 0.15 | 4.2× |
-| `df.group_by("category").agg(pl.col("price").mean(), pl.col("qty").sum(), pl.len())` | 1,887 | 165 | 91% | 0.57 | 0.18 | 3.1× |
-| `df.group_by("key_low", "category").agg(pl.col("price").mean(), pl.len())` | 4,466 | 565 | 87% | 1.16 | 0.42 | 2.8× |
-| `df.group_by("user").agg(pl.col("price").mean(), pl.len())` | 4,503 | 549 | 88% | 2.43 | 1.44 | 1.7× |
-| `df.group_by("key_low").all()` | 4,788 | 3,072 | **36%** | 2.47 | 6.35 | **0.4×** |
-| `df.group_by("key_low").first()` | 3,376 | 135 | 96% | 0.68 | 0.45 | 1.5× |
-| `df.group_by("key_low").last()` | 3,377 | 151 | 96% | 0.69 | 0.53 | 1.3× |
-| `df.group_by("key_low").head(2)` | 3,377 | 839 | **75%** | 0.68 | 1.49 | **0.5×** |
-| `df.group_by("key_low").tail(2)` | 3,376 | 815 | **76%** | 0.69 | 1.52 | **0.5×** |
-| `df.group_by("key_low").len()` | 3,377 | 42 | 99% | 0.69 | 0.07 | 10.1× |
-| `df.select("key_low", "price", "qty").group_by("key_low").sum()` | 2,309 | 61 | 97% | 0.70 | 0.15 | 4.7× |
-| `df.select("key_low", "price", "qty").group_by("key_low").mean()` | 2,311 | 65 | 97% | 0.52 | 0.15 | 3.4× |
-| `df.select("key_low", "price", "qty").group_by("key_low").median()` | 2,312 | 230 | 90% | 0.70 | 0.28 | 2.5× |
-| `df.select("key_low", "price", "qty").group_by("key_low").quantile(0.9)` | 2,311 | 232 | 90% | 0.72 | 0.29 | 2.5× |
-| `df.group_by("key_low").min()` | 3,369 | 170 | 95% | 0.68 | 0.57 | 1.2× |
-| `df.group_by("key_low").max()` | 1,896 | 175 | 91% | 0.64 | 0.55 | 1.2× |
-| `df.group_by("key_low").n_unique()` | 3,379 | 865 | **74%** | 1.77 | 3.11 | **0.6×** |
-| `df.group_by("key_high").having(pl.len() > 6).agg(pl.col("price").sum())` | 3,852 | 276 | 93% | 1.39 | 0.49 | 2.8× |
-| `df.group_by("key_low").map_groups(lambda group: group.head(1))` | 3,647 | 2,281 | **37%** | 5.03 | 2.84 | 1.8× |
-| `[(key, group["qty"].sum()) for (key,), group in df.group_by("category", maintain_order=True)]` | 3,885 | 942 | **76%** | 1.49 | 2.33 | **0.6×** |
-| `df.group_by("key_low", maintain_order=True).agg(pl.col("price").max())` | 1,873 | 71 | 96% | 0.51 | 0.14 | 3.7× |
-| `df.group_by_dynamic("ts", every="1h").agg(pl.col("price").max())` | 3,246 | 55 | 98% | 0.67 | 0.16 | 4.2× |
-| `df.group_by_dynamic("ts", every="1d", group_by="category").agg(pl.col("price").max())` | 6,339 | 2,990 | **53%** | 5.73 | 5.48 | 1.0× |
-| `df.rolling("ts", period="1m").agg(pl.col("price").max())` | 3,609 | 245 | 93% | 1.38 | 0.59 | 2.3× |
+| `df.group_by("key_low").agg(pl.col("price").mean(), pl.col("qty").sum(), pl.len())` | 3,357 | 69 | 98% | 0.77 | 0.17 | 4.5× |
+| `df.group_by("category").agg(pl.col("price").mean(), pl.col("qty").sum(), pl.len())` | 1,885 | 155 | 92% | 0.74 | 0.21 | 3.5× |
+| `df.group_by("key_low", "category").agg(pl.col("price").mean(), pl.len())` | 4,445 | 374 | 92% | 1.55 | 0.42 | 3.7× |
+| `df.group_by("user").agg(pl.col("price").mean(), pl.len())` | 4,485 | 589 | 87% | 2.83 | 1.36 | 2.1× |
+| `df.group_by("key_low").all()` | 4,774 | 1,032 | **78%** | 3.10 | 2.79 | 1.1× |
+| `df.group_by("key_low").first()` | 1,900 | 140 | 93% | 0.82 | 0.62 | 1.3× |
+| `df.group_by("key_low").last()` | 3,357 | 156 | 95% | 0.89 | 0.71 | 1.2× |
+| `df.group_by("key_low").head(2)` | 3,362 | 119 | 96% | 1.01 | 0.56 | 1.8× |
+| `df.group_by("key_low").tail(2)` | 3,358 | 127 | 96% | 1.01 | 0.60 | 1.7× |
+| `df.group_by("key_low").len()` | 3,354 | 41 | 99% | 0.70 | 0.09 | 7.8× |
+| `df.select("key_low", "price", "qty").group_by("key_low").sum()` | 2,307 | 69 | 97% | 0.76 | 0.23 | 3.4× |
+| `df.select("key_low", "price", "qty").group_by("key_low").mean()` | 2,290 | 74 | 97% | 0.75 | 0.21 | 3.6× |
+| `df.select("key_low", "price", "qty").group_by("key_low").median()` | 2,302 | 282 | 88% | 0.97 | 0.34 | 2.9× |
+| `df.select("key_low", "price", "qty").group_by("key_low").quantile(0.9)` | 2,300 | 267 | 88% | 0.93 | 0.34 | 2.7× |
+| `df.group_by("key_low").min()` | 1,894 | 171 | 91% | 0.92 | 0.77 | 1.2× |
+| `df.group_by("key_low").max()` | 1,897 | 170 | 91% | 0.86 | 0.70 | 1.2× |
+| `df.group_by("key_low").n_unique()` | 3,362 | 815 | **76%** | 2.13 | 2.11 | 1.0× |
+| `df.group_by("key_high").having(pl.len() > 6).agg(pl.col("price").sum())` | 3,827 | 294 | 92% | 1.73 | 0.63 | 2.8× |
+| `df.group_by("key_low").map_groups(lambda group: group.head(1))` | 3,647 | 2,282 | **37%** | 5.31 | 3.29 | 1.6× |
+| `[(key, group["qty"].sum()) for (key,), group in df.group_by("category", maintain_order=True)]` | 3,857 | 928 | **76%** | 1.91 | 2.82 | **0.7×** |
+| `df.group_by("key_low", maintain_order=True).agg(pl.col("price").max())` | 3,364 | 103 | 97% | 1.04 | 0.22 | 4.8× |
+| `df.group_by_dynamic("ts", every="1h").agg(pl.col("price").max())` | 3,232 | 58 | 98% | 0.94 | 0.22 | 4.2× |
+| `df.group_by_dynamic("ts", every="1d", group_by="category").agg(pl.col("price").max())` | 6,295 | 2,977 | **53%** | 7.15 | 6.41 | 1.1× |
+| `df.rolling("ts", period="1m").agg(pl.col("price").max())` | 3,524 | 236 | 93% | 1.98 | 0.87 | 2.3× |
 
 </details>
 
@@ -473,52 +469,52 @@ All results:
 
 | Operation | Polars MB | Peregrine MB | Saved | Polars s | Peregrine s | Speed |
 |---|--:|--:|--:|--:|--:|--:|
-| `pl.col("price").sum()` | 3,371 | 58 | 98% | 0.50 | 0.13 | 3.8× |
-| `pl.col("price").mean()` | 1,874 | 59 | 97% | 0.49 | 0.12 | 3.9× |
-| `pl.col("price").median()` | 3,374 | 205 | 94% | 0.77 | 0.23 | 3.4× |
-| `pl.col("price").min()` | 3,375 | 60 | 98% | 0.50 | 0.14 | 3.7× |
-| `pl.col("price").max()` | 3,379 | 61 | 98% | 0.75 | 0.14 | 5.4× |
-| `pl.col("price").std()` | 3,377 | 58 | 98% | 0.78 | 0.13 | 6.0× |
-| `pl.col("price").var()` | 3,369 | 61 | 98% | 0.77 | 0.13 | 6.1× |
-| `pl.col("price").quantile(0.9)` | 3,374 | 203 | 94% | 0.77 | 0.23 | 3.4× |
-| `pl.col("price").skew()` | 3,376 | 61 | 98% | 0.82 | 0.13 | 6.3× |
-| `pl.col("price").kurtosis()` | 3,373 | 61 | 98% | 0.86 | 0.14 | 6.3× |
-| `pl.col("price").product()` | 3,516 | 223 | 94% | 0.95 | 0.25 | 3.7× |
-| `pl.col("price").count()` | 3,377 | 59 | 98% | 0.70 | 0.13 | 5.4× |
-| `pl.col("price").null_count()` | 3,380 | 62 | 98% | 0.70 | 0.12 | 6.0× |
-| `pl.col("price").has_nulls()` | 3,375 | 59 | 98% | 0.69 | 0.13 | 5.3× |
-| `pl.col("price").n_unique()` | 3,374 | 440 | 87% | 0.92 | 0.36 | 2.5× |
-| `pl.col("price").approx_n_unique()` | 3,523 | 216 | 94% | 0.97 | 0.25 | 3.9× |
-| `pl.col("price").first()` | 3,374 | 61 | 98% | 0.50 | 0.13 | 3.9× |
-| `pl.col("price").last()` | 1,875 | 60 | 97% | 0.50 | 0.14 | 3.6× |
-| `pl.col("price").arg_min()` | 3,373 | 209 | 94% | 0.76 | 0.24 | 3.2× |
-| `pl.col("price").arg_max()` | 3,374 | 202 | 94% | 0.76 | 0.23 | 3.3× |
-| `pl.col("price").min_by("id")` | 3,373 | 149 | 96% | 0.74 | 0.19 | 3.9× |
-| `pl.col("price").max_by("id")` | 3,371 | 160 | 95% | 0.75 | 0.21 | 3.5× |
-| `pl.col("price").sort_by("ts").last()` | 3,378 | 76 | 98% | 0.74 | 0.19 | 3.9× |
-| `pl.col("price").top_k(3)` | 3,513 | 221 | 94% | 1.03 | 0.26 | 4.0× |
-| `pl.col("price").bottom_k(3)` | 3,517 | 219 | 94% | 0.98 | 0.24 | 4.1× |
-| `pl.col("price").head(3)` | 3,376 | 206 | 94% | 0.72 | 0.22 | 3.3× |
-| `pl.col("price").tail(3)` | 3,371 | 205 | 94% | 0.69 | 0.20 | 3.4× |
-| `pl.col("price").implode()` | 3,658 | 529 | 86% | 1.01 | 1.06 | 0.9× |
-| `pl.col("price").sort()` | 3,702 | 476 | 87% | 1.37 | 0.91 | 1.5× |
-| `pl.col("price").cum_sum()` | 3,957 | 698 | 82% | 1.14 | 1.02 | 1.1× |
-| `pl.col("price").rank()` | 3,906 | 513 | 87% | 1.52 | 1.40 | 1.1× |
-| `pl.col("price").filter(pl.col("qty") > 50).sum()` | 1,883 | 91 | 95% | 0.53 | 0.16 | 3.3× |
-| `(pl.col("price") * pl.col("qty")).sum()` | 1,900 | 63 | 97% | 0.55 | 0.14 | 3.9× |
-| `(pl.col("qty") > 98).any()` | 3,381 | 59 | 98% | 0.71 | 0.09 | 8.1× |
-| `(pl.col("qty") > 1).all()` | 3,376 | 57 | 98% | 0.70 | 0.08 | 9.0× |
-| `pl.col("qty").mode().min()` | 3,437 | 174 | 95% | 0.90 | 0.17 | 5.4× |
-| `pl.col("qty").entropy()` | 3,440 | 64 | 98% | 0.89 | 0.13 | 6.8× |
-| `pl.col("qty").bitwise_and()` | 3,373 | 58 | 98% | 0.75 | 0.09 | 8.4× |
-| `pl.col("qty").bitwise_or()` | 3,372 | 56 | 98% | 0.72 | 0.09 | 8.1× |
-| `pl.col("qty").bitwise_xor()` | 3,374 | 59 | 98% | 0.71 | 0.09 | 7.8× |
-| `pl.corr("price", "qty")` | 3,794 | 277 | 93% | 1.30 | 0.31 | 4.2× |
-| `pl.cov("price", "qty")` | 3,793 | 279 | 93% | 1.30 | 0.32 | 4.0× |
-| `pl.col("category").n_unique()` | 3,379 | 533 | 84% | 0.77 | 0.25 | 3.1× |
-| `pl.col("category").max()` | 3,377 | 68 | 98% | 0.53 | 0.11 | 5.0× |
-| `pl.col("category").first()` | 1,878 | 62 | 97% | 0.50 | 0.09 | 5.8× |
-| `pl.len()` | 1,879 | 42 | 98% | 0.51 | 0.08 | 6.7× |
+| `pl.col("price").sum()` | 3,356 | 64 | 98% | 1.11 | 0.17 | 6.5× |
+| `pl.col("price").mean()` | 3,350 | 61 | 98% | 0.74 | 0.18 | 4.2× |
+| `pl.col("price").median()` | 3,355 | 237 | 93% | 1.09 | 0.31 | 3.6× |
+| `pl.col("price").min()` | 3,355 | 65 | 98% | 1.02 | 0.18 | 5.7× |
+| `pl.col("price").max()` | 3,352 | 61 | 98% | 0.72 | 0.19 | 3.7× |
+| `pl.col("price").std()` | 3,357 | 62 | 98% | 1.04 | 0.17 | 6.2× |
+| `pl.col("price").var()` | 3,357 | 58 | 98% | 1.03 | 0.17 | 6.0× |
+| `pl.col("price").quantile(0.9)` | 3,359 | 247 | 93% | 1.04 | 0.30 | 3.4× |
+| `pl.col("price").skew()` | 3,361 | 65 | 98% | 1.04 | 0.19 | 5.4× |
+| `pl.col("price").kurtosis()` | 3,358 | 61 | 98% | 1.13 | 0.16 | 6.9× |
+| `pl.col("price").product()` | 3,499 | 255 | 93% | 1.19 | 0.30 | 4.0× |
+| `pl.col("price").count()` | 3,365 | 60 | 98% | 0.94 | 0.15 | 6.1× |
+| `pl.col("price").null_count()` | 3,363 | 60 | 98% | 0.93 | 0.16 | 5.8× |
+| `pl.col("price").has_nulls()` | 3,369 | 60 | 98% | 0.89 | 0.15 | 5.7× |
+| `pl.col("price").n_unique()` | 3,364 | 435 | 87% | 1.18 | 0.39 | 3.0× |
+| `pl.col("price").approx_n_unique()` | 3,499 | 249 | 93% | 1.15 | 0.30 | 3.9× |
+| `pl.col("price").first()` | 1,874 | 61 | 97% | 0.66 | 0.18 | 3.7× |
+| `pl.col("price").last()` | 3,363 | 59 | 98% | 0.88 | 0.16 | 5.4× |
+| `pl.col("price").arg_min()` | 3,365 | 238 | 93% | 0.99 | 0.27 | 3.6× |
+| `pl.col("price").arg_max()` | 3,363 | 245 | 93% | 1.00 | 0.27 | 3.7× |
+| `pl.col("price").min_by("id")` | 3,359 | 143 | 96% | 0.94 | 0.24 | 3.9× |
+| `pl.col("price").max_by("id")` | 3,362 | 153 | 95% | 0.93 | 0.26 | 3.5× |
+| `pl.col("price").sort_by("ts").last()` | 3,360 | 79 | 98% | 0.95 | 0.26 | 3.6× |
+| `pl.col("price").top_k(3)` | 3,503 | 265 | 92% | 1.27 | 0.30 | 4.3× |
+| `pl.col("price").bottom_k(3)` | 3,499 | 264 | 92% | 1.21 | 0.30 | 4.0× |
+| `pl.col("price").head(3)` | 3,361 | 57 | 98% | 0.94 | 0.16 | 5.9× |
+| `pl.col("price").tail(3)` | 3,356 | 54 | 98% | 0.98 | 0.16 | 6.2× |
+| `pl.col("price").implode()` | 3,635 | 380 | 90% | 1.24 | 0.41 | 3.1× |
+| `pl.col("price").sort()` | 3,672 | 390 | 89% | 1.60 | 0.62 | 2.6× |
+| `pl.col("price").cum_sum()` | 3,922 | 460 | 88% | 1.43 | 0.48 | 3.0× |
+| `pl.col("price").rank()` | 3,881 | 471 | 88% | 1.98 | 0.69 | 2.9× |
+| `pl.col("price").filter(pl.col("qty") > 50).sum()` | 3,387 | 80 | 98% | 0.72 | 0.20 | 3.6× |
+| `(pl.col("price") * pl.col("qty")).sum()` | 1,900 | 70 | 96% | 0.73 | 0.19 | 3.8× |
+| `(pl.col("qty") > 98).any()` | 3,367 | 55 | 98% | 0.87 | 0.11 | 7.8× |
+| `(pl.col("qty") > 1).all()` | 3,370 | 53 | 98% | 0.91 | 0.12 | 7.8× |
+| `pl.col("qty").mode().min()` | 3,421 | 210 | 94% | 1.15 | 0.22 | 5.1× |
+| `pl.col("qty").entropy()` | 3,428 | 64 | 98% | 1.09 | 0.18 | 6.2× |
+| `pl.col("qty").bitwise_and()` | 3,368 | 58 | 98% | 0.95 | 0.11 | 8.7× |
+| `pl.col("qty").bitwise_or()` | 3,359 | 57 | 98% | 0.98 | 0.11 | 9.2× |
+| `pl.col("qty").bitwise_xor()` | 3,360 | 58 | 98% | 0.98 | 0.12 | 8.1× |
+| `pl.corr("price", "qty")` | 3,783 | 304 | 92% | 1.51 | 0.36 | 4.2× |
+| `pl.cov("price", "qty")` | 3,779 | 311 | 92% | 1.53 | 0.37 | 4.2× |
+| `pl.col("category").n_unique()` | 3,368 | 536 | 84% | 1.02 | 0.30 | 3.4× |
+| `pl.col("category").max()` | 1,877 | 69 | 96% | 0.72 | 0.12 | 5.9× |
+| `pl.col("category").first()` | 3,360 | 65 | 98% | 0.72 | 0.12 | 5.8× |
+| `pl.len()` | 1,874 | 44 | 98% | 0.66 | 0.09 | 7.2× |
 
 </details>
 
@@ -527,52 +523,52 @@ All results:
 
 | Operation | Polars MB | Peregrine MB | Saved | Polars s | Peregrine s | Speed |
 |---|--:|--:|--:|--:|--:|--:|
-| `pl.col("price").sum()` | 3,848 | 297 | 92% | 1.41 | 0.52 | 2.7× |
-| `pl.col("price").mean()` | 3,804 | 268 | 93% | 1.42 | 0.54 | 2.6× |
-| `pl.col("price").median()` | 3,847 | 276 | 93% | 1.54 | 0.62 | 2.5× |
-| `pl.col("price").min()` | 3,840 | 277 | 93% | 1.43 | 0.54 | 2.7× |
-| `pl.col("price").max()` | 3,844 | 277 | 93% | 1.44 | 0.54 | 2.7× |
-| `pl.col("price").std()` | 3,847 | 277 | 93% | 1.43 | 0.55 | 2.6× |
-| `pl.col("price").var()` | 3,845 | 278 | 93% | 1.46 | 0.58 | 2.5× |
-| `pl.col("price").quantile(0.9)` | 3,853 | 272 | 93% | 1.55 | 0.62 | 2.5× |
-| `pl.col("price").skew()` | 3,844 | 292 | 92% | 1.74 | 0.65 | 2.7× |
-| `pl.col("price").kurtosis()` | 3,846 | 285 | 93% | 1.56 | 0.62 | 2.5× |
-| `pl.col("price").product()` | 5,440 | 397 | 93% | 3.78 | 1.39 | 2.7× |
-| `pl.col("price").count()` | 3,838 | 274 | 93% | 1.50 | 0.52 | 2.9× |
-| `pl.col("price").null_count()` | 3,830 | 271 | 93% | 1.52 | 0.51 | 3.0× |
-| `pl.col("price").has_nulls()` | 3,842 | 266 | 93% | 1.42 | 0.49 | 2.9× |
-| `pl.col("price").n_unique()` | 3,850 | 282 | 93% | 1.74 | 0.59 | 3.0× |
-| `pl.col("price").approx_n_unique()` | 5,415 | 308 | 94% | 42.75 | 40.74 | 1.0× |
-| `pl.col("price").first()` | 3,869 | 278 | 93% | 1.42 | 0.49 | 2.9× |
-| `pl.col("price").last()` | 3,850 | 273 | 93% | 1.36 | 0.49 | 2.8× |
-| `pl.col("price").arg_min()` | 3,860 | 267 | 93% | 1.36 | 0.50 | 2.7× |
-| `pl.col("price").arg_max()` | 3,843 | 267 | 93% | 1.35 | 0.51 | 2.6× |
-| `pl.col("price").min_by("id")` | 3,850 | 384 | 90% | 1.51 | 0.72 | 2.1× |
-| `pl.col("price").max_by("id")` | 3,855 | 390 | 90% | 1.55 | 0.72 | 2.2× |
-| `pl.col("price").sort_by("ts").last()` | 3,796 | 362 | 90% | 1.49 | 0.70 | 2.1× |
-| `pl.col("price").top_k(3)` | 3,872 | 383 | 90% | 6.33 | 2.22 | 2.9× |
-| `pl.col("price").bottom_k(3)` | 3,847 | 374 | 90% | 6.33 | 2.20 | 2.9× |
-| `pl.col("price").head(3)` | 3,852 | 362 | 91% | 1.81 | 0.80 | 2.3× |
-| `pl.col("price").tail(3)` | 3,847 | 355 | 91% | 1.81 | 0.76 | 2.4× |
-| `pl.col("price").implode()` | 3,869 | 350 | 91% | 1.80 | 0.82 | 2.2× |
-| `pl.col("price").sort()` | 3,878 | 360 | 91% | 2.51 | 1.44 | 1.7× |
-| `pl.col("price").cum_sum()` | 5,788 | 387 | 93% | 3.68 | 1.46 | 2.5× |
-| `pl.col("price").rank()` | 5,741 | 365 | 94% | 4.64 | 2.47 | 1.9× |
-| `pl.col("price").filter(pl.col("qty") > 50).sum()` | 3,852 | 311 | 92% | 1.43 | 0.66 | 2.2× |
-| `(pl.col("price") * pl.col("qty")).sum()` | 4,103 | 312 | 92% | 1.40 | 0.56 | 2.5× |
-| `(pl.col("qty") > 98).any()` | 3,851 | 250 | 94% | 1.37 | 0.38 | 3.6× |
-| `(pl.col("qty") > 1).all()` | 3,848 | 238 | 94% | 1.40 | 0.42 | 3.4× |
-| `pl.col("qty").mode().min()` | 5,459 | 249 | 95% | 4.48 | 1.52 | 2.9× |
-| `pl.col("qty").entropy()` | 5,365 | 375 | 93% | 3.32 | 1.56 | 2.1× |
-| `pl.col("qty").bitwise_and()` | 3,847 | 247 | 94% | 1.95 | 0.64 | 3.1× |
-| `pl.col("qty").bitwise_or()` | 3,849 | 256 | 93% | 1.87 | 0.64 | 2.9× |
-| `pl.col("qty").bitwise_xor()` | 3,844 | 250 | 93% | 1.83 | 0.65 | 2.8× |
-| `pl.corr("price", "qty")` | 4,035 | 340 | 92% | 5.07 | 1.42 | 3.6× |
-| `pl.cov("price", "qty")` | 4,013 | 341 | 92% | 5.11 | 1.42 | 3.6× |
-| `pl.col("category").n_unique()` | 3,794 | 321 | 92% | 1.63 | 0.72 | 2.3× |
-| `pl.col("category").max()` | 3,850 | 346 | 91% | 1.53 | 0.74 | 2.1× |
-| `pl.col("category").first()` | 3,861 | 314 | 92% | 1.40 | 0.61 | 2.3× |
-| `pl.len()` | 3,908 | 204 | 95% | 1.39 | 0.34 | 4.1× |
+| `pl.col("price").sum()` | 3,821 | 295 | 92% | 1.74 | 0.66 | 2.6× |
+| `pl.col("price").mean()` | 3,764 | 287 | 92% | 1.75 | 0.61 | 2.9× |
+| `pl.col("price").median()` | 3,769 | 279 | 93% | 1.87 | 0.72 | 2.6× |
+| `pl.col("price").min()` | 3,822 | 280 | 93% | 1.70 | 0.65 | 2.6× |
+| `pl.col("price").max()` | 3,814 | 283 | 93% | 1.69 | 0.64 | 2.7× |
+| `pl.col("price").std()` | 3,762 | 300 | 92% | 1.75 | 0.68 | 2.6× |
+| `pl.col("price").var()` | 3,823 | 290 | 92% | 1.66 | 0.65 | 2.5× |
+| `pl.col("price").quantile(0.9)` | 3,734 | 289 | 92% | 2.08 | 0.73 | 2.9× |
+| `pl.col("price").skew()` | 3,835 | 300 | 92% | 1.86 | 0.70 | 2.7× |
+| `pl.col("price").kurtosis()` | 3,771 | 300 | 92% | 1.75 | 0.68 | 2.6× |
+| `pl.col("price").product()` | 5,433 | 361 | 93% | 4.57 | 1.90 | 2.4× |
+| `pl.col("price").count()` | 3,826 | 282 | 93% | 1.69 | 0.56 | 3.0× |
+| `pl.col("price").null_count()` | 3,832 | 277 | 93% | 1.56 | 0.54 | 2.9× |
+| `pl.col("price").has_nulls()` | 3,787 | 277 | 93% | 1.60 | 0.56 | 2.9× |
+| `pl.col("price").n_unique()` | 3,780 | 281 | 93% | 1.97 | 0.70 | 2.8× |
+| `pl.col("price").approx_n_unique()` | 5,414 | 319 | 94% | 57.33 | 55.27 | 1.0× |
+| `pl.col("price").first()` | 3,790 | 318 | 92% | 1.61 | 0.58 | 2.8× |
+| `pl.col("price").last()` | 3,780 | 300 | 92% | 1.55 | 0.61 | 2.5× |
+| `pl.col("price").arg_min()` | 3,834 | 287 | 93% | 1.56 | 0.59 | 2.6× |
+| `pl.col("price").arg_max()` | 3,852 | 278 | 93% | 1.56 | 0.58 | 2.7× |
+| `pl.col("price").min_by("id")` | 3,840 | 376 | 90% | 1.74 | 0.75 | 2.3× |
+| `pl.col("price").max_by("id")` | 3,836 | 377 | 90% | 1.75 | 0.76 | 2.3× |
+| `pl.col("price").sort_by("ts").last()` | 3,792 | 381 | 90% | 1.76 | 0.79 | 2.2× |
+| `pl.col("price").top_k(3)` | 3,821 | 363 | 91% | 8.82 | 2.74 | 3.2× |
+| `pl.col("price").bottom_k(3)` | 3,825 | 370 | 90% | 8.60 | 2.80 | 3.1× |
+| `pl.col("price").head(3)` | 3,818 | 374 | 90% | 2.30 | 0.77 | 3.0× |
+| `pl.col("price").tail(3)` | 3,801 | 375 | 90% | 2.67 | 1.02 | 2.6× |
+| `pl.col("price").implode()` | 3,843 | 347 | 91% | 2.02 | 0.71 | 2.8× |
+| `pl.col("price").sort()` | 3,878 | 368 | 91% | 2.88 | 1.65 | 1.7× |
+| `pl.col("price").cum_sum()` | 5,793 | 427 | 93% | 4.38 | 1.80 | 2.4× |
+| `pl.col("price").rank()` | 5,737 | 347 | 94% | 6.07 | 3.41 | 1.8× |
+| `pl.col("price").filter(pl.col("qty") > 50).sum()` | 3,846 | 323 | 92% | 1.77 | 0.82 | 2.2× |
+| `(pl.col("price") * pl.col("qty")).sum()` | 4,000 | 319 | 92% | 1.80 | 0.74 | 2.4× |
+| `(pl.col("qty") > 98).any()` | 3,779 | 263 | 93% | 1.65 | 0.47 | 3.5× |
+| `(pl.col("qty") > 1).all()` | 3,787 | 270 | 93% | 1.59 | 0.49 | 3.3× |
+| `pl.col("qty").mode().min()` | 5,459 | 271 | 95% | 5.80 | 2.11 | 2.7× |
+| `pl.col("qty").entropy()` | 5,361 | 359 | 93% | 4.51 | 2.34 | 1.9× |
+| `pl.col("qty").bitwise_and()` | 3,823 | 260 | 93% | 2.24 | 0.78 | 2.9× |
+| `pl.col("qty").bitwise_or()` | 3,822 | 263 | 93% | 2.21 | 0.81 | 2.7× |
+| `pl.col("qty").bitwise_xor()` | 3,777 | 258 | 93% | 2.31 | 0.82 | 2.8× |
+| `pl.corr("price", "qty")` | 3,997 | 320 | 92% | 6.67 | 1.99 | 3.3× |
+| `pl.cov("price", "qty")` | 3,996 | 339 | 92% | 6.60 | 1.96 | 3.4× |
+| `pl.col("category").n_unique()` | 3,785 | 354 | 91% | 1.73 | 0.71 | 2.4× |
+| `pl.col("category").max()` | 3,844 | 354 | 91% | 1.71 | 0.73 | 2.3× |
+| `pl.col("category").first()` | 3,870 | 373 | 90% | 1.52 | 0.63 | 2.4× |
+| `pl.len()` | 3,777 | 238 | 94% | 1.61 | 0.40 | 4.0× |
 
 </details>
 
@@ -877,55 +873,55 @@ All results:
 
 | Operation | Polars MB | Peregrine MB | Saved | Polars s | Peregrine s | Speed |
 |---|--:|--:|--:|--:|--:|--:|
-| `pl.col("words").str.contains("ab.c")` | 2,187 | 108 | 95% | 0.58 | 0.17 | 3.4× |
-| `pl.col("words").str.contains("lemon", literal=True)` | 2,187 | 107 | 95% | 0.54 | 0.16 | 3.5× |
-| `pl.col("words").str.contains_any(["lemon", "olive"])` | 2,185 | 121 | 94% | 0.57 | 0.19 | 3.1× |
-| `pl.col("words").str.starts_with("lemon")` | 2,185 | 117 | 95% | 0.54 | 0.12 | 4.5× |
-| `pl.col("words").str.ends_with("lemon")` | 2,186 | 106 | 95% | 0.53 | 0.13 | 4.1× |
-| `pl.col("words").str.find("lemon")` | 2,227 | 157 | 93% | 0.57 | 0.18 | 3.1× |
-| `pl.col("words").str.find_many(["lemon", "olive"])` | 2,273 | 200 | 91% | 0.63 | 0.30 | 2.1× |
-| `pl.col("words").str.count_matches("[aeiou]")` | 2,217 | 133 | 94% | 1.05 | 0.62 | 1.7× |
-| `pl.col("words").str.extract("([a-z]+)$")` | 2,341 | 227 | 90% | 0.68 | 0.32 | 2.1× |
-| `pl.col("words").str.extract_all("[a-z]+")` | 3,022 | 530 | 82% | 1.24 | 1.51 | **0.8×** |
-| `pl.col("words").str.extract_groups("([a-z]+) ([a-z]+)")` | 2,492 | 312 | 87% | 0.79 | 0.67 | 1.2× |
-| `pl.col("words").str.extract_many(["lemon", "olive"])` | 2,294 | 202 | 91% | 0.61 | 0.27 | 2.3× |
-| `pl.col("words").str.replace("lemon", "lime")` | 2,542 | 243 | 90% | 0.69 | 0.24 | 2.8× |
-| `pl.col("words").str.replace_all("[aeiou]", "_")` | 2,524 | 281 | 89% | 1.26 | 0.92 | 1.4× |
-| `pl.col("words").str.replace_many({"lemon": "lime", "olive": "oil"})` | 2,536 | 357 | 86% | 0.71 | 0.55 | 1.3× |
-| `pl.col("words").str.split(" ")` | 3,031 | 519 | 83% | 0.89 | 1.19 | **0.8×** |
-| `pl.col("words").str.split_exact(" ", 2)` | 2,673 | 368 | 86% | 0.81 | 0.79 | 1.0× |
-| `pl.col("words").str.splitn(" ", 2)` | 2,675 | 455 | 83% | 0.72 | 1.17 | **0.6×** |
-| `pl.col("code").str.join(",")` | 2,885 | 483 | 83% | 0.74 | 0.34 | 2.2× |
-| `pl.col("words").str.head(5)` | 2,343 | 222 | 91% | 0.61 | 0.17 | 3.6× |
-| `pl.col("words").str.tail(5)` | 2,342 | 139 | 94% | 0.60 | 0.17 | 3.5× |
-| `pl.col("words").str.slice(3, 10)` | 2,339 | 163 | 93% | 0.60 | 0.18 | 3.3× |
-| `pl.col("words").str.len_bytes()` | 2,226 | 123 | 94% | 0.52 | 0.11 | 4.7× |
-| `pl.col("words").str.len_chars()` | 2,227 | 129 | 94% | 0.53 | 0.13 | 4.0× |
-| `pl.col("words").str.to_lowercase()` | 2,540 | 207 | 92% | 0.66 | 0.27 | 2.4× |
-| `pl.col("words").str.to_uppercase()` | 2,544 | 244 | 90% | 0.66 | 0.27 | 2.4× |
-| `pl.col("words").str.to_titlecase()` | 2,539 | 405 | 84% | 0.75 | 0.92 | **0.8×** |
-| `pl.col("words").str.reverse()` | 2,518 | 383 | 85% | 1.36 | 1.20 | 1.1× |
-| `pl.col("words").str.normalize()` | 2,526 | 380 | 85% | 1.26 | 1.10 | 1.1× |
-| `pl.col("json").str.escape_regex()` | 2,583 | 381 | 85% | 0.72 | 0.60 | 1.2× |
-| `pl.col("code").str.pad_start(20)` | 2,537 | 303 | 88% | 0.65 | 0.43 | 1.5× |
-| `pl.col("code").str.pad_end(20)` | 2,539 | 289 | 89% | 0.63 | 0.42 | 1.5× |
-| `pl.col("number").str.zfill(10)` | 2,341 | 165 | 93% | 0.63 | 0.31 | 2.0× |
-| `pl.col("words").str.strip_chars("aeiou")` | 2,538 | 242 | 90% | 0.65 | 0.22 | 2.9× |
-| `pl.col("words").str.strip_chars_start("aeiou")` | 2,532 | 241 | 90% | 0.64 | 0.21 | 3.0× |
-| `pl.col("words").str.strip_chars_end("aeiou")` | 2,549 | 257 | 90% | 0.63 | 0.21 | 3.1× |
-| `pl.col("words").str.strip_prefix("lemon ")` | 2,539 | 258 | 90% | 0.61 | 0.20 | 3.1× |
-| `pl.col("words").str.strip_suffix(" lemon")` | 2,542 | 259 | 90% | 0.63 | 0.20 | 3.2× |
-| `pl.col("words").str.encode("base64")` | 2,623 | 405 | 85% | 0.69 | 0.69 | 1.0× |
-| `pl.col("hex").str.decode("hex")` | 2,337 | 208 | 91% | 0.88 | 0.35 | 2.5× |
-| `pl.col("number").str.to_integer()` | 2,261 | 134 | 94% | 0.58 | 0.15 | 3.9× |
-| `pl.col("amount").str.to_decimal(scale=2)` | 2,341 | 164 | 93% | 0.60 | 0.20 | 3.0× |
-| `pl.col("day").str.to_date()` | 2,200 | 69 | 97% | 1.48 | 0.35 | 4.3× |
-| `pl.col("stamp").str.to_datetime()` | 2,228 | 194 | 91% | 2.58 | 0.71 | 3.6× |
-| `pl.col("clock").str.to_time()` | 2,235 | 154 | 93% | 1.54 | 0.40 | 3.9× |
-| `pl.col("day").str.strptime(pl.Date, "%Y-%m-%d")` | 2,223 | 67 | 97% | 0.56 | 0.07 | 7.9× |
-| `pl.col("json").str.json_decode(pl.Struct({"a": pl.Int64, "b": pl.String}))` | 2,642 | 407 | 85% | 1.16 | 1.17 | 1.0× |
-| `pl.col("json").str.json_path_match("$.b")` | 2,318 | 215 | 91% | 1.33 | 1.05 | 1.3× |
-| `pl.col("point").str.from_code_point()` | 2,344 | 205 | 91% | 0.76 | 0.27 | 2.8× |
+| `pl.col("words").str.contains("ab.c")` | 2,180 | 126 | 94% | 0.80 | 0.24 | 3.3× |
+| `pl.col("words").str.contains("lemon", literal=True)` | 2,185 | 105 | 95% | 0.79 | 0.23 | 3.5× |
+| `pl.col("words").str.contains_any(["lemon", "olive"])` | 2,183 | 126 | 94% | 0.81 | 0.26 | 3.1× |
+| `pl.col("words").str.starts_with("lemon")` | 2,184 | 118 | 95% | 0.70 | 0.16 | 4.4× |
+| `pl.col("words").str.ends_with("lemon")` | 2,184 | 111 | 95% | 0.69 | 0.16 | 4.2× |
+| `pl.col("words").str.find("lemon")` | 2,223 | 123 | 94% | 0.76 | 0.26 | 3.0× |
+| `pl.col("words").str.find_many(["lemon", "olive"])` | 2,270 | 178 | 92% | 0.83 | 0.34 | 2.4× |
+| `pl.col("words").str.count_matches("[aeiou]")` | 2,204 | 123 | 94% | 1.36 | 0.84 | 1.6× |
+| `pl.col("words").str.extract("([a-z]+)$")` | 2,337 | 234 | 90% | 0.89 | 0.43 | 2.1× |
+| `pl.col("words").str.extract_all("[a-z]+")` | 3,005 | 496 | 83% | 1.68 | 1.41 | 1.2× |
+| `pl.col("words").str.extract_groups("([a-z]+) ([a-z]+)")` | 2,484 | 297 | 88% | 1.11 | 0.76 | 1.5× |
+| `pl.col("words").str.extract_many(["lemon", "olive"])` | 2,290 | 174 | 92% | 0.87 | 0.35 | 2.5× |
+| `pl.col("words").str.replace("lemon", "lime")` | 2,537 | 193 | 92% | 0.94 | 0.35 | 2.7× |
+| `pl.col("words").str.replace_all("[aeiou]", "_")` | 2,510 | 270 | 89% | 1.80 | 1.39 | 1.3× |
+| `pl.col("words").str.replace_many({"lemon": "lime", "olive": "oil"})` | 2,534 | 342 | 86% | 0.92 | 0.76 | 1.2× |
+| `pl.col("words").str.split(" ")` | 3,030 | 483 | 84% | 1.23 | 1.01 | 1.2× |
+| `pl.col("words").str.split_exact(" ", 2)` | 2,665 | 345 | 87% | 1.13 | 0.72 | 1.6× |
+| `pl.col("words").str.splitn(" ", 2)` | 2,670 | 398 | 85% | 1.03 | 0.82 | 1.2× |
+| `pl.col("code").str.join(",")` | 2,879 | 521 | 82% | 1.02 | 0.49 | 2.1× |
+| `pl.col("words").str.head(5)` | 2,338 | 224 | 90% | 0.74 | 0.22 | 3.4× |
+| `pl.col("words").str.tail(5)` | 2,339 | 218 | 91% | 0.77 | 0.21 | 3.8× |
+| `pl.col("words").str.slice(3, 10)` | 2,341 | 159 | 93% | 0.75 | 0.22 | 3.5× |
+| `pl.col("words").str.len_bytes()` | 2,220 | 118 | 95% | 0.71 | 0.15 | 4.7× |
+| `pl.col("words").str.len_chars()` | 2,221 | 128 | 94% | 0.72 | 0.14 | 5.0× |
+| `pl.col("words").str.to_lowercase()` | 2,538 | 224 | 91% | 0.88 | 0.40 | 2.2× |
+| `pl.col("words").str.to_uppercase()` | 2,536 | 172 | 93% | 0.86 | 0.36 | 2.4× |
+| `pl.col("words").str.to_titlecase()` | 2,534 | 371 | 85% | 1.03 | 1.21 | **0.9×** |
+| `pl.col("words").str.reverse()` | 2,509 | 389 | 84% | 1.84 | 1.77 | 1.0× |
+| `pl.col("words").str.normalize()` | 2,510 | 367 | 85% | 1.75 | 1.79 | 1.0× |
+| `pl.col("json").str.escape_regex()` | 2,583 | 363 | 86% | 0.97 | 0.76 | 1.3× |
+| `pl.col("code").str.pad_start(20)` | 2,532 | 291 | 89% | 0.85 | 0.57 | 1.5× |
+| `pl.col("code").str.pad_end(20)` | 2,532 | 268 | 89% | 0.85 | 0.57 | 1.5× |
+| `pl.col("number").str.zfill(10)` | 2,336 | 164 | 93% | 0.84 | 0.36 | 2.4× |
+| `pl.col("words").str.strip_chars("aeiou")` | 2,532 | 212 | 92% | 0.87 | 0.29 | 3.0× |
+| `pl.col("words").str.strip_chars_start("aeiou")` | 2,531 | 244 | 90% | 0.82 | 0.28 | 3.0× |
+| `pl.col("words").str.strip_chars_end("aeiou")` | 2,535 | 249 | 90% | 0.80 | 0.28 | 2.9× |
+| `pl.col("words").str.strip_prefix("lemon ")` | 2,535 | 260 | 90% | 0.79 | 0.24 | 3.3× |
+| `pl.col("words").str.strip_suffix(" lemon")` | 2,539 | 266 | 90% | 0.83 | 0.25 | 3.3× |
+| `pl.col("words").str.encode("base64")` | 2,618 | 391 | 85% | 0.94 | 0.91 | 1.0× |
+| `pl.col("hex").str.decode("hex")` | 2,326 | 210 | 91% | 1.18 | 0.46 | 2.6× |
+| `pl.col("number").str.to_integer()` | 2,260 | 123 | 95% | 0.73 | 0.19 | 3.7× |
+| `pl.col("amount").str.to_decimal(scale=2)` | 2,339 | 155 | 93% | 0.83 | 0.28 | 2.9× |
+| `pl.col("day").str.to_date()` | 2,193 | 77 | 97% | 2.02 | 0.67 | 3.0× |
+| `pl.col("stamp").str.to_datetime()` | 2,227 | 187 | 92% | 3.49 | 0.98 | 3.6× |
+| `pl.col("clock").str.to_time()` | 2,232 | 155 | 93% | 2.09 | 0.52 | 4.0× |
+| `pl.col("day").str.strptime(pl.Date, "%Y-%m-%d")` | 2,223 | 70 | 97% | 0.70 | 0.09 | 7.4× |
+| `pl.col("json").str.json_decode(pl.Struct({"a": pl.Int64, "b": pl.String}))` | 2,628 | 373 | 86% | 1.40 | 1.22 | 1.2× |
+| `pl.col("json").str.json_path_match("$.b")` | 2,312 | 263 | 89% | 1.93 | 1.61 | 1.2× |
+| `pl.col("point").str.from_code_point()` | 2,337 | 198 | 92% | 1.03 | 0.34 | 3.0× |
 
 </details>
 
@@ -989,50 +985,50 @@ All results:
 
 | Operation | Polars MB | Peregrine MB | Saved | Polars s | Peregrine s | Speed |
 |---|--:|--:|--:|--:|--:|--:|
-| `pl.col("numbers").list.len()` | 2,468 | 133 | 95% | 0.83 | 0.17 | 4.8× |
-| `pl.col("numbers").list.sum()` | 2,499 | 173 | 93% | 0.85 | 0.20 | 4.2× |
-| `pl.col("numbers").list.mean()` | 2,500 | 214 | 91% | 0.85 | 0.21 | 4.0× |
-| `pl.col("numbers").list.median()` | 2,485 | 224 | 91% | 1.11 | 0.71 | 1.6× |
-| `pl.col("numbers").list.min()` | 2,494 | 167 | 93% | 0.86 | 0.22 | 3.9× |
-| `pl.col("numbers").list.max()` | 2,498 | 158 | 94% | 0.86 | 0.23 | 3.8× |
-| `pl.col("numbers").list.std()` | 2,495 | 272 | 89% | 1.05 | 0.65 | 1.6× |
-| `pl.col("numbers").list.var()` | 2,497 | 267 | 89% | 1.09 | 0.76 | 1.4× |
-| `pl.col("numbers").list.arg_min()` | 2,454 | 198 | 92% | 1.01 | 0.57 | 1.8× |
-| `pl.col("numbers").list.arg_max()` | 2,464 | 205 | 92% | 1.06 | 0.69 | 1.5× |
-| `pl.col("numbers").list.n_unique()` | 2,477 | 153 | 94% | 0.92 | 0.27 | 3.4× |
-| `pl.col("flags").list.any()` | 2,432 | 54 | 98% | 0.81 | 0.10 | 7.7× |
-| `pl.col("flags").list.all()` | 2,431 | 47 | 98% | 0.80 | 0.09 | 9.1× |
-| `pl.col("numbers").list.first()` | 2,499 | 156 | 94% | 0.83 | 0.18 | 4.6× |
-| `pl.col("numbers").list.last()` | 2,512 | 162 | 94% | 0.82 | 0.19 | 4.3× |
-| `pl.col("numbers").list.get(0)` | 2,507 | 155 | 94% | 0.84 | 0.20 | 4.3× |
-| `pl.col("numbers").list.head(1).list.item()` | 2,535 | 138 | 95% | 0.88 | 0.23 | 3.9× |
-| `pl.col("numbers").list.head(2)` | 2,656 | 263 | 90% | 0.91 | 0.49 | 1.9× |
-| `pl.col("numbers").list.tail(2)` | 2,651 | 267 | 90% | 0.90 | 0.48 | 1.9× |
-| `pl.col("numbers").list.slice(1, 2)` | 2,632 | 247 | 91% | 0.90 | 0.47 | 1.9× |
-| `pl.col("numbers").list.gather([0, -1])` | 2,672 | 267 | 90% | 0.90 | 0.50 | 1.8× |
-| `pl.col("numbers").list.gather_every(2)` | 2,740 | 329 | 88% | 2.01 | 1.97 | 1.0× |
-| `pl.col("numbers").list.sample(1, seed=1)` | 2,655 | 301 | 89% | 1.91 | 1.62 | 1.2× |
-| `nested.head(500_000).select(pl.col("numbers").list.sort())` | 2,523 | 197 | 92% | 0.86 | 0.29 | 3.0× |
-| `pl.col("numbers").list.reverse()` | 2,822 | 329 | 88% | 1.09 | 0.77 | 1.4× |
-| `pl.col("numbers").list.unique(maintain_order=True)` | 2,821 | 335 | 88% | 1.18 | 0.86 | 1.4× |
-| `pl.col("numbers").list.shift(1)` | 2,875 | 400 | 86% | 2.51 | 2.50 | 1.0× |
-| `pl.col("numbers").list.diff()` | 2,748 | 303 | 89% | 3.01 | 3.02 | 1.0× |
-| `pl.col("numbers").list.drop_nulls()` | 2,818 | 358 | 87% | 1.50 | 1.31 | 1.1× |
-| `pl.col("numbers").list.contains(5)` | 2,421 | 105 | 96% | 0.87 | 0.18 | 5.0× |
-| `pl.col("numbers").list.count_matches(5)` | 2,459 | 131 | 95% | 0.89 | 0.19 | 4.8× |
-| `pl.col("numbers").list.concat(pl.col("numbers"))` | 3,045 | 442 | 85% | 1.08 | 1.09 | 1.0× |
-| `pl.col("names").list.join(",")` | 2,727 | 337 | 88% | 1.26 | 0.73 | 1.7× |
-| `pl.col("numbers").list.set_union([1, 2, 3])` | 3,002 | 433 | 86% | 1.17 | 1.18 | 1.0× |
-| `pl.col("numbers").list.set_intersection([1, 2, 3])` | 2,507 | 209 | 92% | 1.01 | 0.36 | 2.8× |
-| `pl.col("numbers").list.set_difference([1, 2, 3])` | 2,747 | 327 | 88% | 1.07 | 0.78 | 1.4× |
-| `pl.col("numbers").list.set_symmetric_difference([1, 2, 3])` | 2,996 | 435 | 85% | 1.11 | 1.09 | 1.0× |
-| `pl.col("numbers").list.eval(pl.element() * 2)` | 2,700 | 302 | 89% | 0.86 | 0.61 | 1.4× |
-| `pl.col("numbers").list.agg(pl.element().max())` | 2,507 | 194 | 92% | 1.08 | 0.46 | 2.4× |
-| `pl.col("numbers").list.filter(pl.element() > 50)` | 2,673 | 280 | 90% | 0.98 | 0.59 | 1.7× |
-| `pl.col("numbers").list.explode()` | 2,761 | 217 | 92% | 0.94 | 0.24 | 3.9× |
-| `pl.col("numbers").list.gather([0, 0]).list.to_array(2)` | 2,594 | 227 | 91% | 0.86 | 0.38 | 2.3× |
-| `pl.col("numbers").list.to_struct(["a", "b"])` | 2,589 | 222 | 91% | 0.86 | 0.39 | 2.2× |
-| `pl.col("pairs").list.to_map()` | 2,429 | 381 | 84% | 0.97 | 0.63 | 1.5× |
+| `pl.col("numbers").list.len()` | 2,466 | 120 | 95% | 1.15 | 0.25 | 4.6× |
+| `pl.col("numbers").list.sum()` | 2,500 | 169 | 93% | 1.12 | 0.27 | 4.1× |
+| `pl.col("numbers").list.mean()` | 2,501 | 209 | 92% | 1.17 | 0.29 | 4.0× |
+| `pl.col("numbers").list.median()` | 2,482 | 214 | 91% | 1.49 | 0.90 | 1.7× |
+| `pl.col("numbers").list.min()` | 2,490 | 160 | 94% | 1.31 | 0.31 | 4.3× |
+| `pl.col("numbers").list.max()` | 2,494 | 168 | 93% | 1.16 | 0.28 | 4.1× |
+| `pl.col("numbers").list.std()` | 2,496 | 261 | 90% | 1.38 | 0.90 | 1.5× |
+| `pl.col("numbers").list.var()` | 2,489 | 267 | 89% | 1.40 | 0.73 | 1.9× |
+| `pl.col("numbers").list.arg_min()` | 2,452 | 187 | 92% | 1.34 | 0.66 | 2.0× |
+| `pl.col("numbers").list.arg_max()` | 2,454 | 190 | 92% | 1.35 | 0.67 | 2.0× |
+| `pl.col("numbers").list.n_unique()` | 2,471 | 138 | 94% | 1.22 | 0.35 | 3.5× |
+| `pl.col("flags").list.any()` | 2,437 | 51 | 98% | 1.07 | 0.13 | 8.5× |
+| `pl.col("flags").list.all()` | 2,434 | 49 | 98% | 1.05 | 0.11 | 9.3× |
+| `pl.col("numbers").list.first()` | 2,502 | 157 | 94% | 1.10 | 0.25 | 4.5× |
+| `pl.col("numbers").list.last()` | 2,495 | 145 | 94% | 1.08 | 0.24 | 4.5× |
+| `pl.col("numbers").list.get(0)` | 2,498 | 141 | 94% | 1.08 | 0.25 | 4.4× |
+| `pl.col("numbers").list.head(1).list.item()` | 2,506 | 147 | 94% | 1.13 | 0.27 | 4.2× |
+| `pl.col("numbers").list.head(2)` | 2,654 | 247 | 91% | 1.16 | 0.35 | 3.4× |
+| `pl.col("numbers").list.tail(2)` | 2,648 | 253 | 90% | 1.18 | 0.33 | 3.5× |
+| `pl.col("numbers").list.slice(1, 2)` | 2,626 | 210 | 92% | 1.14 | 0.33 | 3.5× |
+| `pl.col("numbers").list.gather([0, -1])` | 2,667 | 256 | 90% | 1.18 | 0.33 | 3.5× |
+| `pl.col("numbers").list.gather_every(2)` | 2,734 | 286 | 90% | 2.70 | 2.08 | 1.3× |
+| `pl.col("numbers").list.sample(1, seed=1)` | 2,654 | 299 | 89% | 2.59 | 2.04 | 1.3× |
+| `nested.head(500_000).select(pl.col("numbers").list.sort())` | 2,539 | 208 | 92% | 1.18 | 0.31 | 3.8× |
+| `pl.col("numbers").list.reverse()` | 2,813 | 272 | 90% | 1.41 | 0.53 | 2.6× |
+| `pl.col("numbers").list.unique(maintain_order=True)` | 2,820 | 269 | 90% | 1.49 | 0.72 | 2.1× |
+| `pl.col("numbers").list.shift(1)` | 2,871 | 357 | 88% | 3.32 | 2.77 | 1.2× |
+| `pl.col("numbers").list.diff()` | 2,741 | 291 | 89% | 3.96 | 3.75 | 1.1× |
+| `pl.col("numbers").list.drop_nulls()` | 2,823 | 302 | 89% | 1.88 | 1.20 | 1.6× |
+| `pl.col("numbers").list.contains(5)` | 2,424 | 101 | 96% | 1.14 | 0.24 | 4.7× |
+| `pl.col("numbers").list.count_matches(5)` | 2,465 | 126 | 95% | 1.06 | 0.21 | 5.0× |
+| `pl.col("numbers").list.concat(pl.col("numbers"))` | 3,044 | 422 | 86% | 1.31 | 0.55 | 2.4× |
+| `pl.col("names").list.join(",")` | 2,734 | 335 | 88% | 1.48 | 0.89 | 1.7× |
+| `pl.col("numbers").list.set_union([1, 2, 3])` | 2,996 | 370 | 88% | 1.54 | 0.77 | 2.0× |
+| `pl.col("numbers").list.set_intersection([1, 2, 3])` | 2,499 | 198 | 92% | 1.30 | 0.48 | 2.7× |
+| `pl.col("numbers").list.set_difference([1, 2, 3])` | 2,746 | 271 | 90% | 1.49 | 0.62 | 2.4× |
+| `pl.col("numbers").list.set_symmetric_difference([1, 2, 3])` | 2,995 | 411 | 86% | 1.71 | 0.75 | 2.3× |
+| `pl.col("numbers").list.eval(pl.element() * 2)` | 2,682 | 304 | 89% | 1.15 | 0.36 | 3.2× |
+| `pl.col("numbers").list.agg(pl.element().max())` | 2,500 | 165 | 93% | 1.45 | 0.56 | 2.6× |
+| `pl.col("numbers").list.filter(pl.element() > 50)` | 2,667 | 238 | 91% | 1.39 | 0.50 | 2.8× |
+| `pl.col("numbers").list.explode()` | 2,753 | 217 | 92% | 1.31 | 0.31 | 4.2× |
+| `pl.col("numbers").list.gather([0, 0]).list.to_array(2)` | 2,589 | 225 | 91% | 1.25 | 0.48 | 2.6× |
+| `pl.col("numbers").list.to_struct(["a", "b"])` | 2,566 | 216 | 92% | 1.21 | 0.33 | 3.7× |
+| `pl.col("pairs").list.to_map()` | 2,425 | 387 | 84% | 1.34 | 0.61 | 2.2× |
 
 </details>
 
@@ -1081,39 +1077,39 @@ All results:
 
 | Operation | Polars MB | Peregrine MB | Saved | Polars s | Peregrine s | Speed |
 |---|--:|--:|--:|--:|--:|--:|
-| `nested.select(pl.col("point").struct.field("x"))` | 2,427 | 87 | 96% | 0.78 | 0.11 | 7.1× |
-| `nested.select(pl.col("point").struct.unnest())` | 2,422 | 244 | 90% | 0.82 | 0.37 | 2.2× |
-| `nested.select(pl.col("point").struct.drop(["x"]))` | 2,427 | 226 | 91% | 0.80 | 0.38 | 2.1× |
-| `nested.select(pl.col("point").struct.eval(pl.field("x") * 2))` | 2,500 | 115 | 95% | 0.78 | 0.19 | 4.0× |
-| `nested.select(pl.col("point").struct.with_fields(z=1))` | 2,462 | 293 | 88% | 0.82 | 0.50 | 1.7× |
-| `nested.select(pl.col("point").struct.rename_fields(["a", "b", "c"]))` | 2,422 | 275 | 89% | 0.82 | 0.50 | 1.7× |
-| `nested.select(pl.col("point").struct.json_encode())` | 2,961 | 441 | 85% | 1.14 | 0.75 | 1.5× |
-| `nested.select(pl.col("pairs").list.to_map().map.get("a"))` | 2,509 | 179 | 93% | 0.96 | 0.32 | 3.0× |
-| `nested.select(pl.col("pairs").list.to_map().map.contains_key("a"))` | 2,428 | 156 | 94% | 0.92 | 0.30 | 3.0× |
-| `nested.select(pl.col("pairs").list.to_map().map.keys())` | 2,448 | 342 | 86% | 0.94 | 0.48 | 2.0× |
-| `nested.select(pl.col("pairs").list.to_map().map.values())` | 2,434 | 305 | 87% | 0.90 | 0.53 | 1.7× |
-| `nested.select(pl.col("pairs").list.to_map().map.entries())` | 2,433 | 396 | 84% | 0.98 | 0.70 | 1.4× |
-| `nested.select(pl.col("pairs").list.to_map().map.len())` | 2,475 | 179 | 93% | 0.89 | 0.28 | 3.2× |
-| `types.select(pl.col("grade").cat.physical())` | 1,655 | 70 | 96% | 0.57 | 0.09 | 6.0× |
-| `types.select(pl.col("grade").cat.starts_with("grade 1"))` | 1,657 | 38 | 98% | 0.56 | 0.07 | 7.5× |
-| `types.select(pl.col("grade").cat.ends_with("1"))` | 1,659 | 41 | 98% | 0.55 | 0.08 | 6.6× |
-| `types.select(pl.col("grade").cat.slice(6))` | 1,965 | 220 | 89% | 0.64 | 0.22 | 2.9× |
-| `types.select(pl.col("grade").cat.len_bytes())` | 1,732 | 59 | 97% | 0.55 | 0.10 | 5.7× |
-| `types.select(pl.col("grade").cat.len_chars())` | 1,731 | 58 | 97% | 0.57 | 0.10 | 5.9× |
-| `types.select(pl.col("grade").cat.physical().cat.to(pl.Categorical))` | 1,653 | 72 | 96% | 0.67 | 0.19 | 3.5× |
-| `types.select(pl.col("raw").bin.size())` | 1,735 | 84 | 95% | 0.57 | 0.17 | 3.4× |
-| `types.select(pl.col("raw").bin.get(0))` | 1,678 | 69 | 96% | 0.58 | 0.18 | 3.3× |
-| `types.select(pl.col("raw").bin.head(4))` | 1,964 | 222 | 89% | 0.68 | 0.52 | 1.3× |
-| `types.select(pl.col("raw").bin.tail(4))` | 1,961 | 259 | 87% | 0.67 | 0.58 | 1.2× |
-| `types.select(pl.col("raw").bin.slice(1, 4))` | 1,961 | 245 | 88% | 0.68 | 0.54 | 1.3× |
-| `types.select(pl.col("raw").bin.contains(b"\x00"))` | 1,653 | 67 | 96% | 0.58 | 0.17 | 3.4× |
-| `types.select(pl.col("raw").bin.starts_with(b"\x00"))` | 1,655 | 61 | 96% | 0.58 | 0.16 | 3.7× |
-| `types.select(pl.col("raw").bin.ends_with(b"\x00"))` | 1,661 | 56 | 97% | 0.58 | 0.16 | 3.5× |
-| `types.select(pl.col("raw").bin.find(b"\x00"))` | 1,734 | 86 | 95% | 0.60 | 0.19 | 3.2× |
-| `types.select(pl.col("raw").bin.find_many([b"\x00", b"\x01"]))` | 1,970 | 210 | 89% | 0.88 | 0.71 | 1.2× |
-| `types.select(pl.col("raw").bin.encode("hex"))` | 2,274 | 301 | 87% | 0.75 | 0.53 | 1.4× |
-| `types.select(pl.col("raw").bin.encode("hex").cast(pl.Binary).bin.decode("hex"))` | 1,909 | 303 | 84% | 1.63 | 0.77 | 2.1× |
-| `types.select(pl.col("raw").bin.reinterpret(dtype=pl.Int64))` | 1,810 | 261 | 86% | 0.61 | 0.22 | 2.7× |
+| `nested.select(pl.col("point").struct.field("x"))` | 2,430 | 84 | 97% | 1.08 | 0.13 | 8.5× |
+| `nested.select(pl.col("point").struct.unnest())` | 2,419 | 242 | 90% | 1.17 | 0.50 | 2.3× |
+| `nested.select(pl.col("point").struct.drop(["x"]))` | 2,425 | 232 | 90% | 1.16 | 0.42 | 2.7× |
+| `nested.select(pl.col("point").struct.eval(pl.field("x") * 2))` | 2,489 | 94 | 96% | 1.17 | 0.13 | 8.8× |
+| `nested.select(pl.col("point").struct.with_fields(z=1))` | 2,456 | 278 | 89% | 1.20 | 0.50 | 2.4× |
+| `nested.select(pl.col("point").struct.rename_fields(["a", "b", "c"]))` | 2,425 | 270 | 89% | 1.13 | 0.47 | 2.4× |
+| `nested.select(pl.col("point").struct.json_encode())` | 2,955 | 403 | 86% | 1.56 | 1.04 | 1.5× |
+| `nested.select(pl.col("pairs").list.to_map().map.get("a"))` | 2,510 | 198 | 92% | 1.35 | 0.43 | 3.1× |
+| `nested.select(pl.col("pairs").list.to_map().map.contains_key("a"))` | 2,431 | 142 | 94% | 1.26 | 0.37 | 3.4× |
+| `nested.select(pl.col("pairs").list.to_map().map.keys())` | 2,427 | 340 | 86% | 1.27 | 0.56 | 2.3× |
+| `nested.select(pl.col("pairs").list.to_map().map.values())` | 2,424 | 232 | 90% | 1.21 | 0.41 | 2.9× |
+| `nested.select(pl.col("pairs").list.to_map().map.entries())` | 2,422 | 392 | 84% | 1.37 | 0.67 | 2.0× |
+| `nested.select(pl.col("pairs").list.to_map().map.len())` | 2,468 | 174 | 93% | 1.23 | 0.34 | 3.6× |
+| `types.select(pl.col("grade").cat.physical())` | 1,657 | 70 | 96% | 0.77 | 0.11 | 6.8× |
+| `types.select(pl.col("grade").cat.starts_with("grade 1"))` | 1,653 | 38 | 98% | 0.75 | 0.10 | 7.5× |
+| `types.select(pl.col("grade").cat.ends_with("1"))` | 1,652 | 38 | 98% | 0.75 | 0.09 | 8.4× |
+| `types.select(pl.col("grade").cat.slice(6))` | 1,958 | 222 | 89% | 0.93 | 0.28 | 3.4× |
+| `types.select(pl.col("grade").cat.len_bytes())` | 1,725 | 60 | 96% | 0.75 | 0.12 | 6.2× |
+| `types.select(pl.col("grade").cat.len_chars())` | 1,729 | 61 | 96% | 0.78 | 0.13 | 5.8× |
+| `types.select(pl.col("grade").cat.physical().cat.to(pl.Categorical))` | 1,648 | 70 | 96% | 0.90 | 0.29 | 3.1× |
+| `types.select(pl.col("raw").bin.size())` | 1,727 | 84 | 95% | 0.74 | 0.22 | 3.4× |
+| `types.select(pl.col("raw").bin.get(0))` | 1,667 | 72 | 96% | 0.76 | 0.21 | 3.7× |
+| `types.select(pl.col("raw").bin.head(4))` | 1,961 | 221 | 89% | 0.88 | 0.74 | 1.2× |
+| `types.select(pl.col("raw").bin.tail(4))` | 1,964 | 260 | 87% | 0.90 | 0.77 | 1.2× |
+| `types.select(pl.col("raw").bin.slice(1, 4))` | 1,955 | 239 | 88% | 0.92 | 0.71 | 1.3× |
+| `types.select(pl.col("raw").bin.contains(b"\x00"))` | 1,654 | 64 | 96% | 0.79 | 0.22 | 3.6× |
+| `types.select(pl.col("raw").bin.starts_with(b"\x00"))` | 1,656 | 54 | 97% | 0.77 | 0.20 | 3.9× |
+| `types.select(pl.col("raw").bin.ends_with(b"\x00"))` | 1,655 | 62 | 96% | 0.78 | 0.20 | 3.8× |
+| `types.select(pl.col("raw").bin.find(b"\x00"))` | 1,728 | 89 | 95% | 0.78 | 0.24 | 3.2× |
+| `types.select(pl.col("raw").bin.find_many([b"\x00", b"\x01"]))` | 1,949 | 197 | 90% | 1.18 | 0.72 | 1.6× |
+| `types.select(pl.col("raw").bin.encode("hex"))` | 2,270 | 302 | 87% | 1.06 | 0.59 | 1.8× |
+| `types.select(pl.col("raw").bin.encode("hex").cast(pl.Binary).bin.decode("hex"))` | 1,908 | 298 | 84% | 1.85 | 1.04 | 1.8× |
+| `types.select(pl.col("raw").bin.reinterpret(dtype=pl.Int64))` | 1,808 | 264 | 85% | 0.80 | 0.28 | 2.8× |
 
 </details>
 
@@ -1242,46 +1238,46 @@ All results:
 
 | Program | Polars MB | Peregrine MB | Saved | Polars s | Peregrine s | Speed |
 |---|--:|--:|--:|--:|--:|--:|
-| `read_all` | 1,899 | 266 | 86% | 0.84 | 0.69 | 1.2× |
-| `filter_sum` | 2,563 | 59 | 98% | 0.67 | 0.10 | 6.8× |
-| `filter_rows` | 1,936 | 73 | 96% | 0.54 | 0.43 | 1.3× |
-| `with_columns` | 2,348 | 184 | 92% | 0.92 | 0.38 | 2.4× |
-| `group_low` | 1,885 | 170 | 91% | 0.62 | 0.23 | 2.7× |
-| `group_high` | 3,739 | 321 | 91% | 1.76 | 0.85 | 2.1× |
-| `group_high_string` | 4,488 | 579 | 87% | 2.61 | 1.68 | 1.6× |
-| `group_median` | 3,376 | 200 | 94% | 0.80 | 0.24 | 3.3× |
-| `sort_float` | 4,631 | 791 | 83% | 3.70 | 2.24 | 1.7× |
-| `sort_string` | 4,707 | 774 | 84% | 5.65 | 2.53 | 2.2× |
-| `top_k` | 4,898 | 244 | 95% | 5.42 | 0.29 | 18.4× |
-| `join_group` | 3,593 | 346 | 90% | 1.99 | 0.52 | 3.8× |
-| `join_left` | 2,937 | 436 | 85% | 1.49 | 1.03 | 1.5× |
-| `window_mean` | 2,228 | 233 | 90% | 0.74 | 0.25 | 2.9× |
-| `unique` | 3,324 | 318 | 90% | 0.93 | 0.36 | 2.6× |
-| `duplicates` | 4,495 | 466 | 90% | 3.56 | 2.31 | 1.5× |
-| `by_day` | 3,245 | 150 | 95% | 0.70 | 0.19 | 3.6× |
-| `files_filter` | 1,941 | 97 | 95% | 0.55 | 0.36 | 1.5× |
-| `files_concat` | 2,969 | 227 | 92% | 0.86 | 0.19 | 4.6× |
-| `lazy_from_eager` | 2,568 | 205 | 92% | 0.59 | 0.25 | 2.3× |
-| `csv_group` | 2,628 | 300 | 89% | 0.76 | 0.84 | 0.9× |
-| `csv_session` | 2,937 | 285 | 90% | 3.42 | 2.85 | 1.2× |
-| `ipc_session` | 2,431 | 408 | 83% | 1.27 | 0.75 | 1.7× |
-| `session` | 3,985 | 620 | 84% | 1.65 | 1.70 | 1.0× |
-| `session_derived` | 3,623 | 510 | 86% | 1.96 | 1.05 | 1.9× |
-| `in_memory` | 2,866 | 1,505 | **47%** | 3.04 | 2.40 | 1.3× |
-| `cleanup` | 4,715 | 319 | 93% | 0.97 | 1.41 | **0.7×** |
-| `features` | 4,885 | 907 | 81% | 3.33 | 3.19 | 1.0× |
-| `first_rows` | 2,772 | 130 | 95% | 0.70 | 0.15 | 4.8× |
-| `describe` | 2,035 | 249 | 88% | 0.83 | 0.81 | 1.0× |
-| `pivot` | 2,960 | 415 | 86% | 3.13 | 0.76 | 4.1× |
-| `reshape` | 7,336 | 164 | 98% | 2.24 | 1.21 | 1.9× |
-| `groups` | 3,008 | 867 | **71%** | 3.44 | 3.60 | 1.0× |
-| `chunks` | 2,098 | 260 | 88% | 0.57 | 0.99 | **0.6×** |
-| `series_filter` | 2,583 | 83 | 97% | 0.77 | 0.31 | 2.5× |
-| `series_values` | 3,000 | 482 | 84% | 5.40 | 2.49 | 2.2× |
-| `lazy_filter_sum` | 54 | 56 | -3% | 0.11 | 0.10 | 1.1× |
-| `lazy_group_high` | 736 | 443 | 40% | 0.58 | 0.65 | 0.9× |
-| `lazy_sort` | 4,611 | 2,105 | 54% | 3.30 | 2.19 | 1.5× |
-| `lazy_join_group` | 431 | 225 | 48% | 0.41 | 0.45 | 0.9× |
+| `read_all` | 1,886 | 242 | 87% | 1.03 | 0.78 | 1.3× |
+| `filter_sum` | 2,561 | 58 | 98% | 0.76 | 0.14 | 5.5× |
+| `filter_rows` | 1,930 | 70 | 96% | 0.69 | 0.48 | 1.4× |
+| `with_columns` | 2,339 | 176 | 92% | 1.08 | 0.42 | 2.6× |
+| `group_low` | 1,881 | 184 | 90% | 0.72 | 0.22 | 3.3× |
+| `group_high` | 3,784 | 310 | 92% | 1.61 | 0.67 | 2.4× |
+| `group_high_string` | 4,480 | 646 | 86% | 2.59 | 1.47 | 1.8× |
+| `group_median` | 3,367 | 232 | 93% | 1.05 | 0.29 | 3.6× |
+| `sort_float` | 4,708 | 789 | 83% | 4.35 | 2.39 | 1.8× |
+| `sort_string` | 4,707 | 775 | 84% | 6.17 | 2.50 | 2.5× |
+| `top_k` | 4,898 | 163 | 97% | 6.25 | 0.39 | 15.9× |
+| `join_group` | 3,635 | 350 | 90% | 1.84 | 0.47 | 3.9× |
+| `join_left` | 2,888 | 379 | 87% | 1.88 | 1.24 | 1.5× |
+| `window_mean` | 2,219 | 240 | 89% | 1.03 | 0.35 | 2.9× |
+| `unique` | 3,303 | 317 | 90% | 1.22 | 0.41 | 3.0× |
+| `duplicates` | 4,458 | 536 | 88% | 4.25 | 2.46 | 1.7× |
+| `by_day` | 3,239 | 142 | 96% | 0.91 | 0.26 | 3.5× |
+| `files_filter` | 1,935 | 98 | 95% | 0.75 | 0.52 | 1.4× |
+| `files_concat` | 2,945 | 228 | 92% | 1.12 | 0.25 | 4.6× |
+| `lazy_from_eager` | 2,562 | 170 | 93% | 0.76 | 0.33 | 2.3× |
+| `csv_group` | 2,564 | 285 | 89% | 0.99 | 1.00 | 1.0× |
+| `csv_session` | 2,772 | 283 | 90% | 4.61 | 4.10 | 1.1× |
+| `ipc_session` | 2,428 | 406 | 83% | 1.44 | 0.89 | 1.6× |
+| `session` | 3,956 | 617 | 84% | 2.13 | 1.92 | 1.1× |
+| `session_derived` | 3,583 | 501 | 86% | 2.39 | 1.24 | 1.9× |
+| `in_memory` | 2,733 | 1,522 | **44%** | 3.29 | 2.69 | 1.2× |
+| `cleanup` | 3,226 | 304 | 91% | 1.32 | 1.88 | **0.7×** |
+| `features` | 4,861 | 903 | 81% | 4.33 | 3.92 | 1.1× |
+| `first_rows` | 2,767 | 131 | 95% | 0.90 | 0.19 | 4.7× |
+| `describe` | 2,031 | 248 | 88% | 1.00 | 0.92 | 1.1× |
+| `pivot` | 2,813 | 448 | 84% | 3.70 | 0.71 | 5.2× |
+| `reshape` | 7,330 | 166 | 98% | 2.73 | 1.63 | 1.7× |
+| `groups` | 2,989 | 863 | **71%** | 2.99 | 3.43 | **0.9×** |
+| `chunks` | 2,100 | 261 | 88% | 0.73 | 1.22 | **0.6×** |
+| `series_filter` | 2,582 | 83 | 97% | 0.96 | 0.39 | 2.4× |
+| `series_values` | 3,014 | 486 | 84% | 5.41 | 2.20 | 2.5× |
+| `lazy_filter_sum` | 39 | 55 | -41% | 0.13 | 0.13 | 1.0× |
+| `lazy_group_high` | 731 | 448 | 39% | 0.59 | 0.68 | 0.9× |
+| `lazy_sort` | 4,593 | 2,108 | 54% | 3.31 | 2.49 | 1.3× |
+| `lazy_join_group` | 430 | 215 | 50% | 0.40 | 0.42 | 1.0× |
 
 </details>
 
