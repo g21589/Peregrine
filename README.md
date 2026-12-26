@@ -1406,12 +1406,13 @@ changes the package, this builds the wheels, runs the tests of Polars with them,
 the run. To release a version:
 
 1. Change it in `py-polars/pyproject.toml`, in a pull request. PyPI does not take a version twice.
-2. Tag the commit on `main` with it: `git tag 0.0.2 && git push origin 0.0.2`.
+2. Start [Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) on `main` with
+   `release`, or push the tag: `git tag 0.0.2 && git push origin 0.0.2`.
 
-[Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) then builds and tests
-the wheels, installs them on every version of Python, uploads them to PyPI, installs them again from
-there, and adds them to a [release on GitHub](https://github.com/g21589/Peregrine/releases). Start it
-by hand on a branch to try all of this without a release.
+This builds and tests the wheels, installs them on every version of Python, tags the commit, uploads
+the wheels to PyPI, installs them again from there, and adds them to a
+[release on GitHub](https://github.com/g21589/Peregrine/releases). Without `release`, it only builds
+and tests, on any branch.
 
 Until December 2026 the package was called `peregrine-df`, and `peregrine` in programs. Run
 `pip uninstall peregrine-df peregrine-runtime` if you have it.

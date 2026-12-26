@@ -1,11 +1,11 @@
 name: Publish
 
-# Releases a version when its tag is pushed: builds and tests the wheels, uploads them to PyPI,
-# makes a release on GitHub, and installs the package from PyPI on every platform.
+# Releases the version in `pyproject.toml`: builds and tests the wheels, tags the commit, uploads the
+# wheels to PyPI, makes a release on GitHub, and installs the package from PyPI on every platform.
 #
-#     git tag 0.0.1 && git push origin 0.0.1
-#
-# Started by hand on a branch, it does everything except for the release.
+# Start it by hand on `main` with `release`, or push the tag yourself. A release made on the page of
+# the repository, with a new tag, does the same and gets the wheels. Started without `release`, on
+# any branch, it only builds and tests.
 #
 # PyPI trusts this workflow, by its file name and its environment, so there is no token.
 
@@ -13,6 +13,11 @@ on:
   push:
     tags: ['[0-9]+.[0-9]+.[0-9]+*']
   workflow_dispatch:
+    inputs:
+      release:
+        description: Release this version. Otherwise, this only builds and tests the wheels.
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -50,6 +55,9 @@ jobs:
           if [[ $GITHUB_REF_TYPE == tag ]]; then
             [[ $GITHUB_REF_NAME == "$version" ]] || { echo "The tag is not $version."; exit 1; }
             git merge-base --is-ancestor HEAD origin/main || { echo "This is not on main."; exit 1; }
+          elif [[ ${{ inputs.release }} == true ]]; then
+            [[ $GITHUB_REF == refs/heads/main ]] || { echo "This is not main."; exit 1; }
+            ! git rev-parse --quiet --verify "refs/tags/$version" || { echo "The tag exists."; exit 1; }
           fi
 
   linux:
@@ -106,9 +114,22 @@ jobs:
       version: ${{ needs.version.outputs.version }}
       source: release
 
+  tag:
+    needs: [version, before]
+    if: github.ref_type == 'tag' || inputs.release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - if: github.ref_type != 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$GITHUB_SHA"
+
   pypi:
-    needs: before
-    if: github.ref_type == 'tag'
+    needs: tag
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -142,8 +163,12 @@ jobs:
           POLARS: ${{ needs.version.outputs.polars }}
         run: |
           (cd dist && sha256sum *.whl > SHA256SUMS)
-          gh release create "$VERSION" dist/* --verify-tag --title "Peregrine $VERSION" --generate-notes \
-            --notes "\`pip install pereg==$VERSION\`, for Python 3.10 to 3.15 on Linux (x86-64, ARM) and Windows (x86-64). Based on Polars $POLARS."
+          if gh release view "$VERSION"; then # Made by hand, together with the tag.
+            gh release upload "$VERSION" dist/* --clobber
+          else
+            gh release create "$VERSION" dist/* --verify-tag --title "Peregrine $VERSION" --generate-notes \
+              --notes "\`pip install pereg==$VERSION\`, for Python 3.10 to 3.15 on Linux (x86-64, ARM) and Windows (x86-64). Based on Polars $POLARS."
+          fi
 
   after:
     needs: [version, pypi]
