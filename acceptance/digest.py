@@ -22,6 +22,8 @@ def _feed(h: Any, arr: pa.Array) -> None:
     elif pa.types.is_struct(t):
         for child in arr.flatten():
             _feed(h, child)
+    elif pa.types.is_map(t):
+        _feed(h, arr.cast(pa.list_(pa.struct([t.key_field, t.item_field]))))
     elif pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
         h.update(pc.list_value_length(arr).fill_null(0).to_numpy(zero_copy_only=False))
         _feed(h, arr.flatten())
