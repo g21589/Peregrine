@@ -2368,6 +2368,115 @@ def test_group_by_aggregations(
         assert a.select(exact).equals(e.select(exact)), i
 
 
+ORDERED_GROUP_BYS: list[Callable[[pl.DataFrame, str], Any]] = [
+    lambda df, key: df.group_by(key).agg(pl.len(), pl.first("row")),
+    lambda df, key: df.group_by(key).agg("row"),
+    lambda df, key: df.group_by(key).agg(pl.col("value").median()),
+    lambda df, key: df.group_by(key).len(),
+    lambda df, key: df.group_by(key).having(pl.len() > 2).first(),
+    lambda df, key: [k for k, _ in df.group_by(key)],
+    lambda df, key: df.unique(key).select(key),
+    lambda df, key: df.unique(key).group_by(key).len(),
+    lambda df, key: df.filter(pl.col("row") > 50).group_by(k=key).agg(pl.last("row")),
+    # A group-by of groups
+    lambda df, key: df.group_by(key).len().group_by(key).agg(pl.sum("len")),
+    lambda df, key: (
+        df.group_by(key, "bool", maintain_order=True).len().group_by(key).agg("len")
+    ),
+    # The streaming engine returns sorted groups in their order too.
+    lambda df, key: df.lazy().group_by(key).agg(pl.first("row")).collect(),
+    lambda df, key: (
+        df.lazy().filter(pl.col("row") > 50).group_by(key).agg(pl.len()).collect()
+    ),
+]
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("nulls_last", [False, True])
+@pytest.mark.parametrize("morsel_size", ["150", "100000"])
+def test_group_by_keeps_order_of_sorted_keys(
+    tmp_path: Path,
+    groups: pl.DataFrame,
+    descending: bool,
+    nulls_last: bool,
+    morsel_size: str,
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", morsel_size)
+    path = tmp_path / "groups.parquet"
+    groups.write_parquet(path, row_group_size=700)
+    for key in ("g", "many", "few", "null", "time", "nan"):
+        actual, expected = (
+            df.sort(
+                key, descending=descending, nulls_last=nulls_last, maintain_order=True
+            )
+            for df in (pl.read_parquet(path), groups)
+        )
+        assert is_deferred(actual)
+        for i, function in enumerate(ORDERED_GROUP_BYS):
+            a, e = function(actual, key), function(expected, key)
+            if isinstance(e, pl.DataFrame):
+                assert_frame_equal(a, e)
+            else:
+                assert str(a) == str(e), (key, i)
+
+
+@pytest.mark.parametrize("first", [False, True])
+def test_group_by_order_of_booleans(tmp_path: Path, first: bool) -> None:
+    path = tmp_path / "data.parquet"
+    row = pl.Series("row", range(5000))
+    pl.DataFrame({"row": row, "b": (row % 3 == 0) == first}).write_parquet(path)
+    df = pl.read_parquet(path)
+    assert is_deferred(df)
+
+    def groups(df: pl.DataFrame, aggregation: pl.Expr) -> list[bool]:
+        return df.group_by("b").agg(aggregation)["b"].to_list()
+
+    # Polars takes the streaming engine for this. For other aggregations, it divides the
+    # rows by the value of the key.
+    assert groups(df, pl.sum("row")) == [first, not first]
+    assert groups(df, pl.median("row")) == [False, True]
+    assert groups(df, pl.col("row")) == [False, True]
+    by_key = df.sort("b", descending=True)
+    assert groups(by_key, pl.sum("row")) == [False, True]
+    assert groups(by_key, pl.median("row")) == [False, True]
+
+
+@pytest.mark.parametrize("sorted_by", [None, "few", "-few", "null", "nan", "-time"])
+def test_order_of_distinct_values(
+    tmp_path: Path, groups: pl.DataFrame, sorted_by: str | None
+) -> None:
+    path = tmp_path / "groups.parquet"
+    groups.write_parquet(path, row_group_size=700)
+
+    def compute(df: pl.DataFrame) -> list[Any]:
+        if sorted_by is not None:
+            by, descending = sorted_by.strip("-"), sorted_by.startswith("-")
+            df = df.sort(by, descending=descending, maintain_order=True)
+        columns = ["few", "null", "nan", "time", "f16"]
+        by_group = df.group_by("many", maintain_order=True)
+        return [
+            *(df.select(pl.col(name).unique()) for name in columns),
+            *(df[name].unique() for name in columns),
+            *(df.select(pl.col(name).value_counts(sort=True)) for name in columns),
+            *(df[name].value_counts(sort=True) for name in columns),
+            by_group.agg(pl.col(columns).unique()),
+            by_group.agg(pl.col(columns).unique().first()),
+            by_group.agg(pl.col(columns).value_counts(sort=True)),
+            # Which of several rows with the same value are among the first
+            *(df.select(pl.col("row").top_k_by(name, 9)) for name in columns),
+            *(df.select(pl.col("row").bottom_k_by(name, 9)) for name in columns),
+        ]
+
+    actual = pl.read_parquet(path)
+    assert is_deferred(actual)
+    for a, e in zip(compute(actual), compute(groups), strict=True):
+        if isinstance(e, pl.DataFrame):
+            assert_frame_equal(a, e)
+        else:
+            assert_series_equal(a, e)
+
+
 @pytest.mark.parametrize("sample_rows", ["0", "1000"])
 def test_group_by_mean_of_times(
     tmp_path: Path,

@@ -854,6 +854,119 @@ SORTED = [
     )
 ]
 
+# Polars returns groups in any order, but always in that of their rows if the key is sorted. The same
+# goes for distinct values, which are always in ascending order if they are not text. With nulls, the
+# order of text is random.
+_TEXT_KEYS = ("s", "str", "bin")
+_ORDERED = (
+    *("k", "u", "dense", "i8", "u16", "i64", "i128", "f16", "f32", "f64", "dec", "enum"),
+    *("date", "datetime", "datetime_ms", "datetime_tz", "duration", "time"),
+    *_TEXT_KEYS,
+)
+_SORTS = (
+    "df.sort(C, maintain_order=True)",
+    "df.sort(C, descending=True, maintain_order=True)",
+    "df.sort(C, nulls_last=True, maintain_order=True)",
+    "df.sort(C, 'flag', maintain_order=True)",
+)
+_FIRST = "pl.len(), pl.first('row')"
+
+
+def _of_sorted(
+    columns: tuple[str, ...], codes: tuple[str, ...], frames: tuple[str, ...]
+) -> list[str]:
+    return [
+        code.replace(
+            "SORTED", frame.replace("df", "df.drop_nulls(C)") if is_text else frame
+        ).replace("C", repr(column))
+        for column in columns
+        for is_text in (column in _TEXT_KEYS,)
+        for frame in frames
+        for code in codes
+    ]
+
+
+ORDERED = [
+    *_of_sorted(
+        _ORDERED,
+        (
+            f"SORTED.group_by(C).agg({_FIRST})",
+            "SORTED.group_by(C).agg('row')",
+            "SORTED.group_by(C).agg(pl.median('weight'), pl.col('row').max() + 1)",
+            "SORTED.group_by('u', maintain_order=True).agg(x=pl.col(C).unique())",
+            "SORTED.group_by('u', maintain_order=True).agg(x=pl.col(C).unique().first())",
+            "SORTED.group_by('u', maintain_order=True).agg(x=pl.col(C).value_counts(sort=True))",
+            "SORTED.select(pl.col(C).value_counts(sort=True))",
+            "SORTED[C].value_counts(sort=True)",
+            "SORTED.select(pl.col('row').top_k_by(C, 20), low=pl.col('row').bottom_k_by(C, 20))",
+        ),
+        _SORTS,
+    ),
+    *_of_sorted(
+        tuple(column for column in _ORDERED if column not in _TEXT_KEYS),
+        ("SORTED.select(pl.col(C).unique())", "SORTED[C].unique()"),
+        ("df", *_SORTS),
+    ),
+    *_of_sorted(
+        tuple(column for column in _ORDERED if column not in _TEXT_KEYS),
+        (
+            "SORTED.group_by('u', maintain_order=True).agg(x=pl.col(C).unique())",
+            "SORTED.group_by('u', maintain_order=True).agg(x=pl.col(C).unique().first())",
+            "SORTED.group_by('u', maintain_order=True).agg(x=pl.col(C).value_counts(sort=True))",
+            "SORTED.select(pl.col(C).value_counts(sort=True))",
+            "SORTED[C].value_counts(sort=True)",
+            "SORTED.select(pl.col('row').top_k_by(C, 20), low=pl.col('row').bottom_k_by(C, 20))",
+        ),
+        ("df",),
+    ),
+    *_of_sorted(
+        ("k", "u", "s", "dense"),
+        (
+            "SORTED.group_by(C).len()",
+            "SORTED.group_by(C).first()",
+            "SORTED.group_by(C).head(2)",
+            "SORTED.group_by(C).tail(1)",
+            "SORTED.group_by(C).n_unique()",
+            "[key for key, _ in SORTED.group_by(C)]",
+            "SORTED.group_by(C).map_groups(lambda group: group.head(1))",
+            "[part['row'][0] for part in SORTED.partition_by(C, maintain_order=False)]",
+            "SORTED.unique(C).select(C)",
+            f"SORTED.unique(C).group_by(C).agg({_FIRST})",
+            f"SORTED.group_by(C).having(pl.len() > 2).agg({_FIRST})",
+            f"SORTED.group_by(C).agg({_FIRST}).filter(pl.col('len') > 2)",
+            f"SORTED.group_by(C).agg({_FIRST}).head(5)",
+            f"SORTED.group_by(C).agg({_FIRST})[2:9]",
+            f"SORTED.group_by(C).agg({_FIRST}).group_by(C).agg(pl.last('row'))",
+            f"SORTED.group_by(C, 'flag', maintain_order=True).agg({_FIRST}).group_by(C).agg(pl.last('row'))",
+            f"SORTED.group_by(C).agg({_FIRST})['len'].to_list()",
+            f"SORTED.group_by(key=C).agg({_FIRST})",
+            f"SORTED.lazy().group_by(C).agg({_FIRST}).collect()",
+            f"SORTED.lazy().filter(pl.col('weight') > 3).group_by(C).agg({_FIRST}).collect()",
+            f"SORTED.filter(pl.col('weight') > 3).group_by(C).agg({_FIRST})",
+            f"SORTED.filter(pl.col('weight') > 3)[10:2000].group_by(C).agg({_FIRST})",
+            f"SORTED.with_columns(row=pl.col('row') * 2).group_by(C).agg({_FIRST})",
+            f"SORTED.select('row', key=C).group_by('key').agg({_FIRST})",
+            f"SORTED.rename({{C: 'key'}}).group_by('key').agg({_FIRST})",
+            f"SORTED.with_row_index().group_by(C).agg({_FIRST})",
+            f"SORTED.with_columns(n=pl.len().over('flag')).group_by(C).agg({_FIRST})",
+        ),
+        _SORTS,
+    ),
+    *(
+        f"df.sort('at', descending={descending}).group_by({key}).agg({_FIRST})"
+        for descending in (False, True)
+        for key in (
+            "pl.col('at').dt.truncate('1d')",
+            "pl.col('at').dt.truncate('1w')",
+            "pl.col('at').dt.date()",
+        )
+    ),
+    *(
+        f"df.sort('k').join(other, on='k', how={how!r}).group_by('k').agg({_FIRST})"
+        for how in ("inner", "left", "semi", "anti")
+    ),
+]
+
 # What programs do with the result, here called `r`.
 _GROUPED = (
     "(lambda r: STEP)(df.group_by('k', maintain_order=True).agg("
@@ -950,7 +1063,7 @@ def cases() -> dict[str, str]:
         for key in ("'k'", "'u'", "'s'", "['k', 'flag']"):
             code = method.replace("KEY", key)
             output[code] = code
-    for code in [*WINDOWS, *PICKS, *SORTED, *RESULTS]:
+    for code in [*WINDOWS, *PICKS, *SORTED, *ORDERED, *RESULTS]:
         output[code] = code
     return output
 
