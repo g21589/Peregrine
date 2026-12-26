@@ -5,6 +5,8 @@ name: Publish
 #
 #     git tag 0.0.1 && git push origin 0.0.1
 #
+# A release made on the page of the repository, with a new tag, does the same and gets the wheels.
+#
 # Started by hand on a branch, it does everything except for the release.
 #
 # PyPI trusts this workflow, by its file name and its environment, so there is no token.
@@ -142,8 +144,12 @@ jobs:
           POLARS: ${{ needs.version.outputs.polars }}
         run: |
           (cd dist && sha256sum *.whl > SHA256SUMS)
-          gh release create "$VERSION" dist/* --verify-tag --title "Peregrine $VERSION" --generate-notes \
-            --notes "\`pip install pereg==$VERSION\`, for Python 3.10 to 3.15 on Linux (x86-64, ARM) and Windows (x86-64). Based on Polars $POLARS."
+          if gh release view "$VERSION"; then # Made by hand, together with the tag.
+            gh release upload "$VERSION" dist/* --clobber
+          else
+            gh release create "$VERSION" dist/* --verify-tag --title "Peregrine $VERSION" --generate-notes \
+              --notes "\`pip install pereg==$VERSION\`, for Python 3.10 to 3.15 on Linux (x86-64, ARM) and Windows (x86-64). Based on Polars $POLARS."
+          fi
 
   after:
     needs: [version, pypi]

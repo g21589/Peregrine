@@ -1406,7 +1406,8 @@ changes the package, this builds the wheels, runs the tests of Polars with them,
 the run. To release a version:
 
 1. Change it in `py-polars/pyproject.toml`, in a pull request. PyPI does not take a version twice.
-2. Tag the commit on `main` with it: `git tag 0.0.2 && git push origin 0.0.2`.
+2. Tag the commit on `main` with it: `git tag 0.0.2 && git push origin 0.0.2`, or make a
+   [new release](https://github.com/g21589/Peregrine/releases/new) with that tag.
 
 [Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) then builds and tests
 the wheels, installs them on every version of Python, uploads them to PyPI, installs them again from
