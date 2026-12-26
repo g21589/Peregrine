@@ -71,8 +71,8 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   the first rows.
 - If only the first or last rows of each group are needed, as for `head()` and `tail()` after
   `group_by`, all others are dropped while the rows arrive.
-- `write_ipc` starts a new record batch after 64 MB, so that a few rows with long lists, such as
-  those of `df.group_by("key").all()`, are not encoded all at once.
+- If there are lists or structs, `write_ipc` starts a new record batch after 64 MB, so that a few
+  rows with long lists, such as those of `df.group_by("key").all()`, are not encoded all at once.
 - Window functions that give one value per group, such as `mean().over()`, aggregate the rows
   as they arrive and keep only the columns of the result, and with many groups those of the keys.
   Others, such as `cum_sum().over()`, drop the columns they read once these are divided by group.
