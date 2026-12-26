@@ -14,7 +14,7 @@ pl.read_parquet("data.parquet").group_by("key").agg(pl.col("value").sum())
 ```
 
 Existing Polars code runs on it after changing the import. This version is based on Polars 2.2.0
-and passes its 35,000 tests, apart from three that check internals.
+and passes its 35,000 tests, apart from three that check internals and one that checks the version.
 
 ## How much memory it saves
 
@@ -40,8 +40,8 @@ import polars as pl  # Peregrine, in this program only.
 
 ## Versions
 
-Peregrine has version numbers of its own. `pl.__polars_version__` is the version of Polars that it is
-based on. The very first release still had the number of Polars, 2.2.0, so pip takes it for the
+Peregrine has version numbers of its own. `pl.__polars_version__` is the version of Polars that it
+is based on. The very first release still had the number of Polars, 2.2.0, so pip takes it for the
 newest. `pip install "pereg<2"` replaces it.
 
 ## Platforms
