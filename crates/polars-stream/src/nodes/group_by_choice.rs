@@ -14,7 +14,6 @@ use polars_core::prelude::PlRandomState;
 use polars_core::schema::SchemaRef;
 use polars_expr::hash_keys::KeyEncoder;
 use polars_ooc::MostRecentSpillContext;
-use polars_utils::cardinality_sketch::CardinalitySketch;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
 
@@ -34,9 +33,47 @@ const SMALL_INPUT_BYTES: f64 = (64 << 20) as f64;
 /// tables of the partitions together.
 const STATE_BYTES: f64 = 72.0;
 
-/// The hot tables of the streaming group-by do not hold more groups than about this. States that
-/// depend on the order of the rows are kept for each time that a group leaves the hot table.
+/// The hot tables of the streaming group-by do not hold more groups than about this. With more, and
+/// rows in random order, most rows make a group leave the table, and the states that this leaves
+/// behind take more memory than the rows. If they depend on the order of the rows, there is no way
+/// to combine them before the end.
 const MAX_HOT_GROUPS: f64 = (1 << 16) as f64;
+
+const MAX_FEW_STATES: usize = 3;
+
+/// Counts distinct hashes by the bits that they set. Unlike a `CardinalitySketch`, this can tell
+/// apart if few or none of the rows of a sample have the same key.
+struct HashCounter {
+    bits: Vec<u64>,
+}
+
+impl HashCounter {
+    /// Exact to about 0.1% for a million hashes.
+    const LOG2_BITS: u32 = 23;
+
+    fn new() -> Self {
+        Self {
+            bits: vec![0; 1 << (Self::LOG2_BITS - 6)],
+        }
+    }
+
+    fn insert(&mut self, hash: u64) {
+        let bit = hash >> (64 - Self::LOG2_BITS);
+        self.bits[(bit / 64) as usize] |= 1 << (bit % 64);
+    }
+
+    fn combine(&mut self, other: &Self) {
+        for (word, other) in self.bits.iter_mut().zip(&other.bits) {
+            *word |= other;
+        }
+    }
+
+    fn estimate(&self) -> f64 {
+        let num_bits = (1_u64 << Self::LOG2_BITS) as f64;
+        let num_zeros: u64 = self.bits.iter().map(|word| word.count_zeros() as u64).sum();
+        num_bits * (num_bits / num_zeros.max(1) as f64).ln()
+    }
+}
 
 pub struct Params {
     /// The keys are columns of the input.
@@ -100,38 +137,44 @@ impl Params {
         let key_encoder = KeyEncoder::new(Arc::new(key_schema), true, &[]);
         let random_state = PlRandomState::default();
         let fold = |num_rows: usize| {
-            let ((sketch, num_bytes), _) = fold_sample(
+            let ((counter, num_bytes), _) = fold_sample(
                 &sample.morsels,
                 num_rows,
-                || (CardinalitySketch::new(), 0),
-                |(mut sketch, num_bytes), df| {
+                || (HashCounter::new(), 0),
+                |(mut counter, num_bytes), df| {
                     let keys = df.select(self.keys.iter().cloned())?;
                     let keys = key_encoder.hash_keys(&keys, random_state.clone(), true);
-                    keys.for_each_hash(|_, hash| sketch.insert(hash.unwrap_or(0)));
-                    Ok((sketch, num_bytes + df.estimated_size(false)))
+                    keys.for_each_hash(|_, hash| counter.insert(hash.unwrap_or(0)));
+                    Ok((counter, num_bytes + df.estimated_size(false)))
                 },
-                |(mut sketch, num_bytes), (other, other_bytes)| {
-                    sketch.combine(&other);
-                    (sketch, num_bytes + other_bytes)
+                |(mut counter, num_bytes), (other, other_bytes)| {
+                    counter.combine(&other);
+                    (counter, num_bytes + other_bytes)
                 },
             )?;
-            PolarsResult::Ok((sketch.estimate() as f64, num_bytes as f64))
+            PolarsResult::Ok((counter.estimate(), num_bytes as f64))
         };
         let (distinct, num_bytes) = fold(sample.num_rows)?;
         let (distinct_in_half, _) = fold(sample.num_rows.div_ceil(2))?;
 
         let num_rows = sample.num_rows as f64;
         let max_rows = self.max_rows.map(|n| n as f64);
-        let groups = estimate_groups(distinct, distinct_in_half, num_rows, max_rows);
+        let (groups, is_random) = estimate_groups(distinct, distinct_in_half, num_rows, max_rows);
         // Assume a large input if its size is not known. The streaming group-by is good at those,
         // unless there are very many groups.
         let max_rows = max_rows.unwrap_or((20.0 * groups).max(1e7));
         let groups = groups.min(max_rows);
         let rows_bytes = max_rows * (num_bytes / num_rows);
         let states_bytes = groups * self.num_states as f64 * STATE_BYTES;
+        // With few states, the streaming group-by is faster if half of the groups fit.
+        let max_groups = if self.is_order_sensitive || self.num_states > MAX_FEW_STATES {
+            MAX_HOT_GROUPS
+        } else {
+            2.0 * MAX_HOT_GROUPS
+        };
         let port = if rows_bytes <= SMALL_INPUT_BYTES
             || rows_bytes <= states_bytes
-            || (self.is_order_sensitive && groups > MAX_HOT_GROUPS)
+            || ((is_random || self.is_order_sensitive) && groups > max_groups)
         {
             PARTITIONED
         } else {
@@ -139,7 +182,7 @@ impl Params {
         };
         if polars_config::config().verbose() {
             eprintln!(
-                "group-by: about {groups:.0} groups ({distinct_in_half} and {distinct} in {num_rows} rows), \
+                "group-by: about {groups:.0} groups ({distinct_in_half:.0} and {distinct:.0} in {num_rows} rows), \
                  up to {rows_bytes:.0} bytes of rows, {states_bytes:.0} bytes of states: {}",
                 ["streaming", "partitioned"][port]
             );
@@ -149,22 +192,22 @@ impl Params {
 }
 
 /// The number of groups of an input that starts with `num_rows` rows, which have `distinct` groups,
-/// and `distinct_in_half` in their first half.
+/// and `distinct_in_half` in their first half, and whether the rows are in random order.
 fn estimate_groups(
     distinct: f64,
     distinct_in_half: f64,
     num_rows: f64,
     max_rows: Option<f64>,
-) -> f64 {
+) -> (f64, bool) {
     let max_rows = max_rows.unwrap_or(1e9).max(num_rows);
-    // The sketch is off by a few percent.
-    if distinct > 0.95 * num_rows {
-        return max_rows;
+    // Too few rows with the same key to tell how many groups there are.
+    if distinct > 0.998 * num_rows {
+        return (max_rows, true);
     }
 
     // Assume that the rows are in random order.
     let expected = |groups: f64, num_rows: f64| groups * (1.0 - (-num_rows / groups).exp());
-    let (mut low, mut high) = (distinct.max(1.0), 20.0 * num_rows);
+    let (mut low, mut high) = (distinct.max(1.0), 500.0 * num_rows);
     for _ in 0..50 {
         let middle = (low + high) / 2.0;
         if expected(middle, num_rows) < distinct {
@@ -174,12 +217,12 @@ fn estimate_groups(
         }
     }
     if distinct_in_half > 0.85 * expected(high, num_rows / 2.0) {
-        return high.min(max_rows);
+        return (high.min(max_rows), true);
     }
 
     // The rows of a group are close to each other, so that other groups follow at the same rate.
     let new_per_row = (distinct - distinct_in_half) / (num_rows / 2.0);
-    distinct + new_per_row * (max_rows - num_rows)
+    (distinct + new_per_row * (max_rows - num_rows), false)
 }
 
 impl ComputeNode for GroupByChoiceNode {
@@ -303,30 +346,49 @@ impl ComputeNode for GroupByChoiceNode {
 
 #[cfg(test)]
 mod tests {
-    use super::estimate_groups;
+    use super::{HashCounter, estimate_groups};
 
     #[test]
     fn test_estimate_groups() {
         let num_rows = 100_000.0;
         let max_rows = 1e7;
-        let check = |distinct: f64, distinct_in_half: f64, expected: f64| {
-            let actual = estimate_groups(distinct, distinct_in_half, num_rows, Some(max_rows));
+        let check = |distinct: f64, distinct_in_half: f64, expected: f64, is_random: bool| {
+            let (actual, is_actually_random) =
+                estimate_groups(distinct, distinct_in_half, num_rows, Some(max_rows));
+            assert_eq!(is_actually_random, is_random);
             assert!(
                 (actual / expected - 1.0).abs() < 1e-6,
                 "{actual} {expected}"
             );
         };
         // Rows in random order.
-        for groups in [1.0_f64, 100.0, 50_000.0, 100_000.0, 500_000.0] {
+        for groups in [1.0_f64, 100.0, 50_000.0, 100_000.0, 500_000.0, 5e6] {
             let distinct = |num_rows: f64| groups * (1.0 - (-num_rows / groups).exp());
-            check(distinct(num_rows), distinct(num_rows / 2.0), groups);
+            check(distinct(num_rows), distinct(num_rows / 2.0), groups, true);
         }
         // Rows sorted by group.
         for rows_per_group in [2.0, 10.0, 1_000.0] {
             let distinct = num_rows / rows_per_group;
-            check(distinct, distinct / 2.0, max_rows / rows_per_group);
+            check(distinct, distinct / 2.0, max_rows / rows_per_group, false);
         }
         // Each row is a group.
-        check(99_000.0, 49_500.0, max_rows);
+        check(99_900.0, 49_950.0, max_rows, true);
+    }
+
+    #[test]
+    fn test_hash_counter() {
+        for num_hashes in [1_u64, 1_000, 200_000, 1_000_000] {
+            let mut counters = [HashCounter::new(), HashCounter::new()];
+            for i in 0..2 * num_hashes {
+                // Each of them twice.
+                let hash = (i % num_hashes + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let hash = (hash ^ (hash >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                counters[(i % 3 == 0) as usize].insert(hash ^ (hash >> 32));
+            }
+            let [mut counter, other] = counters;
+            counter.combine(&other);
+            let error = counter.estimate() / num_hashes as f64 - 1.0;
+            assert!(error.abs() < 2e-3, "{error} for {num_hashes}");
+        }
     }
 }

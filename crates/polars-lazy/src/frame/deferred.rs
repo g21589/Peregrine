@@ -74,6 +74,113 @@ pub(super) fn make_sorts_stable(top: Node, flags: OptFlags, ir: &mut Arena<IR>) 
     }
 }
 
+/// Returns groups and distinct values in the order in which the in-memory engine returns them, even
+/// if the plan leaves the order open. That engine returns them in any order only if the values are
+/// not sorted, except for boolean keys.
+pub(super) fn keep_order(top: Node, ir: &mut Arena<IR>, exprs: &mut Arena<AExpr>) {
+    let nodes: Vec<Node> = ir.iter(top).map(|(node, _)| node).collect();
+    for node in nodes {
+        match ir.get(node) {
+            IR::GroupBy {
+                input,
+                keys,
+                aggs,
+                maintain_order: false,
+                apply: None,
+                options,
+                ..
+            } if !options.is_rolling()
+                && !options.is_dynamic()
+                && let [key] = keys.as_slice() =>
+            {
+                let schema = ir.get(node).schema(ir);
+                let is_bool = (schema.get(key.output_name())).is_some_and(|dtype| dtype.is_bool());
+                let is_sorted = may_be_computed_sorted(*input, key.node(), ir, exprs);
+                if !is_sorted && !is_bool {
+                    continue;
+                }
+                let has_nested = aggs
+                    .iter()
+                    .any(|e| (schema.get(e.output_name())).is_none_or(|dtype| dtype.is_nested()));
+                let order = match exprs.get(key.node()) {
+                    // Sorting large lists takes more memory than sorting the rows.
+                    _ if has_nested && !is_bool => None,
+                    // That engine uses the streaming engine for these, which returns two groups in
+                    // the order of their first rows.
+                    AExpr::Column(name)
+                        if is_bool
+                            && matches!(
+                                sorted_flag(*input, name, ir, exprs),
+                                None | Some(IsSorted::Not)
+                            )
+                            && can_pre_agg_exprs(aggs, exprs, &ir.get(*input).schema(ir)) =>
+                    {
+                        None
+                    },
+                    // It groups booleans by their value, whether they are sorted or not.
+                    _ if is_bool => Some((false, false)),
+                    AExpr::Column(name) => sort_of(*input, name, ir, exprs),
+                    _ => None,
+                };
+                let Some((descending, nulls_last)) = order else {
+                    if let IR::GroupBy { maintain_order, .. } = ir.get_mut(node) {
+                        *maintain_order = true;
+                    }
+                    continue;
+                };
+                // Sort the groups. Then the optimizer can remove the sort of the rows.
+                let name = key.output_name().clone();
+                let by = AExprBuilder::col(name.clone(), exprs).expr_ir(name);
+                let groups = ir.get(node).clone();
+                let input = ir.add(groups);
+                let sort_options = SortMultipleOptions::default()
+                    .with_order_descending(descending)
+                    .with_nulls_last(nulls_last);
+                ir.replace(
+                    node,
+                    IR::Sort {
+                        input,
+                        by_column: vec![by],
+                        slice: None,
+                        sort_options,
+                    },
+                );
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Returns groups in the order of the rows if the key is a sorted column of a DataFrame. The streaming
+/// engine always does that, but does not know that a deferred DataFrame is sorted.
+pub(super) fn keep_order_of_frames(top: Node, ir: &mut Arena<IR>, exprs: &Arena<AExpr>) {
+    fn is_sorted(node: Node, name: &PlSmallStr, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool {
+        if let IR::Scan { scan_type, .. } = ir.get(node) {
+            return match scan_type.as_ref() {
+                FileScanIR::Anonymous { options, function } => derived(options, function)
+                    .and_then(|derived| derived.sorted_flag(name))
+                    .is_some_and(|flag| flag != IsSorted::Not),
+                _ => false,
+            };
+        }
+        same_column(node, name, ir, exprs)
+            .is_some_and(|(input, name)| is_sorted(input, name, ir, exprs))
+    }
+
+    let nodes: Vec<Node> = ir.iter(top).map(|(node, _)| node).collect();
+    for node in nodes {
+        if let IR::GroupBy { input, keys, .. } = ir.get(node)
+            && let [key] = keys.as_slice()
+            && is_elementwise_rec(key.node(), exprs)
+            && aexpr_to_leaf_names_iter(key.node(), exprs)
+                .any(|name| is_sorted(*input, name, ir, exprs))
+            && let IR::GroupBy { maintain_order, .. } = ir.get_mut(node)
+        {
+            *maintain_order = true;
+        }
+    }
+}
+
 /// Tells the streaming engine which group-bys it has to aggregate as the in-memory engine does.
 pub(super) fn mark_in_memory_groups(top: Node, ir: &mut Arena<IR>, exprs: &Arena<AExpr>) {
     let nodes: Vec<Node> = ir.iter(top).map(|(node, _)| node).collect();
@@ -115,8 +222,10 @@ fn engine_for_eager(ldf: &LazyFrame) -> PolarsResult<(Engine, OptFlags)> {
     let mut nodes = plan.lp_arena.iter(plan.lp_top);
     let can_stream = nodes.all(|(_, node)| can_stream(node, &plan));
     let picks_rows = |node: &IR| {
-        let mut exprs = node.exprs();
-        exprs.any(|e| has_aexpr(e.node(), &plan.expr_arena, |ae| picked_by(ae).is_some()))
+        node.exprs().any(|e| {
+            has_aexpr(e.node(), &plan.expr_arena, |ae| picked_by(ae).is_some())
+                || !unordered_values(e.node(), &plan.expr_arena).is_empty()
+        })
     };
     let sees_input_order = !can_stream
         || (plan.lp_arena.iter(plan.lp_top))
@@ -149,6 +258,21 @@ fn may_be_flagged_as_sorted(
     let computed = match ir.get(node) {
         IR::Filter { input, .. } | IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
             return in_input(*input, name);
+        },
+        IR::Distinct { input, .. } => return in_input(*input, name),
+        IR::GroupBy {
+            input,
+            keys,
+            maintain_order,
+            options,
+            apply: None,
+            ..
+        } if !options.is_rolling() && !options.is_dynamic() => {
+            match keys.iter().find(|key| key.output_name() == name) {
+                Some(_) if keys.len() > 1 && !maintain_order => return false,
+                Some(key) => Some((*input, key)),
+                None => return true,
+            }
         },
         IR::HConcat { inputs, .. } => {
             return inputs
@@ -252,6 +376,96 @@ fn may_be_flagged_as_sorted(
         || leaves.any(|name| may_be_flagged_as_sorted(input, name, None, ir, exprs, seen))
 }
 
+/// Whether the result of an expression can carry the flag that it is sorted.
+fn may_be_computed_sorted(input: Node, expr: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool {
+    if let AExpr::Column(name) = exprs.get(expr) {
+        return sorted_flag(input, name, ir, exprs) != Some(IsSorted::Not);
+    }
+    let may_be_flagged =
+        |name| may_be_flagged_as_sorted(input, name, None, ir, exprs, &mut Default::default());
+    !is_elementwise_rec(expr, exprs) || aexpr_to_leaf_names_iter(expr, exprs).any(may_be_flagged)
+}
+
+/// The column of the input that a column of a node has all or some of the values of, in the same order
+/// and with the same flag.
+fn same_column<'a>(
+    node: Node,
+    name: &'a PlSmallStr,
+    ir: &'a Arena<IR>,
+    exprs: &'a Arena<AExpr>,
+) -> Option<(Node, &'a PlSmallStr)> {
+    let computed = |new: &'a [ExprIR]| new.iter().find(|e| e.output_name() == name);
+    let source = |e: &ExprIR| match exprs.get(e.node()) {
+        AExpr::Column(name) => Some(name),
+        _ => None,
+    };
+    match ir.get(node) {
+        IR::Filter { input, .. } | IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
+            Some((*input, name))
+        },
+        IR::Select { input, expr, .. } => Some((*input, source(computed(expr)?)?)),
+        IR::HStack {
+            input, exprs: new, ..
+        } => match computed(new) {
+            Some(new) => Some((*input, source(new)?)),
+            None => Some((*input, name)),
+        },
+        // The groups are in the order of their first rows if there is one, and if the key is sorted.
+        IR::GroupBy {
+            input,
+            keys,
+            schema,
+            maintain_order,
+            options,
+            apply: None,
+            ..
+        } if !options.is_rolling()
+            && !options.is_dynamic()
+            && (*maintain_order || (keys.len() == 1 && !schema.get(name)?.is_bool())) =>
+        {
+            Some((*input, source(computed(keys)?)?))
+        },
+        IR::Distinct { input, options } => {
+            let is_ordered = options.maintain_order
+                || (options.subset.as_deref() == Some(std::slice::from_ref(name))
+                    && !ir.get(*input).schema(ir).get(name)?.is_bool());
+            is_ordered.then_some((*input, name))
+        },
+        _ => None,
+    }
+}
+
+/// The sort in the plan that a column is sorted by: whether it is descending, and whether nulls come
+/// last.
+fn sort_of(
+    node: Node,
+    name: &PlSmallStr,
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+) -> Option<(bool, bool)> {
+    if let Some((input, name)) = same_column(node, name, ir, exprs) {
+        return sort_of(input, name, ir, exprs);
+    }
+    match ir.get(node) {
+        IR::Sort {
+            by_column,
+            sort_options,
+            ..
+        } if matches!(exprs.get(by_column[0].node()), AExpr::Column(by) if by == name) => {
+            Some((sort_options.descending[0], sort_options.nulls_last[0]))
+        },
+        IR::Scan { scan_type, .. } => {
+            let FileScanIR::Anonymous { options, function } = scan_type.as_ref() else {
+                return None;
+            };
+            let derived = derived(options, function)?;
+            let plan = (!derived.is_table).then(|| derived.optimized_plan())??;
+            sort_of(plan.lp_top, name, &plan.lp_arena, &plan.expr_arena)
+        },
+        _ => None,
+    }
+}
+
 /// How the in-memory engine would flag a column, or `None` if that is not known.
 fn sorted_flag(
     node: Node,
@@ -259,22 +473,10 @@ fn sorted_flag(
     ir: &Arena<IR>,
     exprs: &Arena<AExpr>,
 ) -> Option<IsSorted> {
-    let in_input = |input: Node, name| sorted_flag(input, name, ir, exprs);
-    let new_column = |input: Node, new: &[ExprIR]| {
-        let new = new.iter().find(|e| e.output_name() == name)?;
-        match exprs.get(new.node()) {
-            AExpr::Column(name) => Some(in_input(input, name)),
-            _ => Some(None),
-        }
-    };
+    if let Some((input, name)) = same_column(node, name, ir, exprs) {
+        return sorted_flag(input, name, ir, exprs);
+    }
     let known = match ir.get(node) {
-        IR::Filter { input, .. } | IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
-            in_input(*input, name)
-        },
-        IR::Select { input, expr, .. } => new_column(*input, expr).flatten(),
-        IR::HStack {
-            input, exprs: new, ..
-        } => new_column(*input, new).unwrap_or_else(|| in_input(*input, name)),
         IR::Sort {
             input,
             by_column,
@@ -414,6 +616,13 @@ fn in_memory_aggregation(
 ) -> Option<InMemoryAggregation> {
     let schema = ir.get(input).schema(ir);
     let (mut is_required, mut picks_rows) = (false, false);
+    for node in (aggs.iter()).flat_map(|agg| unordered_values(agg.node(), exprs)) {
+        // Their order depends on the order of the rows and on the flags.
+        (is_required, picks_rows) = (true, true);
+        for name in aexpr_to_leaf_names_iter(node, exprs) {
+            sorted_flag(input, name, ir, exprs)?;
+        }
+    }
     for (_, ae) in aggs.iter().flat_map(|agg| exprs.iter(agg.node())) {
         is_required |= aggregates_groups_otherwise(ae, &schema, exprs);
         let Some((by, is_max)) = picked_by(ae) else {
@@ -499,8 +708,33 @@ fn aggregates_the_same(node: &IR, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool 
     let schema = ir.get(input).schema(ir);
     let nodes = || node.exprs().flat_map(|e| exprs.iter(e.node()));
     let has_groups = nodes().any(|(_, ae)| matches!(ae, AExpr::Over { .. }));
+    // The in-memory engine returns distinct values in a certain order if they are numbers or sorted.
+    let is_in_any_order = |node: Node| match exprs.get(node) {
+        AExpr::Function {
+            input: values,
+            function: IRFunctionExpr::Unique(_),
+            ..
+        } => (values[0].dtype(&schema, exprs))
+            .is_ok_and(|dtype| dtype.is_string() || dtype.is_binary() || dtype.is_nested()),
+        #[cfg(feature = "dtype-struct")]
+        AExpr::Function {
+            input: values,
+            function: IRFunctionExpr::ValueCounts { .. },
+            ..
+        } => !may_be_computed_sorted(input, values[0].node(), ir, exprs),
+        _ => true,
+    };
+    let mut exprs_ = node.exprs();
+    if !exprs_.all(|e| {
+        unordered_values(e.node(), exprs)
+            .into_iter()
+            .all(is_in_any_order)
+    }) {
+        return false;
+    }
     nodes().all(|(_, ae)| {
         !is_estimate(ae)
+            && !picks_ties_otherwise(ae)
             && !overflows_otherwise(ae, &schema, exprs)
             && !(has_groups && aggregates_groups_otherwise(ae, &schema, exprs))
             && picked_by(ae).is_none_or(|(by, _)| is_flagged(input, by, ir, exprs) == Some(false))
@@ -1946,6 +2180,53 @@ fn has_unordered_values(ae: &AExpr) -> bool {
         },
         _ => false,
     }
+}
+
+/// Whether an expression picks others of the rows with equal values than the in-memory engine, which
+/// always picks the same ones.
+fn picks_ties_otherwise(ae: &AExpr) -> bool {
+    match ae {
+        #[cfg(feature = "top_k")]
+        AExpr::Function {
+            function: IRFunctionExpr::TopKBy { .. },
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+/// The functions in an expression that return distinct values in any order, unless their order does
+/// not matter for the result.
+fn unordered_values(expr: Node, exprs: &Arena<AExpr>) -> Vec<Node> {
+    use IRFunctionExpr as F;
+    let mut found = Vec::new();
+    let mut stack = vec![(expr, true)];
+    while let Some((node, is_observed)) = stack.pop() {
+        let ae = exprs.get(node);
+        if is_observed && has_unordered_values(ae) {
+            found.push(node);
+        }
+        let is_observed = match ae {
+            AExpr::Sort { .. } => false,
+            AExpr::Agg(
+                IRAggExpr::Min { .. }
+                | IRAggExpr::Max { .. }
+                | IRAggExpr::NUnique(_)
+                | IRAggExpr::Count { .. },
+            ) => false,
+            AExpr::Function {
+                function: F::Unique(false),
+                ..
+            } => false,
+            AExpr::Cast { .. } => is_observed,
+            AExpr::Function { options, .. } if options.is_elementwise() => is_observed,
+            _ => true,
+        };
+        let mut children = Vec::new();
+        ae.children_rev(&mut children);
+        stack.extend(children.into_iter().map(|child| (child, is_observed)));
+    }
+    found
 }
 
 /// Whether an expression that does not depend on the rows of its input, such as a Series or a range,

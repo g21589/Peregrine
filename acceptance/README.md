@@ -59,11 +59,13 @@ infinities, equal values, empty and constant groups, sorted keys and values, and
 .venv/bin/python -m acceptance group-by --candidate-python path/to/python --candidate-module peregrine
 ```
 
-This runs about 7,000 cases for each source of the DataFrame, once with the default settings and
+This runs about 8,400 cases for each source of the DataFrame, once with the default settings and
 once with the data divided into many small parts. Each result has to be identical to that of Polars,
-except that floats may be rounded differently if they come from sums. `acceptance/exact_statistics.py`
-computes 73 statistics of each group, 42 of them quantiles, a second time from their definitions, in
-exact arithmetic, so that an error of Polars itself would be noticed too.
+except that floats may be rounded differently if they come from sums. About 1,500 of the cases
+compare the order of groups and distinct values too, where Polars always returns the same.
+`acceptance/exact_statistics.py` computes 73 statistics of each group, 42 of them quantiles, a
+second time from their definitions, in exact arithmetic, so that an error of Polars itself would be
+noticed too.
 
 The Polars unit tests need its development requirements in both environments, from
 `py-polars/requirements-dev.txt` at the tag `py-2.2.0`. They also install

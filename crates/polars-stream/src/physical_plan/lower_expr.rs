@@ -866,7 +866,7 @@ fn lower_exprs_with_ctx(
                 //    ).alias(name)
                 //      ->
                 //    .select(expr.alias(name))
-                //    .group_by(name)
+                //    .group_by(name, maintain_order=sort)
                 //      .agg(count_name = pl.len())
                 //    [.sort(count_name, descending=True)]
                 //    [.with_columns(count_name / count_name.sum())]
@@ -897,7 +897,9 @@ fn lower_exprs_with_ctx(
                     &keys,
                     &aggs,
                     group_by_output_schema,
-                    false,
+                    // As in the in-memory engine, so that values with the same count have the
+                    // same order.
+                    sort,
                     Default::default(),
                     None,
                     ctx.expr_arena,

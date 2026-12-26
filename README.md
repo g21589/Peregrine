@@ -113,9 +113,15 @@ give the same results with Peregrine as with Polars.
   Everything else that can follow a `group_by` gives the same result, also which of several rows
   with the same value `min_by`, `arg_max` or `sort_by(...).last()` pick.
   `python -m acceptance group-by` [checks this](acceptance/README.md#running).
+- Polars returns the groups of a `group_by` in another order each time, unless the key is sorted
+  or `maintain_order=True` is set. Where the order is the same each time, Peregrine returns the
+  same: the groups of a sorted key, two groups of a boolean key, and the values of `unique()` and
+  `value_counts(sort=True)`. With a few groups that are not sorted, Polars often returns the
+  same order each time on one computer, and another one on a computer with more or fewer cores.
+  Peregrine does not follow that.
 - Where Polars leaves the row order open, it can differ if a DataFrame was not read into
-  memory. This affects rows with equal keys in `top_k` and `bottom_k`, and joins on two
-  columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on
+  memory. This affects rows with equal keys if `top_k` and `bottom_k` go by text or by a sorted
+  column, and joins on two columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on
   it. A descending sort can order equal keys differently after `pl.concat` of several filtered
   DataFrames that each have one row or none left.
 - The streaming engine of Polars does not notice when `rolling` gets unsorted data from

@@ -575,7 +575,10 @@ impl LazyFrame {
         if is_deferred {
             opt_flags -= OptFlags::EAGER;
             deferred::make_sorts_stable(root, opt_flags, ir_arena);
+            deferred::keep_order(root, ir_arena, expr_arena);
             deferred::mark_in_memory_groups(root, ir_arena, expr_arena);
+        } else {
+            deferred::keep_order_of_frames(root, ir_arena, expr_arena);
         }
 
         let lp_top = optimize(
