@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import polars as pl
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.testing import assert_series_equal
 
 
 def test_all_horizontal_expansion() -> None:

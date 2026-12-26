@@ -4,14 +4,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 ENGINES: list[EngineType] = ["in-memory", "streaming"]

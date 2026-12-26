@@ -7,17 +7,17 @@ import pytest
 from hypothesis import given
 from hypothesis.strategies import booleans
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import ArgumentRemovedError, ComputeError, ShapeError
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import series
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import ArgumentRemovedError, ComputeError, ShapeError
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import series
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
     from pathlib import Path
 
-    from polars._typing import IntoExpr
+    from peregrine._typing import IntoExpr
 
     class TopKFunction(Protocol):
         """Function signature of `DataFrame.top_k` / `DataFrame.bottom_k`."""

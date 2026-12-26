@@ -1,8 +1,8 @@
 import pytest
 
-from polars._utils.various import parse_version
-from polars._warnings import issue_warning
-from polars.exceptions import PerformanceWarning
+from peregrine._utils.various import parse_version
+from peregrine._warnings import issue_warning
+from peregrine.exceptions import PerformanceWarning
 
 
 def test_issue_warning() -> None:

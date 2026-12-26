@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-import polars as pl
-from polars import selectors as cs
+import peregrine as pl
+from peregrine import selectors as cs
 
 # set a maximum cutoff at 0.5 secs; note that we are typically much faster
 # than this (more like ~0.07 secs, depending on hardware), but we allow a
@@ -18,7 +18,7 @@ MAX_ALLOWED_IMPORT_TIME = 500_000  # << microseconds
 
 def _import_time_from_frame(tm: pl.DataFrame) -> int:
     return int(
-        tm.filter(pl.col("import").str.strip_chars() == "polars")
+        tm.filter(pl.col("import").str.strip_chars() == "peregrine")
         .select("cumulative_time")
         .item()
     )
@@ -27,7 +27,7 @@ def _import_time_from_frame(tm: pl.DataFrame) -> int:
 def _import_timings() -> bytes:
     # assemble suitable command to get polars module import timing;
     # run in a separate process to ensure clean timing results.
-    cmd = f'{sys.executable} -S -X importtime -c "import polars"'
+    cmd = f'{sys.executable} -S -X importtime -c "import peregrine"'
     python_path = (
         f"{Path(pl.__file__).parent.parent}:{Path(pl._plr.__file__).parent.parent}"
     )
@@ -113,7 +113,7 @@ def test_unknown_extension_type_behavior_invalid_does_not_panic_27004() -> None:
         f"{Path(pl.__file__).parent.parent}:{Path(pl._plr.__file__).parent.parent}"
     )
     result = subprocess.run(
-        [sys.executable, "-W", "always", "-c", "import polars"],
+        [sys.executable, "-W", "always", "-c", "import peregrine"],
         capture_output=True,
         text=True,
         env={

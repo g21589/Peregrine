@@ -10,16 +10,16 @@ import numpy as np
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.testing import assert_frame_equal
-from polars.testing.parametric.strategies import series
-from polars.testing.parametric.strategies.core import dataframes
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.parametric.strategies import series
+from peregrine.testing.parametric.strategies.core import dataframes
 from tests.unit.conftest import NUMERIC_DTYPES, TEMPORAL_DTYPES
 
 if TYPE_CHECKING:
     from hypothesis.strategies import DrawFn, SearchStrategy
 
-    from polars._typing import EngineType, PolarsDataType
+    from peregrine._typing import EngineType, PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 

@@ -2,8 +2,8 @@ import io
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError
+import peregrine as pl
+from peregrine.exceptions import ComputeError
 
 
 @pytest.mark.parametrize(

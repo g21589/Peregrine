@@ -20,14 +20,14 @@ from sqlalchemy import Integer, MetaData, Table, func, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.sql.expression import cast as alchemy_cast
 
-import polars as pl
-from polars._utils.various import parse_version
-from polars.exceptions import DuplicateError, UnsuitableSQLError
-from polars.io.database import _executor
-from polars.io.database._arrow_registry import ARROW_DRIVER_REGISTRY
-from polars.io.database._cursor_proxies import OracleCursorProxy
-from polars.io.database._executor import ConnectionExecutor
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine._utils.various import parse_version
+from peregrine.exceptions import DuplicateError, UnsuitableSQLError
+from peregrine.io.database import _executor
+from peregrine.io.database._arrow_registry import ARROW_DRIVER_REGISTRY
+from peregrine.io.database._cursor_proxies import OracleCursorProxy
+from peregrine.io.database._executor import ConnectionExecutor
+from peregrine.testing import assert_frame_equal, assert_series_equal
 from tests.unit.io.database.conftest import create_sqlite_engine
 
 if TYPE_CHECKING:
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
     from sqlalchemy.engine import Engine
 
-    from polars._typing import (
+    from peregrine._typing import (
         DbReadEngine,
         SchemaDefinition,
         SchemaDict,
@@ -1257,7 +1257,7 @@ def test_read_database_exceptions(
 ) -> None:
     # ignore ADBC drivers installed on this machine (e.g. with `dbc`)
     monkeypatch.setattr(
-        "polars.io.database._utils._find_installed_adbc_driver", lambda _: None
+        "peregrine.io.database._utils._find_installed_adbc_driver", lambda _: None
     )
     if read_method == "read_database_uri":
         conn = f"{protocol}://test" if isinstance(protocol, str) else protocol
@@ -1348,8 +1348,8 @@ def test_sqlalchemy_row_init(sqlite_engine: Engine) -> None:
             assert_series_equal(expected_series, s)
 
 
-@patch("polars.DataFrame")
-@patch("polars.io.database._utils.import_optional")
+@patch("peregrine.DataFrame")
+@patch("peregrine.io.database._utils.import_optional")
 def test_read_database_uri_pre_execution_query_success(
     import_mock: Mock, DataFrame_mock: Mock
 ) -> None:
@@ -1372,7 +1372,7 @@ def test_read_database_uri_pre_execution_query_success(
     )
 
 
-@patch("polars.io.database._utils.import_optional")
+@patch("peregrine.io.database._utils.import_optional")
 def test_read_database_uri_pre_execution_not_supported_exception(
     import_mock: Mock,
 ) -> None:
@@ -1395,8 +1395,8 @@ def test_read_database_uri_pre_execution_not_supported_exception(
         )
 
 
-@patch("polars.DataFrame")
-@patch("polars.io.database._utils.import_optional")
+@patch("peregrine.DataFrame")
+@patch("peregrine.io.database._utils.import_optional")
 def test_read_database_uri_pre_execution_query_not_supported_success(
     import_mock: Mock, DataFrame_mock: Mock
 ) -> None:
@@ -1488,7 +1488,7 @@ def test_read_database_duckdb_uses_arrow(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_adbc_manifest_driver_options(
     driver_name: str, uri: str, expected: dict[str, str]
 ) -> None:
-    from polars.io.database._utils import _adbc_db_kwargs
+    from peregrine.io.database._utils import _adbc_db_kwargs
 
     assert _adbc_db_kwargs(driver_name, uri) == expected
 
@@ -1498,7 +1498,7 @@ def test_adbc_manifest_driver_bare_names_only(
 ) -> None:
     # the URI's scheme is looked up as a driver name, never as a path, manifest or
     # library: `find_adbc_driver` would load those
-    from polars.io.database._utils import _find_installed_adbc_driver
+    from peregrine.io.database._utils import _find_installed_adbc_driver
 
     calls: list[str] = []
 

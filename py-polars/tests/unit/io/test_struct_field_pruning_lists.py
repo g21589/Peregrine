@@ -9,8 +9,8 @@ import pyarrow.feather as feather
 import pyarrow.parquet as pq
 import pytest
 
-import polars as pl
-from polars.exceptions import PolarsError
+import peregrine as pl
+from peregrine.exceptions import PolarsError
 from tests.unit.io.test_struct_field_pruning import (
     NO_PUSHDOWN,
     assert_engines_equal,

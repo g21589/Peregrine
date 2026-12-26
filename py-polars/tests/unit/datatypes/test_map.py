@@ -10,17 +10,17 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import ComputeError, InvalidOperationError, SchemaError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import ComputeError, InvalidOperationError, SchemaError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
     from typing import IO
 
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 MAP = pl.Map(pl.String, pl.Int64)
 FLOAT_MAP = pl.Map(pl.String, pl.Float64)

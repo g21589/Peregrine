@@ -17,12 +17,12 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars._plr import PySeries
-from polars._utils.construction import iterable_to_pydf
-from polars.datatypes import DTYPE_TEMPORAL_UNITS
-from polars.exceptions import (
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine._plr import PySeries
+from peregrine._utils.construction import iterable_to_pydf
+from peregrine.datatypes import DTYPE_TEMPORAL_UNITS
+from peregrine.exceptions import (
     AttributeRemovedError,
     ColumnNotFoundError,
     ComputeError,
@@ -31,7 +31,7 @@ from polars.exceptions import (
     OutOfBoundsError,
     ShapeError,
 )
-from polars.testing import (
+from peregrine.testing import (
     assert_frame_equal,
     assert_frame_not_equal,
     assert_series_equal,
@@ -41,8 +41,8 @@ from tests.unit.conftest import FLOAT_DTYPES, INTEGER_DTYPES
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
-    from polars import Expr
-    from polars._typing import JoinStrategy, PolarsDataType, UniqueKeepStrategy
+    from peregrine import Expr
+    from peregrine._typing import JoinStrategy, PolarsDataType, UniqueKeepStrategy
     from tests.conftest import PlMonkeyPatch
 
 

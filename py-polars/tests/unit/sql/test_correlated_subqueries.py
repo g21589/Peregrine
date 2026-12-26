@@ -6,15 +6,15 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 
@@ -835,7 +835,7 @@ def test_correlated_aggregate_computed_equality_per_row(predicate: str) -> None:
 def _counting_source(
     df: pl.DataFrame, on_batch: Callable[[pl.DataFrame], None]
 ) -> pl.LazyFrame:
-    from polars.io.plugins import register_io_source
+    from peregrine.io.plugins import register_io_source
 
     def source(
         with_columns: list[str] | None,

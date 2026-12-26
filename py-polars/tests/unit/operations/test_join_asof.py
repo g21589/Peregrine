@@ -15,16 +15,16 @@ import numpy as np
 import pytest
 from hypothesis import given
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import DuplicateError, InvalidOperationError
-from polars.testing import assert_frame_equal
-from polars.testing.parametric.strategies.core import dataframes
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import DuplicateError, InvalidOperationError
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.parametric.strategies.core import dataframes
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import AsofJoinStrategy, EngineType, PolarsIntegerType
+    from peregrine._typing import AsofJoinStrategy, EngineType, PolarsIntegerType
     from tests.conftest import PlMonkeyPatch
 
 

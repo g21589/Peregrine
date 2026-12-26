@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from polars._utils.cache import LRUCache
+from peregrine._utils.cache import LRUCache
 
 
 def test_init() -> None:

@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import TimeUnit
+    from peregrine._typing import TimeUnit
 
 
 def test_replace_expr_datetime() -> None:

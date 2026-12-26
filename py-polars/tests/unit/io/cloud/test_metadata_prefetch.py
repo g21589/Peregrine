@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch
@@ -154,8 +154,8 @@ class S3ParquetDataset:
         return lf, "v1"
 
     def new_lazyframe(self, resolve_heavy_sources: int | None) -> pl.LazyFrame:
-        from polars._plr import PyLazyFrame
-        from polars._utils.wrap import wrap_ldf
+        from peregrine._plr import PyLazyFrame
+        from peregrine._utils.wrap import wrap_ldf
 
         return wrap_ldf(
             PyLazyFrame.new_from_dataset_object(

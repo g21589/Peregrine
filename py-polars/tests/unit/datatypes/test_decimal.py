@@ -12,14 +12,14 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 import pyarrow as pa
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError, InvalidOperationError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 

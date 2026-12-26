@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-from polars.exceptions import InvalidOperationError, ShapeError
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import InvalidOperationError, ShapeError
+from peregrine.testing import assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
 
 # A single row, so that every non-scalar argument has the length of a scalar at runtime.
 FRAME = pl.DataFrame(

@@ -1,8 +1,8 @@
 import pytest
 
-import polars as pl
-from polars.exceptions import ShapeError
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ShapeError
+from peregrine.testing import assert_series_equal
 
 
 def test_concat_arr() -> None:

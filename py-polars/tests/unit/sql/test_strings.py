@@ -8,14 +8,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars.exceptions import (
+import peregrine as pl
+from peregrine.exceptions import (
     ComputeError,
     InvalidOperationError,
     SQLInterfaceError,
     SQLSyntaxError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:

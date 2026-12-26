@@ -1,7 +1,7 @@
 import pytest
 
-import polars as pl
-from polars.exceptions import ColumnNotFoundError, SQLInterfaceError
+import peregrine as pl
+from peregrine.exceptions import ColumnNotFoundError, SQLInterfaceError
 from tests.unit.sql import assert_sql_matches
 
 

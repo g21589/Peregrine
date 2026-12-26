@@ -6,13 +6,13 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import ColumnNotFoundError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import ColumnNotFoundError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 
 def test_unique_predicate_pd() -> None:

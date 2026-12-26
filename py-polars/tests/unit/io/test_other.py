@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ArgumentRemovedError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ArgumentRemovedError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable

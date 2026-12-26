@@ -4,8 +4,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from polars._utils.unstable import issue_unstable_warning, unstable
-from polars.exceptions import UnstableWarning
+from peregrine._utils.unstable import issue_unstable_warning, unstable
+from peregrine.exceptions import UnstableWarning
 
 if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch

@@ -826,7 +826,7 @@ fn load_iceberg_puffin_deletes(puffin_bytes: Buffer<u8>) -> PolarsResult<PuffinD
             Python::attach(|py| {
                 use pyo3::types::PyAnyMethods;
 
-                py.import("polars.io.iceberg._utils")
+                py.import("peregrine.io.iceberg._utils")
                     .unwrap()
                     .getattr("load_puffin_deletion_file")
                     .unwrap()

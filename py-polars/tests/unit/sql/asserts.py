@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-import polars as pl
-from polars.datatypes.group import FLOAT_DTYPES, INTEGER_DTYPES
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.datatypes.group import FLOAT_DTYPES, INTEGER_DTYPES
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
-    from polars._typing import EngineType, PolarsDataType
+    from peregrine._typing import EngineType, PolarsDataType
 
 
 _POLARS_TO_SQLITE_: dict[PolarsDataType, str] = {
@@ -133,7 +133,7 @@ def assert_sql_matches(
 
     Examples
     --------
-    >>> import polars as pl
+    >>> import peregrine as pl
     >>> from tests.unit.sql import assert_sql_matches
 
     Confirm that a given SQL query against a single frame returns the same

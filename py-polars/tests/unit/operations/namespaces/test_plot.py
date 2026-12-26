@@ -1,6 +1,6 @@
 import altair as alt
 
-import polars as pl
+import peregrine as pl
 
 
 def test_dataframe_plot() -> None:

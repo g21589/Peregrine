@@ -6,11 +6,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import ClosedInterval, PolarsDataType, TimeUnit
+    from peregrine._typing import ClosedInterval, PolarsDataType, TimeUnit
 
 
 @pytest.mark.parametrize("low", ["start", pl.col("start")])

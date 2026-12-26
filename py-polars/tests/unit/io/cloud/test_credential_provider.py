@@ -10,16 +10,16 @@ from unittest.mock import Mock
 
 import pytest
 
-import polars as pl
-import polars.io.cloud.credential_provider
-import polars.io.cloud.credential_provider._builder as credential_provider_builder
-from polars.io.cloud._utils import NoPickleOption
-from polars.io.cloud.credential_provider._builder import (
+import peregrine as pl
+import peregrine.io.cloud.credential_provider
+import peregrine.io.cloud.credential_provider._builder as credential_provider_builder
+from peregrine.io.cloud._utils import NoPickleOption
+from peregrine.io.cloud.credential_provider._builder import (
     AutoInit,
     CredentialProviderBuilder,
     _init_credential_provider_builder,
 )
-from polars.io.cloud.credential_provider._providers import (
+from peregrine.io.cloud.credential_provider._providers import (
     CachedCredentialProvider,
     CachingCredentialProvider,
     UserProvidedGCPToken,
@@ -42,7 +42,9 @@ def test_credential_provider_scan(io_func: Any, plmonkeypatch: PlMonkeyPatch) ->
     def raises(*_: None, **__: None) -> None:
         raise AssertionError(err_magic)
 
-    from polars.io.cloud.credential_provider._builder import CredentialProviderBuilder
+    from peregrine.io.cloud.credential_provider._builder import (
+        CredentialProviderBuilder,
+    )
 
     plmonkeypatch.setattr(CredentialProviderBuilder, "__init__", raises)
 
@@ -75,13 +77,16 @@ def test_credential_provider_scan(io_func: Any, plmonkeypatch: PlMonkeyPatch) ->
 @pytest.mark.parametrize(
     ("provider_class", "path"),
     [
-        (polars.io.cloud.credential_provider.CredentialProviderAWS, "s3://.../..."),
-        (polars.io.cloud.credential_provider.CredentialProviderGCP, "gs://.../..."),
-        (polars.io.cloud.credential_provider.CredentialProviderAzure, "az://.../..."),
+        (peregrine.io.cloud.credential_provider.CredentialProviderAWS, "s3://.../..."),
+        (peregrine.io.cloud.credential_provider.CredentialProviderGCP, "gs://.../..."),
+        (
+            peregrine.io.cloud.credential_provider.CredentialProviderAzure,
+            "az://.../...",
+        ),
     ],
 )
 def test_credential_provider_serialization_auto_init(
-    provider_class: polars.io.cloud.credential_provider.CredentialProvider,
+    provider_class: peregrine.io.cloud.credential_provider.CredentialProvider,
     path: str,
     plmonkeypatch: PlMonkeyPatch,
 ) -> None:
@@ -182,7 +187,7 @@ def test_credential_provider_not_plain_config() -> None:
 
     # Arguments the Rust-side config doesn't hold must not be dropped.
     v = AutoInit(
-        polars.io.cloud.credential_provider.CredentialProviderAWS,
+        peregrine.io.cloud.credential_provider.CredentialProviderAWS,
         assume_role={"RoleArn": "..."},
     )
     assert v.to_config_json() is None
@@ -1111,11 +1116,11 @@ def test_cache_user_credential_provider(plmonkeypatch: PlMonkeyPatch) -> None:
 
 @pytest.mark.slow
 def test_credential_provider_global_config(plmonkeypatch: PlMonkeyPatch) -> None:
-    import polars as pl
-    import polars.io.cloud.credential_provider._builder
+    import peregrine as pl
+    import peregrine.io.cloud.credential_provider._builder
 
     plmonkeypatch.setattr(
-        polars.io.cloud.credential_provider._builder,
+        peregrine.io.cloud.credential_provider._builder,
         "DEFAULT_CREDENTIAL_PROVIDER",
         None,
     )

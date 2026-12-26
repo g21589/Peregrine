@@ -11,19 +11,19 @@ from typing import IO, TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-from polars import _plr as plr
-from polars.exceptions import UnstableWarning
-from polars.lazyframe import engine_config
-from polars.lazyframe.engine import _LocalEngine
-from polars.lazyframe.engine_config import _eager_engine, _select_engine
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine import _plr as plr
+from peregrine.exceptions import UnstableWarning
+from peregrine.lazyframe import engine_config
+from peregrine.lazyframe.engine import _LocalEngine
+from peregrine.lazyframe.engine_config import _eager_engine, _select_engine
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from pathlib import Path
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 
@@ -118,7 +118,7 @@ def test_collect_batches_accepts_gpu_engine_object(lf: pl.LazyFrame) -> None:
     ],
 )
 def test_select_engine(spelling: EngineType, expected: str) -> None:
-    if os.environ.get("POLARS_ENGINE_AFFINITY") is not None:
+    if os.environ.get("PEREGRINE_ENGINE_AFFINITY") is not None:
         pytest.skip(
             "POLARS_ENGINE_AFFINITY is set; this may override the test's expectations"
         )
@@ -425,10 +425,10 @@ def test_object_engine_affinity_clears_the_env_var() -> None:
     # POLARS_ENGINE_AFFINITY, and a name must not be shadowed by a stale object.
     pl.Config.set_engine_affinity("streaming")
     pl.Config.set_engine_affinity(pl.GPUEngine())
-    assert os.environ.get("POLARS_ENGINE_AFFINITY") is None
+    assert os.environ.get("PEREGRINE_ENGINE_AFFINITY") is None
 
     pl.Config.set_engine_affinity("streaming")
-    assert os.environ["POLARS_ENGINE_AFFINITY"] == "streaming"
+    assert os.environ["PEREGRINE_ENGINE_AFFINITY"] == "streaming"
     assert _select_engine("auto").name == "streaming"
 
 
@@ -480,7 +480,7 @@ def test_object_engine_affinity_drives_collect(lf: pl.LazyFrame) -> None:
 
 
 def test_runtime_only_options_are_scoped_by_config() -> None:
-    import polars.io.cloud.credential_provider._builder as builder
+    import peregrine.io.cloud.credential_provider._builder as builder
 
     assert builder.DEFAULT_CREDENTIAL_PROVIDER == "auto"
     with pl.Config(default_credential_provider=None):
@@ -498,7 +498,7 @@ def test_runtime_only_options_are_scoped_by_config() -> None:
 
 
 def test_restore_defaults_resets_runtime_only_options() -> None:
-    import polars.io.cloud.credential_provider._builder as builder
+    import peregrine.io.cloud.credential_provider._builder as builder
 
     pl.Config.set_engine_affinity(pl.StreamingEngine())
     pl.Config.set_default_credential_provider(None)

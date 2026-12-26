@@ -1,7 +1,7 @@
 """Tests for rolling min_by / max_by optimization (O(n) via monotonic deque)."""
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 
 def test_rolling_min_by_basic() -> None:

@@ -10,12 +10,12 @@ import pyarrow as pa
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars._utils.various import parse_version
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine._utils.various import parse_version
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 
 def test_df_to_pandas_empty() -> None:
@@ -232,7 +232,7 @@ def test_to_pandas_no_deadlock_multithreaded_27396() -> None:
         [f.result(timeout=10) for f in fs]
 
 
-@pytest.mark.filterwarnings("ignore::polars.exceptions.PolarsInefficientMapWarning")
+@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PolarsInefficientMapWarning")
 def test_to_pandas_no_deadlock_with_concurrent_map_elements_30358() -> None:
     from concurrent.futures import ThreadPoolExecutor
 

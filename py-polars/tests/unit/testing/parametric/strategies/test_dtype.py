@@ -1,8 +1,8 @@
 import hypothesis.strategies as st
 from hypothesis import given
 
-import polars as pl
-from polars.testing.parametric.strategies.dtype import dtypes
+import peregrine as pl
+from peregrine.testing.parametric.strategies.dtype import dtypes
 
 
 @given(dtype=dtypes())

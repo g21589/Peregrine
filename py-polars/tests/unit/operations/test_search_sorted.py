@@ -5,11 +5,11 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.testing import assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import SearchSortedSide
+    from peregrine._typing import SearchSortedSide
 
 
 def test_search_sorted() -> None:

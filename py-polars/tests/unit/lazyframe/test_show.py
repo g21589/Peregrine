@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 
 def test_show_signature_match() -> None:

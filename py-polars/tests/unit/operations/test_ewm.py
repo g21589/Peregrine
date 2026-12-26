@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.expr.expr import _prepare_alpha
-from polars.testing import assert_series_equal
-from polars.testing.parametric import series
+import peregrine as pl
+from peregrine.expr.expr import _prepare_alpha
+from peregrine.testing import assert_series_equal
+from peregrine.testing.parametric import series
 
 
 def test_ewm_mean() -> None:

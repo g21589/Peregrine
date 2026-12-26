@@ -4,9 +4,9 @@ from typing import Any
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError, DuplicateError, SchemaError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError, DuplicateError, SchemaError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 inf = float("inf")
 

@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 bridge = pytest.importorskip("polars_database._bridge")
 pytest.importorskip("sqlglot")

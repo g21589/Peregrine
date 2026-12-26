@@ -2,8 +2,8 @@ from time import perf_counter
 
 import pytest
 
-import polars as pl
-import polars.selectors as cs
+import peregrine as pl
+import peregrine.selectors as cs
 
 
 @pytest.mark.slow

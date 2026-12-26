@@ -8,20 +8,20 @@ import pyarrow as pa
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars._utils.various import parse_version
-from polars.convert.general import (
+import peregrine as pl
+from peregrine._utils.various import parse_version
+from peregrine.convert.general import (
     from_dataframe as from_dataframe,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import dataframes
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import dataframes
 
 skip_if_broken_pandas_version = pytest.mark.skipif(
     pd.__version__.startswith("2"), reason="bug. see #20316"
 )
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 protocol_dtypes: list[PolarsDataType] = [
     pl.Int8,

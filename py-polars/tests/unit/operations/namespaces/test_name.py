@@ -4,9 +4,9 @@ from collections import OrderedDict
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError
+from peregrine.testing import assert_frame_equal
 
 
 def test_name_change_case() -> None:

@@ -12,20 +12,20 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import (
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import (
     ComputeError,
     DuplicateError,
     InvalidOperationError,
     SchemaError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import EngineType, PolarsDataType, SerializationFormat
+    from peregrine._typing import EngineType, PolarsDataType, SerializationFormat
 
 
 def test_struct_to_list() -> None:

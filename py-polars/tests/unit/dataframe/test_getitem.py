@@ -7,9 +7,9 @@ import numpy as np
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import column, dataframes
+import peregrine as pl
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import column, dataframes
 from tests.unit.conftest import INTEGER_DTYPES, SIGNED_INTEGER_DTYPES
 
 

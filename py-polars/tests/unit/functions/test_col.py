@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import polars as pl
-from polars import col
-from polars.datatypes.group import NUMERIC_DTYPES
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine import col
+from peregrine.datatypes.group import NUMERIC_DTYPES
+from peregrine.testing import assert_frame_equal
 
 
 def test_col_as_attribute() -> None:
@@ -53,7 +53,7 @@ def test_col_as_attribute_class_mangling_25129() -> None:
             sys.executable,
             "-c",
             """\
-import polars as pl
+import peregrine as pl
 df = pl.DataFrame({"__foo": [0]})
 
 class Mangler:

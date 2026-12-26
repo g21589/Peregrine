@@ -5,9 +5,9 @@ from decimal import Decimal
 
 import pytest
 
-import polars as pl
-from polars.exceptions import SQLInterfaceError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import SQLInterfaceError
+from peregrine.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 

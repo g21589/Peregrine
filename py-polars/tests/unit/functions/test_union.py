@@ -1,8 +1,8 @@
 import pytest
 
-import polars as pl
-from polars._typing import ConcatMethod
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine._typing import ConcatMethod
+from peregrine.testing import assert_frame_equal
 
 
 def test_union_single_element() -> None:

@@ -8,16 +8,16 @@ from zoneinfo import ZoneInfo
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.datatypes import DTYPE_TEMPORAL_UNITS
-from polars.exceptions import ComputeError, InvalidOperationError
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import series
+import peregrine as pl
+from peregrine.datatypes import DTYPE_TEMPORAL_UNITS
+from peregrine.exceptions import ComputeError, InvalidOperationError
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import series
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import PolarsDataType, TemporalLiteral, TimeUnit
+    from peregrine._typing import PolarsDataType, TemporalLiteral, TimeUnit
 
 
 @pytest.fixture

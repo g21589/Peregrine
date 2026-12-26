@@ -7,12 +7,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal
-from polars.testing.asserts.series import assert_series_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.asserts.series import assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 
@@ -338,9 +338,11 @@ def test_untrusted_categorical_input() -> None:
 @pytest.fixture
 def _set_pyarrow_unavailable(plmonkeypatch: PlMonkeyPatch) -> None:
     plmonkeypatch.setattr(
-        "polars._utils.construction.dataframe._PYARROW_AVAILABLE", False
+        "peregrine._utils.construction.dataframe._PYARROW_AVAILABLE", False
     )
-    plmonkeypatch.setattr("polars._utils.construction.series._PYARROW_AVAILABLE", False)
+    plmonkeypatch.setattr(
+        "peregrine._utils.construction.series._PYARROW_AVAILABLE", False
+    )
 
 
 @pytest.mark.usefixtures("_set_pyarrow_unavailable")
@@ -386,7 +388,7 @@ def test_from_pandas_pyarrow_not_available_fails() -> None:
 
 def test_from_pandas_nan_to_null_16453(plmonkeypatch: PlMonkeyPatch) -> None:
     plmonkeypatch.setattr(
-        "polars._utils.construction.dataframe._MIN_NUMPY_SIZE_FOR_MULTITHREADING", 2
+        "peregrine._utils.construction.dataframe._MIN_NUMPY_SIZE_FOR_MULTITHREADING", 2
     )
     df = pd.DataFrame(
         {"a": [np.nan, 1.0, 2], "b": [1.0, 2.0, 3.0], "c": [4.0, 5.0, 6.0]}

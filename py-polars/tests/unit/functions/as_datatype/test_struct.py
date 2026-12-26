@@ -3,9 +3,9 @@ from typing import Any
 
 import pytest
 
-import polars as pl
-from polars.exceptions import DuplicateError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import DuplicateError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 
 def test_struct_args_kwargs() -> None:

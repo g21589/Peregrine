@@ -7,15 +7,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import polars as pl
-from polars.datatypes.group import FLOAT_DTYPES
-from polars.exceptions import SchemaError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.datatypes.group import FLOAT_DTYPES
+from peregrine.exceptions import SchemaError
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
 
 
 @pytest.mark.parametrize(
