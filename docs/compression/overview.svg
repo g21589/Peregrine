@@ -1,0 +1,239 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 486" width="960" height="486" role="img" aria-labelledby="title desc">
+<title id="title">From a table to packs of 1,024 values</title>
+<desc id="desc">A table is cut into blocks of 98,304 rows, each column by itself. A block of a column is 96 packs of 1,024 values. Each pack has a header and values of a few bits each. 1,307 MB become 163 MB.</desc>
+<style>
+text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 14px; fill: #191919; }
+.title { font-size: 21px; font-weight: bold; }
+.head { font-size: 16px; font-weight: bold; }
+.num { font-size: 17px; font-weight: bold; }
+.mut { fill: #5c5c5c; }
+.small { font-size: 13px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 13px; }
+.mid { text-anchor: middle; }
+.end { text-anchor: end; }
+.page { fill: #ffffff; stroke: #d5d5d5; }
+.rule { stroke: #e2e2e2; }
+.raw { fill: #f0f0f0; stroke: #b4b4b4; }
+.pack { fill: #d9e9fc; stroke: #257de0; }
+.once { fill: #fde4d6; stroke: #f47230; }
+.rawbar { fill: #a6a6a6; }
+.packbar { fill: #257de0; }
+.line { stroke: #f47230; stroke-width: 2; fill: none; }
+.stick { stroke: #257de0; stroke-width: 2; }
+.dot { fill: #191919; }
+.arrow { stroke: #5c5c5c; stroke-width: 1.5; fill: none; }
+.tip { fill: #5c5c5c; }
+.grid { stroke: #ffffff; stroke-width: 1.5; }
+@media (prefers-color-scheme: dark) {
+  text { fill: #efefef; }
+  .mut { fill: #a8a8a8; }
+  .page { fill: #191919; stroke: #3a3a3a; }
+  .rule { stroke: #333333; }
+  .raw { fill: #2c2c2c; stroke: #686868; }
+  .pack { fill: #17324f; stroke: #338ced; }
+  .once { fill: #4a2513; stroke: #e76624; }
+  .rawbar { fill: #7d7d7d; }
+  .packbar { fill: #338ced; }
+  .line { stroke: #e76624; }
+  .stick { stroke: #338ced; }
+  .dot { fill: #efefef; }
+  .arrow { stroke: #a8a8a8; }
+  .tip { fill: #a8a8a8; }
+  .grid { stroke: #191919; }
+}
+</style>
+<rect x="0.5" y="0.5" width="959" height="485" rx="10" class="page"/>
+<text x="32" y="44" class="title">A table becomes many small packs</text>
+<text x="32" y="67" class="mut">The table lineitem of the TPC-H benchmark, with 6,001,215 rows and 16 columns</text>
+<text x="32" y="104" class="head">1  Table</text>
+<text x="32" y="125" class="mut small">16 columns, 4 to 42 bytes a value</text>
+<rect x="32" y="146" width="176" height="216" class="raw"/>
+<path d="M43 146V362" class="rule"/>
+<path d="M54 146V362" class="rule"/>
+<path d="M65 146V362" class="rule"/>
+<path d="M76 146V362" class="rule"/>
+<path d="M87 146V362" class="rule"/>
+<path d="M98 146V362" class="rule"/>
+<path d="M109 146V362" class="rule"/>
+<path d="M120 146V362" class="rule"/>
+<path d="M131 146V362" class="rule"/>
+<path d="M142 146V362" class="rule"/>
+<path d="M153 146V362" class="rule"/>
+<path d="M164 146V362" class="rule"/>
+<path d="M175 146V362" class="rule"/>
+<path d="M186 146V362" class="rule"/>
+<path d="M197 146V362" class="rule"/>
+<path d="M222 254L262 254" class="arrow"/>
+<polygon points="262,254 254,249.5 254,258.5" class="tip"/>
+<text x="276" y="104" class="head">2  Blocks</text>
+<text x="276" y="125" class="mut small">Each column by itself, 98,304 rows</text>
+<rect x="276" y="146" width="11" height="21" rx="1" class="packbar"/>
+<rect x="289" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="315" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="328" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="341" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="354" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="367" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="380" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="393" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="406" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="419" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="432" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="445" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="458" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="471" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="276" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="289" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="315" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="328" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="341" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="354" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="367" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="380" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="393" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="406" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="419" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="432" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="445" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="458" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="471" y="170" width="11" height="21" rx="1" class="raw"/>
+<rect x="276" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="289" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="315" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="328" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="341" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="354" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="367" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="380" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="393" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="406" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="419" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="432" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="445" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="458" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="471" y="194" width="11" height="21" rx="1" class="raw"/>
+<rect x="276" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="289" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="315" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="328" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="341" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="354" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="367" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="380" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="393" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="406" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="419" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="432" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="445" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="458" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="471" y="218" width="11" height="21" rx="1" class="raw"/>
+<rect x="276" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="289" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="315" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="328" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="341" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="354" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="367" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="380" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="393" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="406" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="419" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="432" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="445" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="458" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="471" y="242" width="11" height="21" rx="1" class="raw"/>
+<rect x="276" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="289" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="315" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="328" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="341" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="354" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="367" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="380" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="393" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="406" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="419" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="432" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="445" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="458" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="471" y="266" width="11" height="21" rx="1" class="raw"/>
+<rect x="276" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="289" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="315" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="328" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="341" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="354" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="367" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="380" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="393" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="406" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="419" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="432" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="445" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="458" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="471" y="290" width="11" height="21" rx="1" class="raw"/>
+<rect x="276" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="289" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="315" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="328" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="341" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="354" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="367" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="380" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="393" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="406" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="419" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="432" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="445" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="458" y="314" width="11" height="21" rx="1" class="raw"/>
+<rect x="471" y="314" width="11" height="21" rx="1" class="raw"/>
+<text x="276" y="361" class="mut small">62 of them for each column</text>
+<path d="M281.5 144V136H526V232" class="arrow"/>
+<path d="M526 232L550 232" class="arrow"/>
+<polygon points="550,232 542,227.5 542,236.5" class="tip"/>
+<text x="560" y="104" class="head">3  Packs</text>
+<text x="560" y="125" class="mut small">96 in a block, 1,024 values each. Here l_orderkey</text>
+<rect x="560" y="146" width="92" height="24" rx="3" class="once"/>
+<text x="606" y="163" class="mid small">header</text>
+<rect x="656" y="146" width="204" height="24" rx="3" class="pack"/>
+<text x="758" y="163" class="mid small">1,024 × 6 bits</text>
+<rect x="560" y="175" width="92" height="24" rx="3" class="once"/>
+<text x="606" y="192" class="mid small">header</text>
+<rect x="656" y="175" width="204" height="24" rx="3" class="pack"/>
+<text x="758" y="192" class="mid small">1,024 × 6 bits</text>
+<rect x="560" y="204" width="92" height="24" rx="3" class="once"/>
+<text x="606" y="221" class="mid small">header</text>
+<rect x="656" y="204" width="204" height="24" rx="3" class="pack"/>
+<text x="758" y="221" class="mid small">1,024 × 6 bits</text>
+<rect x="560" y="233" width="92" height="24" rx="3" class="once"/>
+<text x="606" y="250" class="mid small">header</text>
+<rect x="656" y="233" width="204" height="24" rx="3" class="pack"/>
+<text x="758" y="250" class="mid small">1,024 × 6 bits</text>
+<rect x="560" y="262" width="92" height="24" rx="3" class="once"/>
+<text x="606" y="279" class="mid small">header</text>
+<rect x="656" y="262" width="238" height="24" rx="3" class="pack"/>
+<text x="775" y="279" class="mid small">1,024 × 7 bits</text>
+<rect x="560" y="291" width="92" height="24" rx="3" class="once"/>
+<text x="606" y="308" class="mid small">header</text>
+<rect x="656" y="291" width="238" height="24" rx="3" class="pack"/>
+<text x="775" y="308" class="mid small">1,024 × 7 bits</text>
+<text x="606" y="334" class="mid mut">⋮</text>
+<text x="758" y="334" class="mid mut">⋮</text>
+<text x="560" y="361" class="mut small">32 bytes</text>
+<text x="656" y="361" class="mut small">768 or 896 bytes, instead of 8,192</text>
+<path d="M32 388H928" class="rule"/>
+<rect x="32" y="408" width="700" height="18" class="rawbar"/>
+<text x="742" y="422" class="num">1,307 MB</text>
+<text x="830" y="422" class="mut">in Polars</text>
+<rect x="32" y="440" width="87.3" height="18" class="packbar"/>
+<text x="129.3" y="454" class="num">163 MB</text>
+<text x="201.3" y="454" class="mut">compressed, and every value comes back the same to the last bit</text>
+</svg>
