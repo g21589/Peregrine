@@ -74,6 +74,19 @@ def path(df: pl.DataFrame, tmp_path: Path) -> Path:
     return path
 
 
+@pytest.fixture(params=["parquet", "arrow"])
+def any_path(df: pl.DataFrame, path: Path, request: pytest.FixtureRequest) -> Path:
+    if request.param == "parquet":
+        return path
+    path = path.with_name("data.arrow")
+    df.write_ipc(path, record_batch_size=100)
+    return path
+
+
+def read_any(path: Path) -> pl.DataFrame:
+    return pl.read_ipc(path) if path.suffix == ".arrow" else pl.read_parquet(path)
+
+
 def is_deferred(df: pl.DataFrame) -> bool:
     return df._deferred is not None
 
@@ -1401,7 +1414,7 @@ def test_file_is_replaced_or_deleted(path: Path, df: pl.DataFrame) -> None:
 )
 @pytest.mark.parametrize("is_used_before", [False, True])
 def test_program_replaces_or_moves_the_file(
-    path: Path,
+    any_path: Path,
     df: pl.DataFrame,
     tmp_path: Path,
     change: Callable[[Path, Path], Any],
@@ -1409,11 +1422,12 @@ def test_program_replaces_or_moves_the_file(
 ) -> None:
     directory = tmp_path / "directory"
     directory.mkdir()
-    path = path.rename(directory / path.name)
+    path = any_path.rename(directory / any_path.name)
     new = tmp_path / "new.parquet"
     df.head(10).write_parquet(new)
 
-    deferred = pl.read_parquet(path)
+    deferred = read_any(path)
+    assert is_deferred(deferred)
     if is_used_before:
         # Texts can refer to memory that is mapped to the file.
         text = deferred.filter(pl.col("a") > 500)["c"]
@@ -1422,8 +1436,9 @@ def test_program_replaces_or_moves_the_file(
     assert_frame_equal(deferred, df)
 
 
-def test_file_is_changed_by_another_program(path: Path) -> None:
-    df = pl.read_parquet(path)
+def test_file_is_changed_by_another_program(any_path: Path) -> None:
+    path = any_path
+    df = read_any(path)
     content = path.read_bytes()
     os.utime(path, ns=(1, 1))
     path.write_bytes(b"x" * len(content))
@@ -1431,8 +1446,9 @@ def test_file_is_changed_by_another_program(path: Path) -> None:
         df.filter(pl.col("a") > 5).select("d").sum()
 
 
-def test_columns_that_are_read_often_stay_in_memory(path: Path) -> None:
-    df = pl.read_parquet(path)
+def test_columns_that_are_read_often_stay_in_memory(any_path: Path) -> None:
+    path = any_path
+    df = read_any(path)
     expected = sum(range(N))
     for _ in range(20):
         assert df.select(pl.col("a").sum()).item() == expected
@@ -1839,6 +1855,64 @@ def test_same_results_for_text(
         assert_same(outcome(lambda: operation(actual)), outcome(lambda: operation(df)))
 
 
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize("compression", ["uncompressed", "lz4", "zstd"])
+def test_same_results_for_ipc(
+    df: pl.DataFrame,
+    tmp_path: Path,
+    compression: Any,
+    operation: Callable[[pl.DataFrame], Any],
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "data.arrow"
+    df.write_ipc(path, compression=compression, record_batch_size=130)
+    actual = pl.read_ipc(path)
+    assert is_deferred(actual)
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    expected = pl.read_ipc(path)
+    assert not is_deferred(expected)
+    expected_result = outcome(lambda: operation(expected))
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
+    for _ in range(2):
+        assert_same(outcome(lambda: operation(actual)), expected_result)
+    assert actual.n_chunks("all") == expected.n_chunks("all")
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda path: pl.read_parquet(path / "data.parquet", n_rows=750),
+        lambda path: pl.read_parquet(path / "data.parquet").slice(150, 700),
+        lambda path: pl.read_parquet(path / "data.parquet").rechunk(),
+        lambda path: pl.read_ipc(path / "data.arrow", n_rows=750),
+        lambda path: pl.read_ipc(path / "data.arrow", row_index_name="n"),
+        lambda path: pl.read_ipc((path / "data.arrow").read_bytes()),
+        lambda path: pl.read_ipc(path / "data.arrow").with_columns(z=pl.col("x") * 2),
+        lambda path: pl.read_ipc(path / "data.arrow").rechunk(),
+    ],
+)
+def test_contents_have_the_same_chunks(
+    tmp_path: Path,
+    read: Callable[[Path], pl.DataFrame],
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    df = pl.select(x=1 / pl.int_range(1, 1001), c=pl.int_range(1000) % 7)
+    df.write_parquet(tmp_path / "data.parquet", row_group_size=100)
+    df.write_ipc(tmp_path / "data.arrow", record_batch_size=100)
+
+    actual = read(tmp_path)
+    assert is_deferred(actual)
+    actual._df  # Reads everything.
+    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    expected = read(tmp_path)
+    assert not is_deferred(expected)
+    assert actual.n_chunks("all") == expected.n_chunks("all")
+    assert actual.n_chunks() == expected.n_chunks()
+    # Each chunk is added up on its own.
+    assert actual.sum().equals(expected.sum())
+    assert actual["x"].sum() == expected["x"].sum()
+
+
 TEXT = "a,b,c,d\n" + "".join(
     f"{i},{i / 8},2020-01-{i % 28 + 1:02},{'x' * (i % 5)}\n" for i in range(5000)
 )
@@ -2085,17 +2159,29 @@ def test_pivot(
         lambda path: pl.read_ipc(path.parent / "*.arrow"),
         lambda path: pl.read_ipc(path.read_bytes()),
         lambda path: pl.read_ipc(io.BytesIO(path.read_bytes())),
+        lambda path: pl.read_ipc(path).select("a", "sorted").tail(1700),
+        lambda path: pl.read_ipc(path).filter(pl.col("a") % 1500 < 9),
+        lambda path: pl.read_ipc(path).select("d").unnest("d")[900:1100],
+        lambda path: pl.read_ipc(path, columns=["e", "f", "g"]),
+        lambda path: pl.read_ipc(path)[["h", "i"]][990:1010],
+        lambda path: pl.read_ipc(path).group_by("g").agg(pl.len()).sort("g"),
+        lambda path: pl.read_ipc(path, columns=["a", "b", "g"]).n_chunks("all"),
+        lambda path: pl.read_ipc(path, n_rows=2500)["a"].chunk_lengths(),
+        lambda path: pl.read_ipc(path.read_bytes())["b"].chunk_lengths(),
+        lambda path: pl.read_ipc(path, columns=["a"]).n_chunks(),
         lambda path: pl.read_ipc(path)["sorted"].flags,
         lambda path: pl.read_ipc(path).sort("sorted").head(3000),
         # These fail.
-        lambda path: pl.read_ipc(path, columns=["e"]),
+        lambda path: pl.read_ipc(path, columns=["x"]),
         lambda path: pl.read_ipc(path.parent / "missing.arrow"),
         lambda path: pl.read_ipc(path.read_bytes()[:-1000]),
         lambda path: pl.read_ipc(b"damaged" * 1000),
     ],
 )
+@pytest.mark.parametrize("has_dictionaries", [False, True])
 def test_ipc_files(
     tmp_path: Path,
+    has_dictionaries: bool,
     compression: Any,
     read: Callable[[Path], Any],
     plmonkeypatch: pytest.MonkeyPatch,
@@ -2105,8 +2191,16 @@ def test_ipc_files(
     pl.select(
         a=n,
         b=pl.when(n % 7 != 0).then(n / 8),
-        c=pl.format("text {}", n % 9).cast(pl.Categorical),
+        # Files with dictionaries are read at once.
+        c=pl.format("text {}", n % 9).cast(
+            pl.Categorical if has_dictionaries else pl.String
+        ),
         d=pl.struct(x=n, y=pl.concat_list(n, n)),
+        e=pl.concat_list(pl.format("a longer text {}", n), pl.lit("")),
+        f=pl.concat_arr(n, n + 1),
+        g=pl.when(n % 5 != 0).then(pl.format("one more long text {}", n % 11)),
+        h=pl.lit(None),
+        i=pl.format("binary data {}", n).cast(pl.Binary),
         sorted=n.sort(descending=True),
         when=pl.lit(datetime(2020, 1, 1)) + pl.duration(minutes=n),
     ).write_ipc(path, compression=compression, record_batch_size=1000)

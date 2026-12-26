@@ -1,9 +1,9 @@
-use std::io::Cursor;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
 use futures::FutureExt;
+use polars_arrow::datatypes::{ArrowSchema, ArrowSchemaRef};
 use polars_async::primitives::wait_group::WaitToken;
 use polars_buffer::Buffer;
 use polars_config::config;
@@ -18,11 +18,12 @@ use polars_utils::slice_enum::Slice;
 use tokio::sync::mpsc::Sender;
 
 use super::super::shared::pipeline_budget::{PipelineBudget, PipelinePermit, WindowGrowth};
+use super::block_bytes::{BlockBytes, column_ranges};
 use crate::utils::tokio_handle_ext;
 
 /// Represents byte-data that can be transformed into a DataFrame after some computation.
 pub(super) struct RecordBatchData {
-    pub(super) fetched_bytes: Buffer<u8>,
+    pub(super) fetched_bytes: BlockBytes,
     pub(super) record_batch_idx: usize,
     pub(super) num_rows: IdxSize,
     pub(super) row_offset: Option<IdxSize>,
@@ -48,6 +49,7 @@ struct PendingRecordBatch {
     row_offset: Option<IdxSize>,
     slice: Option<(usize, usize)>,
     range: Range<usize>,
+    metadata_length: usize,
     fetch_permit: Option<PipelinePermit>,
 }
 
@@ -59,6 +61,8 @@ enum GroupBytes<F> {
     /// One `get_ranges` call for the group, shared by its record batches and dropped, cancelling
     /// the fetch, with the last of them.
     Fetched(F),
+    /// The record batches fetch their columns on their own.
+    Columns(Arc<DynByteSource>, ArrowSchemaRef, Arc<[usize]>),
     /// No record batch of the group needs bytes.
     None,
 }
@@ -113,6 +117,14 @@ impl RecordBatchDataFetcher {
             ComputeError: "IPC pre-slice requires record batch lengths"
         );
         let mut rb_fetch_count: u64 = 0;
+
+        // Of a mapped file, only what is decoded is read in any case.
+        let columns = match (byte_source.as_ref(), &subset_projection_idxs) {
+            (DynByteSource::File(_), Some(indices)) if !indices.is_empty() => {
+                Some((file_metadata.schema.clone(), indices.clone()))
+            },
+            _ => None,
+        };
 
         // Consecutive record batches are fetched together, like Parquet row groups. Groups depend
         // only on the file and these limits, not on load.
@@ -217,6 +229,7 @@ impl RecordBatchDataFetcher {
                 group_kbytes = 0;
                 let Some(n) = spawn_group(
                     std::mem::take(&mut group),
+                    columns.as_ref(),
                     &byte_source,
                     memory_prefetch_func,
                     &prefetch_send,
@@ -247,12 +260,19 @@ impl RecordBatchDataFetcher {
                 row_offset,
                 slice,
                 range,
+                metadata_length: block.meta_data_length as usize,
                 fetch_permit,
             });
         }
 
-        if let Some(n) =
-            spawn_group(group, &byte_source, memory_prefetch_func, &prefetch_send).await
+        if let Some(n) = spawn_group(
+            group,
+            columns.as_ref(),
+            &byte_source,
+            memory_prefetch_func,
+            &prefetch_send,
+        )
+        .await
         {
             group_fetch_count += n;
         }
@@ -279,8 +299,12 @@ impl RecordBatchDataFetcher {
 
 /// Spawns the fetch of a group of record batches and sends a handle per record batch in order.
 /// Returns the number of `get_ranges` calls, or `None` if the receiver is gone.
+///
+/// With `columns`, the schema of the file and the indices of the needed columns, each record batch
+/// fetches just these on its own.
 async fn spawn_group(
     group: Vec<PendingRecordBatch>,
+    columns: Option<&(ArrowSchemaRef, Arc<[usize]>)>,
     byte_source: &Arc<DynByteSource>,
     memory_prefetch_func: fn(&[u8]) -> (),
     prefetch_send: &Sender<(
@@ -290,6 +314,9 @@ async fn spawn_group(
 ) -> Option<u64> {
     let group_bytes = match byte_source.as_ref() {
         DynByteSource::Buffer(mem_slice) => GroupBytes::Memory(mem_slice.0.clone()),
+        _ if let Some((schema, indices)) = columns => {
+            GroupBytes::Columns(byte_source.clone(), schema.clone(), indices.clone())
+        },
         _ => {
             let mut ranges: Vec<Range<usize>> = group
                 .iter()
@@ -328,6 +355,7 @@ async fn spawn_group(
         row_offset,
         slice,
         range,
+        metadata_length,
         fetch_permit,
     } in group
     {
@@ -335,8 +363,8 @@ async fn spawn_group(
 
         let fetch_handle = ASYNC.spawn(async move {
             let fetched_bytes = match group_bytes {
-                GroupBytes::None => Buffer::new(),
-                _ if range.is_empty() => Buffer::new(),
+                GroupBytes::None => BlockBytes::whole(Buffer::new()),
+                _ if range.is_empty() => BlockBytes::whole(Buffer::new()),
                 GroupBytes::Memory(mem) => {
                     if !std::ptr::eq(
                         memory_prefetch_func as *const (),
@@ -346,13 +374,17 @@ async fn spawn_group(
                         memory_prefetch_func(unsafe { mem.as_ref().get_unchecked(range.clone()) })
                     }
 
-                    mem.sliced(range)
+                    BlockBytes::whole(mem.sliced(range))
+                },
+                GroupBytes::Columns(source, schema, indices) => {
+                    fetch_columns(&source, range, metadata_length, &schema, &indices).await?
                 },
                 GroupBytes::Fetched(group_fetch) => group_fetch
                     .await?
                     .get(&range.start)
                     .filter(|bytes| bytes.len() == range.len())
                     .cloned()
+                    .map(BlockBytes::whole)
                     .ok_or_else(|| {
                         polars_err!(ComputeError: "IPC record batch {record_batch_idx} not in its group fetch")
                     })?,
@@ -362,7 +394,7 @@ async fn spawn_group(
             let num_rows = if let Some(num_rows) = num_rows {
                 num_rows
             } else {
-                let mut reader = BlockReader::new(Cursor::new(fetched_bytes.as_ref()));
+                let mut reader = BlockReader::new(fetched_bytes.reader());
                 let mut message_scratch = vec![];
                 reader
                     .record_batch_num_rows(&mut message_scratch)?
@@ -391,4 +423,30 @@ async fn spawn_group(
     }
 
     Some(n_fetches)
+}
+
+/// Fetches the columns `indices` of the record batch in the block at `range`.
+async fn fetch_columns(
+    byte_source: &DynByteSource,
+    range: Range<usize>,
+    metadata_length: usize,
+    schema: &ArrowSchema,
+    indices: &[usize],
+) -> PolarsResult<BlockBytes> {
+    let metadata_end = range.end.min(range.start + metadata_length);
+    let metadata = byte_source.get_range(range.start..metadata_end).await?;
+    let columns = column_ranges(&metadata, schema, indices)
+        .filter(|columns| columns.last().is_none_or(|last| last.end <= range.len()));
+    let Some(columns) = columns else {
+        return Ok(BlockBytes::whole(byte_source.get_range(range).await?));
+    };
+    let mut parts = vec![(0, metadata)];
+    if !columns.is_empty() {
+        let mut columns: Vec<_> = (columns.into_iter())
+            .map(|column| range.start + column.start..range.start + column.end)
+            .collect();
+        let bytes = byte_source.get_ranges(&mut columns).await?;
+        parts.extend((bytes.into_iter()).map(|(start, bytes)| (start - range.start, bytes)));
+    }
+    Ok(BlockBytes::from_parts(parts))
 }

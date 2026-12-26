@@ -192,10 +192,23 @@ def read_ipc(
         storage_options=storage_options,
     )
 
-    if column_names is not None:
-        lf = lf.select(column_names)
-    elif projection is not None:
-        lf = lf.select(F.nth(projection))
+    def select(lf: LazyFrame) -> LazyFrame:
+        if column_names is not None:
+            return lf.select(column_names)
+        elif projection is not None:
+            return lf.select(F.nth(projection))
+        else:
+            return lf
+
+    if (
+        n_rows is None
+        and row_index is None
+        and storage_options is None
+        and (df := _deferred.read_files(lf, select)) is not None
+    ):
+        return df
+
+    lf = select(lf)
 
     if row_index is not None:
         name, offset = row_index

@@ -1,4 +1,3 @@
-use std::io::Cursor;
 use std::sync::Arc;
 
 use polars_arrow::array::TryExtend;
@@ -52,7 +51,7 @@ impl RecordBatchDecoder {
         let bytes = record_batch_data.fetched_bytes;
         let block_index = record_batch_data.record_batch_idx;
 
-        let mut reader = BlockReader::new(Cursor::new(bytes.as_ref()));
+        let mut reader = BlockReader::new(bytes.reader());
         let dictionaries = self.dictionaries.as_ref().as_ref().unwrap();
 
         let mut data_scratch = Vec::new();

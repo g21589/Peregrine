@@ -1018,20 +1018,28 @@ fn lower_ir_inner(
                     FileScanIR::Ipc {
                         options,
                         metadata: first_metadata,
-                    } => Arc::new(crate::nodes::io_sources::ipc::builder::IpcReaderBuilder {
-                        options: Arc::new(options.clone()),
-                        field_selection: unified_scan_args.field_selection.clone(),
-                        scan_schema: unified_scan_args
-                            .field_selection
-                            .is_some()
-                            .then(|| file_info.schema.clone()),
-                        first_metadata: first_metadata.clone(),
-                        file_read_context: std::sync::OnceLock::new(),
-                        pipeline_budget: std::sync::OnceLock::new(),
-                        shared_prefetch_wait_group_slot: Default::default(),
-                        io_metrics: std::sync::OnceLock::new(),
-                        task_metrics: std::sync::OnceLock::new(),
-                    }) as _,
+                    } => {
+                        let builder = crate::nodes::io_sources::ipc::builder::IpcReaderBuilder {
+                            options: Arc::new(options.clone()),
+                            field_selection: unified_scan_args.field_selection.clone(),
+                            scan_schema: unified_scan_args
+                                .field_selection
+                                .is_some()
+                                .then(|| file_info.schema.clone()),
+                            first_metadata: first_metadata.clone(),
+                            file_read_context: std::sync::OnceLock::new(),
+                            pipeline_budget: std::sync::OnceLock::new(),
+                            shared_prefetch_wait_group_slot: Default::default(),
+                            io_metrics: std::sync::OnceLock::new(),
+                            task_metrics: std::sync::OnceLock::new(),
+                        };
+                        if scan_sources.is_pinned() {
+                            // Another program may write to the file, which must not change the
+                            // contents of a DataFrame.
+                            builder.set_copy_files();
+                        }
+                        Arc::new(builder) as _
+                    },
 
                     #[cfg(feature = "csv")]
                     FileScanIR::Csv { options } => {
