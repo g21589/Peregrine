@@ -8,6 +8,7 @@ from pathlib import Path
 
 from acceptance import bench, group_by, upstream
 from acceptance.group_by_worker import MODES
+from acceptance.operations import OPERATIONS
 from acceptance.queries import QUERIES
 from acceptance.tpch import TPCH_QUERIES
 
@@ -32,6 +33,12 @@ def main() -> int:
     b.add_argument("--repeats", type=int, default=3)
     b.add_argument("--out", type=Path, help="write a JSON report here")
     b.add_argument(
+        "--resume", action="store_true", help="leave out the queries that are in the report"
+    )
+    b.add_argument(
+        "--operations", action="store_true", help="run every operation of the API on its own"
+    )
+    b.add_argument(
         "--tpch",
         type=Path,
         metavar="DIR",
@@ -53,7 +60,7 @@ def main() -> int:
     candidate = bench.Target(_absolute(args.candidate_python), args.candidate_module)
     cache = args.cache.resolve()
     if args.command == "bench":
-        known = TPCH_QUERIES if args.tpch else QUERIES
+        known = TPCH_QUERIES if args.tpch else OPERATIONS if args.operations else QUERIES
         if unknown := set(args.queries) - set(known):
             parser.error(f"unknown queries: {', '.join(sorted(unknown))}")
         queries = [known[name] for name in args.queries or known]
@@ -61,8 +68,11 @@ def main() -> int:
         parser.error(f"unknown modes: {', '.join(sorted(unknown))}")
     bench.check_targets(baseline, candidate)
     if args.command == "bench":
-        data = args.tpch.resolve() if args.tpch else bench.ensure_data(baseline, args.rows, cache)
-        ok = bench.run(baseline, candidate, queries, data, args.repeats, args.out)
+        if args.tpch:
+            data = args.tpch.resolve()
+        else:
+            data = bench.ensure_data(baseline, args.rows, cache, operations=args.operations)
+        ok = bench.run(baseline, candidate, queries, data, args.repeats, args.out, args.resume)
     elif args.command == "group-by":
         ok = group_by.run(baseline, candidate, args.modes or list(MODES))
     else:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -97,26 +98,33 @@ def _env() -> dict[str, str]:
     return os.environ | {"PYTHONPATH": str(ROOT)}
 
 
-def run_worker(target: Target, query: Query, data: Path, save: Path | None = None) -> Sample:
-    args = [target.module, query.name, str(data), str(save or "")]
+def run_worker(
+    target: Target, query: Query, data: Path, save: Path | None = None, compare: bool = True
+) -> Sample:
+    """Run a query once. Without `compare`, this leaves out the digest, which can take longer."""
+    args = [target.module, query.name, str(data), str(save or ""), "compare" if compare else ""]
     proc = subprocess.run(
         [target.python, "-m", "acceptance.worker", *args],
         env=_env(),
         capture_output=True,
         text=True,
     )
+    for file in data.glob("out.*") if query.writes else ():
+        file.unlink()
     if proc.returncode != 0:
         tail = proc.stderr.strip().splitlines()[-1:] or ["no output"]
         raise WorkerError(f"exit code {proc.returncode}: {tail[0]}")
     return Sample(**json.loads(proc.stdout.splitlines()[-1]))
 
 
-def ensure_data(target: Target, rows: int, cache: Path) -> Path:
+def ensure_data(target: Target, rows: int, cache: Path, operations: bool = False) -> Path:
     data = cache / f"rows-{rows}"
-    # The last file that is written.
+    cmd = [target.python, "-m", "acceptance.datagen", str(rows), str(data)]
+    # The last files that are written.
     if not (data / "fact.arrow").exists():
-        cmd = [target.python, "-m", "acceptance.datagen", str(rows), str(data)]
         subprocess.run(cmd, env=_env(), check=True)
+    if operations and not (data / "fact.sqlite").exists():
+        subprocess.run([*cmd, "operations"], env=_env(), check=True)
     return data
 
 
@@ -182,7 +190,7 @@ def judge(query: Query, base: list[Sample], cand: list[Sample], output: str) -> 
         failures.append("memory")
     if cand_s > base_s * TIME_LIMIT + TIME_NOISE_SECONDS:
         failures.append("speed")
-    if max(s.written_mb for s in cand) > WRITE_LIMIT_MB:
+    if not query.writes and max(s.written_mb for s in cand) > WRITE_LIMIT_MB:
         failures.append("disk")
     return Outcome(
         query=query.name,
@@ -204,21 +212,36 @@ def bench(
         base, cand = [], []
         try:
             # Alternate, so that a slow spell on the machine affects both sides.
-            for _ in range(repeats):
-                base.append(run_worker(baseline, query, data))
-                cand.append(run_worker(candidate, query, data))
+            for i in range(repeats):
+                # Hundreds of single operations: compare the results of each once.
+                compare = i == 0 or not query.code
+                base.append(run_worker(baseline, query, data, compare=compare))
+                cand.append(run_worker(candidate, query, data, compare=compare))
             output = _compare_output(
                 baseline,
                 candidate,
                 query,
                 data,
-                {s.digest for s in base},
-                {s.digest for s in cand},
+                {s.digest for s in base} - {""},
+                {s.digest for s in cand} - {""},
             )
         except WorkerError as exc:
             nan = float("nan")
+            alone = Sample(nan, nan, nan, nan, 0, "")
+            if not base:
+                # Polars runs out of memory in some queries. See what the candidate needs.
+                with contextlib.suppress(WorkerError):
+                    alone = run_worker(candidate, query, data, compare=False)
             yield Outcome(
-                query.name, query.eager, nan, nan, nan, nan, nan, "error", [f"error: {exc}"]
+                query=query.name,
+                eager=query.eager,
+                baseline_mb=nan,
+                candidate_mb=alone.peak_mb,
+                baseline_s=nan,
+                candidate_s=alone.seconds,
+                result_mb=nan,
+                output="error",
+                failures=[f"error: {exc}"],
             )
             continue
         yield judge(query, base, cand, output)
@@ -251,19 +274,25 @@ def run(
     data: Path,
     repeats: int,
     out: Path | None,
+    resume: bool = False,
 ) -> bool:
+    """Run the queries. With `resume`, leave out those that the report in `out` has already."""
+    outcomes = []
+    if resume and out and out.exists():
+        outcomes = [Outcome(**o) for o in json.loads(out.read_text())["outcomes"]]
+        done = {o.query for o in outcomes}
+        queries = [q for q in queries if q.name not in done]
     _warm_page_cache(data)
     print(HEADER)
-    outcomes = []
     for outcome in bench(baseline, candidate, queries, data, repeats):
         print(row(outcome), flush=True)
         outcomes.append(outcome)
+        if out:
+            report = {
+                "data": data.name,
+                "repeats": repeats,
+                "outcomes": [asdict(o) for o in outcomes],
+            }
+            out.write_text(json.dumps(report, indent=2) + "\n")
     print(f"\n{FOOTNOTE}")
-    if out:
-        report = {
-            "data": data.name,
-            "repeats": repeats,
-            "outcomes": [asdict(o) for o in outcomes],
-        }
-        out.write_text(json.dumps(report, indent=2) + "\n")
     return not any(o.failures for o in outcomes)

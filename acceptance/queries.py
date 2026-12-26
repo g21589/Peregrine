@@ -25,6 +25,10 @@ class Query:
     float_sum: bool
     """Whether the result adds up floats. Polars does so in parallel, and the rounding
     depends on scheduling: two runs of Polars itself can differ in the last bits."""
+    code: str = ""
+    """What a single operation runs, see `operations.py`."""
+    writes: bool = False
+    """Whether the query writes files itself, called `out.*`."""
 
 
 QUERIES: dict[str, Query] = {}

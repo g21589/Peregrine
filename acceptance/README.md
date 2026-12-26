@@ -41,6 +41,23 @@ Memory, speed and output. `pereg` is the module to import from the candidate int
 The default of 20 million rows needs about 8 GB of free RAM. Use `--rows` for a smaller
 run, and name queries to run only those.
 
+Every operation of the API on its own, about 800 lines of code. This takes more than two hours. If it
+stops, `--resume` leaves out what the report has already:
+
+```sh
+.venv/bin/python -m acceptance bench --candidate-python path/to/python --operations \
+  --out operations.json --resume
+```
+
+[`operations.py`](operations.py) lists them, and those that are left out, with the reason. A test
+fails if a method or function of Polars is in neither list. Here, the results are only compared in
+the first of the runs. This writes the tables in the [README](../README.md) from the reports of
+`--out`:
+
+```sh
+.venv/bin/python -m acceptance.tables operations.json queries.json tpch.json
+```
+
 The 22 queries of the TPC-H benchmark stand in for programs that join many tables. They run on
 data from [tpchgen-cli](https://pypi.org/project/tpchgen-cli/), here with 12 million order lines.
 Polars needs more than 15 GB of RAM for two of them:

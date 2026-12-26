@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import importlib
 import io
 import json
 import sys
 import time
 from pathlib import Path
-
+from typing import Any
 
 if sys.platform == "win32":
     import ctypes
@@ -88,12 +89,58 @@ class _Discard(io.RawIOBase):
         return len(data)
 
 
-def main(module: str, name: str, data: str, save: str) -> None:
+def _use(pl: Any, result: Any) -> None:
+    """Write out the whole result, so that one that is not computed yet cannot hide its cost."""
+    if isinstance(result, pl.DataFrame):
+        result.write_ipc(_Discard(), compression="uncompressed")
+    elif isinstance(result, pl.Series):
+        _use(pl, result.to_frame())
+    elif isinstance(result, dict):
+        _use(pl, list(result.values()))
+    elif isinstance(result, list) and result and isinstance(result[0], (pl.DataFrame, pl.Series)):
+        for item in result:
+            _use(pl, item)
+
+
+def as_frame(pl: Any, result: Any, written: bool = False) -> Any:
+    """What an operation returned or wrote, as a DataFrame to compare."""
+    if written:
+        (file,) = Path().glob("out.*")
+        if file.suffix in {".csv", ".json", ".ndjson"}:
+            with file.open("rb") as text:
+                return pl.DataFrame({"hash": [hashlib.file_digest(text, "blake2b").hexdigest()]})
+        read = {".parquet": "parquet", ".arrow": "ipc", ".arrows": "ipc_stream", ".avro": "avro"}
+        return getattr(pl, f"read_{read[file.suffix]}")(file)
+    if isinstance(result, pl.DataFrame):
+        return result
+    if isinstance(result, pl.Series):
+        return result.to_frame()
+    kind = type(result).__module__.split(".")[0]
+    if kind == "pandas":
+        return as_frame(pl, pl.from_pandas(result))
+    if kind == "pyarrow":
+        return as_frame(pl, pl.from_arrow(result))
+    if kind == "numpy" and getattr(result, "ndim", 0):
+        return pl.from_numpy(result)
+    if isinstance(result, dict) and isinstance(next(iter(result.values())), pl.Series):
+        return pl.DataFrame(result)
+    if isinstance(result, list) and isinstance(result[0], pl.DataFrame):
+        return pl.concat(result, how="diagonal")
+    if isinstance(result, list) and isinstance(result[0], pl.Series):
+        return pl.DataFrame(result)
+    return pl.DataFrame({"hash": [hashlib.blake2b(repr(result).encode()).hexdigest()]})
+
+
+def main(module: str, name: str, data: str, save: str, compare: str) -> None:
     pl = importlib.import_module(module)
+    from acceptance.operations import OPERATIONS
     from acceptance.queries import QUERIES
     from acceptance.tpch import TPCH_QUERIES
 
-    q = (QUERIES | TPCH_QUERIES)[name]
+    q = (QUERIES | TPCH_QUERIES | OPERATIONS)[name]
+    for package in ("pandas", "pyarrow"):
+        if package.removeprefix("py") in q.code:
+            importlib.import_module(package)
     # Start the thread pool, so that it counts as import cost and not as query cost.
     pl.DataFrame({"a": [1, 2]}).lazy().select(pl.col("a").sum()).collect()
     gc.collect()
@@ -103,14 +150,15 @@ def main(module: str, name: str, data: str, save: str) -> None:
     written_before = _bytes_written()
     start = time.perf_counter()
     df = q.run(pl, Path(data))
-    # Write out the whole result, so that one that is not computed yet cannot hide its cost.
-    df.write_ipc(_Discard(), compression="uncompressed")
+    _use(pl, df)
     seconds = time.perf_counter() - start
     peak = _memory()[1] - used_before
     written = _bytes_written() - written_before
 
     from acceptance.digest import digest  # pyarrow must not count towards the peak.
 
+    if q.code:
+        df = as_frame(pl, df, q.writes) if compare or save else pl.DataFrame()
     if save:
         (df if q.ordered else df.sort(df.columns)).write_ipc(save, compression="lz4")
     print(
@@ -121,11 +169,11 @@ def main(module: str, name: str, data: str, save: str) -> None:
                 "written_mb": written / 2**20,
                 "result_mb": df.estimated_size("mb"),
                 "rows": df.height,
-                "digest": digest(df, ordered=q.ordered),
+                "digest": digest(df, ordered=q.ordered) if compare else "",
             }
         )
     )
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:5])
+    main(*sys.argv[1:6])
