@@ -17,20 +17,68 @@ use polars_plan::prelude::{AnonymousScanOptions, UnifiedScanArgs};
 use polars_utils::aliases::PlIndexMap;
 use rayon::prelude::*;
 
+/// If the rows are so large that a block takes more than this, it has fewer rows.
+const BLOCK_BYTES: usize = 16 << 20;
+
 /// Compresses frames that follow each other into the blocks of a [`CompressedTable`].
 #[derive(Default)]
 pub struct CompressedTableBuilder {
-    /// Frames that are not compressed yet.
+    /// The rows after the last block, and their size.
+    rest: DataFrame,
+    rest_bytes: usize,
+    /// Blocks that are not compressed yet.
     pending: Vec<DataFrame>,
     schema: SchemaRef,
     columns: Vec<Vec<CompressedFrame>>,
+    /// The number of the first row of every block.
+    offsets: Vec<usize>,
     height: usize,
 }
 
 impl CompressedTableBuilder {
-    /// Adds the next [`CompressedTable::BLOCK_ROWS`] rows. Only the last frame can have fewer.
+    /// Adds the next rows. The first frame has to have the columns, even if there are no rows.
     pub fn push(&mut self, df: DataFrame) {
-        assert!(self.height.is_multiple_of(CompressedTable::BLOCK_ROWS));
+        const BLOCK_ROWS: usize = CompressedTable::BLOCK_ROWS;
+        if self.rest.height() == 0 {
+            if df.height() == BLOCK_ROWS {
+                self.push_blocks(df);
+                return;
+            }
+            self.rest_bytes = df.estimated_size(false);
+            self.rest = df;
+        } else {
+            self.rest_bytes += df.estimated_size(false);
+            let rest = self.rest.vstack_mut_owned(df);
+            rest.expect("all frames have the same columns");
+        }
+        while self.rest.height() >= BLOCK_ROWS {
+            let (block, rest) = self.rest.split_at(BLOCK_ROWS as i64);
+            self.push_blocks(block);
+            self.rest_bytes = rest.estimated_size(false);
+            self.rest = rest;
+        }
+        if self.rest_bytes >= BLOCK_BYTES {
+            let rest = std::mem::take(&mut self.rest);
+            self.push_blocks(rest);
+            self.rest_bytes = 0;
+        }
+    }
+
+    /// Adds a block, or several ones if the rows are large.
+    fn push_blocks(&mut self, df: DataFrame) {
+        let num_blocks = df.estimated_size(false) / BLOCK_BYTES;
+        if num_blocks < 2 {
+            self.push_block(df);
+            return;
+        }
+        let rows = df.height().div_ceil(num_blocks);
+        for start in (0..df.height()).step_by(rows) {
+            self.push_block(df.slice((start as i64, rows)));
+        }
+    }
+
+    fn push_block(&mut self, df: DataFrame) {
+        self.offsets.push(self.height);
         self.height += df.height();
         self.pending.push(df);
         // Enough columns to compress for every thread.
@@ -70,7 +118,18 @@ impl CompressedTableBuilder {
     }
 
     pub fn finish(mut self) -> CompressedTable {
+        if self.rest.height() > 0 || self.offsets.is_empty() {
+            let rest = std::mem::take(&mut self.rest);
+            self.push_blocks(rest);
+        }
         self.compress();
+        let mut offsets = self.offsets.iter().enumerate();
+        let blocks = if offsets.all(|(i, offset)| *offset == i * CompressedTable::BLOCK_ROWS) {
+            Blocks::Even
+        } else {
+            self.offsets.push(self.height);
+            Blocks::Offsets(self.offsets.into())
+        };
         let fields = self.schema.iter_names_and_dtypes();
         let columns = fields.zip(self.columns).map(|((name, dtype), blocks)| {
             let column = TableColumn {
@@ -84,8 +143,19 @@ impl CompressedTableBuilder {
         CompressedTable {
             columns: columns.collect(),
             height: self.height,
+            blocks,
         }
     }
+}
+
+/// Which rows are in which block.
+#[derive(Clone, Default, PartialEq)]
+enum Blocks {
+    /// Every block except the last has [`CompressedTable::BLOCK_ROWS`] rows.
+    #[default]
+    Even,
+    /// The number of the first row of every block, and the height.
+    Offsets(Arc<[usize]>),
 }
 
 #[derive(Clone)]
@@ -104,10 +174,12 @@ struct TableColumn {
 pub struct CompressedTable {
     columns: PlIndexMap<PlSmallStr, TableColumn>,
     height: usize,
+    blocks: Blocks,
 }
 
 impl CompressedTable {
-    /// The number of rows of every block except the last.
+    /// The number of rows of every block except the last, unless they take up much more memory than
+    /// usual.
     pub const BLOCK_ROWS: usize = 96 * 1024;
 
     /// A table without columns.
@@ -115,6 +187,7 @@ impl CompressedTable {
         Self {
             columns: Default::default(),
             height,
+            blocks: Blocks::Even,
         }
     }
 
@@ -170,9 +243,36 @@ impl CompressedTable {
     }
 
     /// Adds the columns of a table with as many rows.
-    pub fn extend(&mut self, other: CompressedTable) {
+    pub fn extend(&mut self, mut other: CompressedTable) {
         assert_eq!(other.height, self.height);
+        if self.columns.is_empty() {
+            self.blocks = other.blocks;
+        } else if self.blocks != other.blocks {
+            other.set_blocks(self.blocks.clone());
+        }
         self.columns.extend(other.columns);
+    }
+
+    /// Divides the rows into other blocks.
+    fn set_blocks(&mut self, blocks: Blocks) {
+        let new = Self {
+            columns: Default::default(),
+            height: self.height,
+            blocks,
+        };
+        let new_blocks = new.blocks_of(&(0..self.height));
+        for name in self.columns.keys().cloned().collect::<Vec<_>>() {
+            let column = self.select(std::iter::once(&name));
+            let schema = column.schema();
+            let compress = |block| {
+                let rows = column.read(new.rows_of(block), &schema);
+                CompressedFrame::new(&rows.expect("the blocks have the same columns"))
+            };
+            let compressed: Vec<_> =
+                RAYON.install(|| (new_blocks.clone().into_par_iter().map(compress)).collect());
+            self.columns[&name].blocks = compressed.into();
+        }
+        self.blocks = new.blocks;
     }
 
     /// The table with some of its columns only. Panics if one is missing.
@@ -181,6 +281,7 @@ impl CompressedTable {
         Self {
             columns: columns.collect(),
             height: self.height,
+            blocks: self.blocks.clone(),
         }
     }
 
@@ -189,13 +290,16 @@ impl CompressedTable {
         Self {
             columns: PlIndexMap::from_iter([(new_name, self.columns[name].clone())]),
             height: self.height,
+            blocks: self.blocks.clone(),
         }
     }
 
     /// Decompresses the rows of one block that are in `rows`.
     pub fn read_block(&self, block: usize, rows: &Range<usize>) -> DataFrame {
-        let first = block * Self::BLOCK_ROWS;
-        let last = (first + Self::BLOCK_ROWS).min(self.height);
+        let Range {
+            start: first,
+            end: last,
+        } = self.rows_of(block);
         let start = rows.start.clamp(first, last);
         let end = rows.end.clamp(start, last);
         let columns = self
@@ -222,10 +326,33 @@ impl CompressedTable {
         }
     }
 
+    /// The rows of a block.
+    fn rows_of(&self, block: usize) -> Range<usize> {
+        match &self.blocks {
+            Blocks::Even => {
+                let first = block * Self::BLOCK_ROWS;
+                first..(first + Self::BLOCK_ROWS).min(self.height)
+            },
+            Blocks::Offsets(offsets) => offsets[block]..offsets[block + 1],
+        }
+    }
+
     /// The blocks that hold `rows`.
     pub fn blocks_of(&self, rows: &Range<usize>) -> Range<usize> {
-        let start = rows.start / Self::BLOCK_ROWS;
-        start..rows.end.div_ceil(Self::BLOCK_ROWS).max(start)
+        let (start, end) = match &self.blocks {
+            Blocks::Even => (
+                rows.start / Self::BLOCK_ROWS,
+                rows.end.div_ceil(Self::BLOCK_ROWS),
+            ),
+            Blocks::Offsets(offsets) => {
+                let (starts, ends) = (&offsets[..offsets.len() - 1], &offsets[1..]);
+                (
+                    ends.partition_point(|end| *end <= rows.start),
+                    starts.partition_point(|start| *start < rows.end),
+                )
+            },
+        };
+        start..end.max(start)
     }
 
     /// Decompresses some rows of all columns, given the schema of the table.
@@ -328,5 +455,85 @@ impl AnonymousScan for CompressedScan {
 
     fn scan(&self, _args: AnonymousScanArgs) -> PolarsResult<DataFrame> {
         self.table.read(self.rows.clone(), &self.schema)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lists of up to `width` numbers, and the numbers of the rows.
+    fn lists(start: usize, height: usize, width: usize) -> DataFrame {
+        let list = |row: usize| {
+            let len = row * 7919 % (width + 1);
+            let values: Vec<i64> = (0..len).map(|i| (row * i) as i64).collect();
+            (row % 5 != 0).then(|| Series::new(PlSmallStr::EMPTY, values))
+        };
+        let rows = start..start + height;
+        let lists: ListChunked = rows.clone().map(list).collect();
+        let lists = lists
+            .cast(&DataType::List(Box::new(DataType::Int64)))
+            .unwrap();
+        let numbers: Vec<u64> = rows.map(|row| row as u64).collect();
+        DataFrame::new(
+            height,
+            vec![
+                lists.with_name("list".into()).into(),
+                Column::new("row".into(), numbers),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_blocks() {
+        const BLOCK_ROWS: usize = CompressedTable::BLOCK_ROWS;
+        for (height, width, num_blocks) in [
+            (0, 3, 1..=1),
+            (10, 3, 1..=1),
+            (BLOCK_ROWS, 3, 1..=1),
+            (2 * BLOCK_ROWS + 7, 3, 3..=3),
+            // About 64 MB.
+            (1000, 20_000, 3..=5),
+        ] {
+            let df = lists(0, height, width);
+            for rows_per_frame in [height.max(1), 1 + height / 3, 1 + height / 200] {
+                let mut builder = CompressedTableBuilder::default();
+                for start in (0..height.max(1)).step_by(rows_per_frame) {
+                    builder.push(df.slice((start as i64, rows_per_frame)));
+                }
+                let table = builder.finish();
+                assert_eq!(table.height(), height);
+                let blocks = &table.columns["list"].blocks;
+                assert!(num_blocks.contains(&blocks.len()));
+
+                let schema = table.schema();
+                for (start, end) in [(0, height), (0, height / 2), (height / 3, height)] {
+                    let rows = table.read(start..end, &schema).unwrap();
+                    assert!(rows.equals_missing(&df.slice((start as i64, end - start))));
+                    for block in table.blocks_of(&(start..end)) {
+                        assert!(table.read_block(block, &(start..end)).height() > 0);
+                    }
+                }
+
+                // Add columns in other blocks.
+                let mut builder = CompressedTableBuilder::default();
+                let row = df.select(["row"]).unwrap();
+                for start in (0..height.max(1)).step_by(BLOCK_ROWS) {
+                    builder.push(row.slice((start as i64, BLOCK_ROWS)));
+                }
+                let mut other = builder.finish().select_as("row", "other".into());
+                let mut both = table.clone();
+                both.extend(other.clone());
+                other.extend(table);
+                for table in [both, other] {
+                    let rows = table.read(0..height, &table.schema()).unwrap();
+                    let expected = df.column("row").unwrap();
+                    let other = rows.column("other").unwrap();
+                    assert!(other.equals_missing(&expected.clone().with_name("other".into())));
+                    assert!(rows.select(["list", "row"]).unwrap().equals_missing(&df));
+                }
+            }
+        }
     }
 }

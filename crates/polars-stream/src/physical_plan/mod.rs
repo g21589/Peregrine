@@ -95,6 +95,7 @@ use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::Forb
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
 use crate::nodes::rolling_fixed_window::RollingFixedWindow;
+use crate::nodes::rows_per_group::RowsPerGroup;
 use crate::physical_plan::lower_expr::ExprCache;
 
 slotmap::new_key_type! {
@@ -318,6 +319,7 @@ pub enum PhysNodeKind {
         input: PhysStream,
         keys: Vec<PlSmallStr>,
         num_states: usize,
+        unique_columns: Vec<PlSmallStr>,
         is_order_sensitive: bool,
         max_rows: Option<usize>,
     },
@@ -330,6 +332,8 @@ pub enum PhysNodeKind {
         keys: Vec<(PlSmallStr, PlSmallStr)>,
         aggs: Vec<ExprIR>,
         in_memory: Option<InMemoryAggregation>,
+        /// Set if the aggregations read no other rows.
+        rows_per_group: Option<RowsPerGroup>,
         /// As in `InMemoryMap`.
         format_str: Option<String>,
     },

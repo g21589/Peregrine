@@ -28,6 +28,7 @@ use slotmap::DenseSlotMap;
 use super::{ExprCache, PhysNode, PhysNodeKey, PhysNodeKind, PhysStream, StreamingLowerIRContext};
 use crate::nodes::group_by_choice::{PARTITIONED, STREAMING};
 use crate::nodes::partitioned_group_by::set_sorted_flags;
+use crate::nodes::rows_per_group::RowsPerGroup;
 use crate::physical_plan::lower_expr::{
     build_hstack_stream, build_select_stream, build_sort_stream, compute_output_schema,
     is_elementwise_rec_cached, is_input_independent,
@@ -137,6 +138,75 @@ fn is_group_local(ae: &AExpr) -> bool {
     }
 }
 
+/// The rows of each group that are read if all aggregations only take some of the first or last
+/// values of columns. Otherwise returns `None`.
+fn rows_per_group(aggs: &[ExprIR], expr_arena: &Arena<AExpr>) -> Option<RowsPerGroup> {
+    fn int_literal(node: Node, expr_arena: &Arena<AExpr>) -> Option<i64> {
+        match expr_arena.get(node) {
+            AExpr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(value))) => {
+                (*value).try_into().ok()
+            },
+            AExpr::Literal(LiteralValue::Scalar(value)) if value.dtype().is_integer() => {
+                value.value().extract()
+            },
+            _ => None,
+        }
+    }
+
+    #[recursive]
+    fn visit(node: Node, expr_arena: &Arena<AExpr>, rows: &mut RowsPerGroup) -> bool {
+        // Computed columns can raise an error for any of their rows.
+        let is_column = |node: Node| matches!(expr_arena.get(node), AExpr::Column(_));
+        match expr_arena.get(node) {
+            AExpr::Literal(_) => true,
+            AExpr::Slice {
+                input,
+                offset,
+                length,
+            } if is_column(*input) => {
+                let offset = int_literal(*offset, expr_arena);
+                let length = int_literal(*length, expr_arena).filter(|length| *length >= 0);
+                let (Some(offset), Some(length)) = (offset, length) else {
+                    return false;
+                };
+                if offset >= 0 {
+                    rows.first = rows.first.max(offset.saturating_add(length) as usize);
+                } else {
+                    rows.last = rows.last.max(offset.unsigned_abs() as usize);
+                }
+                true
+            },
+            AExpr::Agg(IRAggExpr::First(input)) if is_column(*input) => {
+                rows.first = rows.first.max(1);
+                true
+            },
+            AExpr::Agg(IRAggExpr::Last(input)) if is_column(*input) => {
+                rows.last = rows.last.max(1);
+                true
+            },
+            // Their fields and columns are not among the inputs.
+            AExpr::Eval { .. } | AExpr::StructEval { .. } => false,
+            ae => {
+                let mut inputs = Vec::new();
+                ae.inputs_rev(&mut inputs);
+                !inputs.is_empty() && inputs.iter().all(|node| visit(*node, expr_arena, rows))
+            },
+        }
+    }
+
+    let mut rows = RowsPerGroup::default();
+    if !(aggs.iter()).all(|agg| visit(agg.node(), expr_arena, &mut rows))
+        || rows.first.max(rows.last) > RowsPerGroup::MAX
+    {
+        return None;
+    }
+    if rows.last == 0 {
+        // Every group needs a row.
+        rows.first = rows.first.max(1);
+    }
+    Some(rows)
+}
+
 /// Whether groups can be aggregated one part after the other by the in-memory engine.
 fn can_aggregate_partitions(
     input_schema: &Schema,
@@ -204,6 +274,7 @@ fn try_build_group_by_choice(
     }
 
     let mut num_states = 0;
+    let mut unique_columns = PlIndexSet::new();
     let mut is_order_sensitive = false;
     for (_, ae) in aggs.iter().flat_map(|agg| expr_arena.iter(agg.node())) {
         num_states += match ae {
@@ -213,6 +284,11 @@ fn try_build_group_by_choice(
             AExpr::Function { options, .. } if !options.is_elementwise() => 3,
             _ => 0,
         };
+        if let AExpr::Agg(IRAggExpr::NUnique(input)) = ae
+            && let AExpr::Column(name) = expr_arena.get(*input)
+        {
+            unique_columns.insert(name.clone());
+        }
         is_order_sensitive |= matches!(
             ae,
             AExpr::Agg(
@@ -234,6 +310,7 @@ fn try_build_group_by_choice(
             input,
             keys: key_names,
             num_states,
+            unique_columns: unique_columns.into_iter().collect(),
             is_order_sensitive,
             max_rows,
         },
@@ -339,6 +416,7 @@ fn try_build_partitioned_group_by(
     selectors.append(&mut key_exprs);
     let input = build_select_stream(input, &selectors, expr_arena, phys_sm, expr_cache, ctx)?;
 
+    let rows_per_group = rows_per_group(&aggs, expr_arena);
     let mut stream = PhysStream::first(phys_sm.insert(PhysNode::new(
         node_schema,
         PhysNodeKind::PartitionedGroupBy {
@@ -346,6 +424,7 @@ fn try_build_partitioned_group_by(
             keys: key_names,
             aggs,
             in_memory: options.in_memory.clone(),
+            rows_per_group,
             format_str,
         },
     )));

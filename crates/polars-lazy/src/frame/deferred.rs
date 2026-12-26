@@ -3430,12 +3430,15 @@ fn run_and_store(
             Ok(false)
         })
     };
-    ldf.sink_batches(
-        callback,
-        true,
-        NonZeroUsize::new(CompressedTable::BLOCK_ROWS),
-    )?
-    .collect_with_engine(Engine::Streaming)?;
+    // A few rows of nested types can take much memory, so the builder makes blocks of those.
+    let is_nested = schema.iter_values().any(|dtype| dtype.is_nested());
+    let batch_rows = if is_nested {
+        None
+    } else {
+        NonZeroUsize::new(CompressedTable::BLOCK_ROWS)
+    };
+    ldf.sink_batches(callback, true, batch_rows)?
+        .collect_with_engine(Engine::Streaming)?;
     let sink = std::mem::take(&mut *sink.lock().unwrap());
     Ok(match sink.builder {
         Some(builder) => Collected::Compressed(builder.finish()),

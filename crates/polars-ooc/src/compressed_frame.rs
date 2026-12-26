@@ -1,7 +1,11 @@
 use polars_arrow::array::builder::ShareStrategy;
-use polars_arrow::array::{Array, BinaryViewArray, BooleanArray, PrimitiveArray, Utf8ViewArray};
+use polars_arrow::array::{
+    Array, BinaryViewArray, BooleanArray, ListArray, PrimitiveArray, StructArray, Utf8ViewArray,
+};
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::datatypes::ArrowDataType;
+use polars_arrow::offset::OffsetsBuffer;
+use polars_arrow::types::NativeType;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, CompatLevel, DataType, IdxSize, PlSmallStr, Series};
 use polars_core::series::IsSorted;
@@ -36,6 +40,18 @@ enum Values {
     Wide(CompressedPrimitive, CompressedPrimitive),
     Boolean(Bitmap, Option<Bitmap>),
     Binary(CompressedBinary),
+    /// The offsets of the lists, and the values of all of them. Only the whole column can be read.
+    List {
+        offsets: CompressedPrimitive,
+        validity: Option<Bitmap>,
+        values: Box<Values>,
+    },
+    /// The fields. Only the whole column can be read.
+    Struct {
+        len: usize,
+        validity: Option<Bitmap>,
+        fields: Vec<Values>,
+    },
     /// For types that have no format of their own. Only the whole column can be read.
     Ipc(Box<[u8]>),
     /// As `Ipc`, but not compressed, so that rows can be read. Also for what IPC cannot hold.
@@ -97,6 +113,11 @@ impl CompressedFrame {
     pub fn decompress_column(&self, name: &str) -> Option<Column> {
         let column = self.columns.iter().find(|column| column.name == name)?;
         Some(column.decompress())
+    }
+
+    /// Panics if there is no column with this index.
+    pub fn decompress_column_at(&self, i: usize) -> Column {
+        self.columns[i].decompress()
     }
 
     /// Whether all columns are flagged as sorted.
@@ -218,6 +239,33 @@ fn join_halves(
     halves.map(|(high, low)| ((*high as i128) << 64) | *low as i128)
 }
 
+/// The array of 128-bit integers with these halves.
+fn wide_array(
+    physical: &DataType,
+    high: PrimitiveArray<i64>,
+    low: PrimitiveArray<u64>,
+) -> Box<dyn Array> {
+    let arrow_dtype = physical.to_arrow(CompatLevel::newest());
+    let values = join_halves(&high, &low);
+    let validity = high.validity().cloned();
+    if matches!(physical, DataType::UInt128) {
+        let values: Vec<u128> = values.map(|v| v as u128).collect();
+        PrimitiveArray::new(arrow_dtype, values.into(), validity).boxed()
+    } else {
+        let values: Vec<i128> = values.collect();
+        PrimitiveArray::new(arrow_dtype, values.into(), validity).boxed()
+    }
+}
+
+/// # Safety
+/// The array must be from [`CompressedBinary`] with values of this type.
+unsafe fn binary_array(physical: &DataType, array: BinaryViewArray) -> Box<dyn Array> {
+    match physical {
+        DataType::String => unsafe { array.to_utf8view_unchecked() }.boxed(),
+        _ => array.boxed(),
+    }
+}
+
 impl CompressedColumn {
     fn new(column: &Column, indexable: bool) -> Self {
         Self {
@@ -237,50 +285,11 @@ impl CompressedColumn {
         .into()
     }
 
-    /// # Safety
-    /// The array must be from [`CompressedBinary`] with the values of this column.
-    unsafe fn binary_array(&self, array: BinaryViewArray) -> Box<dyn Array> {
-        match self.dtype.to_physical() {
-            DataType::String => unsafe { array.to_utf8view_unchecked() }.boxed(),
-            _ => array.boxed(),
-        }
-    }
-
-    /// The array of 128-bit integers with these halves.
-    fn wide_array(&self, high: PrimitiveArray<i64>, low: PrimitiveArray<u64>) -> Box<dyn Array> {
-        let physical = self.dtype.to_physical();
-        let arrow_dtype = physical.to_arrow(CompatLevel::newest());
-        let values = join_halves(&high, &low);
-        let validity = high.validity().cloned();
-        if matches!(physical, DataType::UInt128) {
-            let values: Vec<u128> = values.map(|v| v as u128).collect();
-            PrimitiveArray::new(arrow_dtype, values.into(), validity).boxed()
-        } else {
-            let values: Vec<i128> = values.collect();
-            PrimitiveArray::new(arrow_dtype, values.into(), validity).boxed()
-        }
-    }
-
     fn decompress(&self) -> Column {
-        let physical = self.dtype.to_physical();
-        let array: Box<dyn Array> = match &self.values {
+        let array = match &self.values {
             Values::Raw(series) => return series.clone().into(),
             Values::Ipc(ipc) => return from_ipc(ipc),
-            Values::Primitive(values) => {
-                with_packable!(&physical, unreachable!(), |$T| {
-                    let dtype = physical.to_arrow(CompatLevel::newest());
-                    values.decompress::<$T>(dtype).boxed()
-                })
-            },
-            Values::Wide(high, low) => self.wide_array(
-                high.decompress(DataType::Int64.to_arrow(CompatLevel::newest())),
-                low.decompress(DataType::UInt64.to_arrow(CompatLevel::newest())),
-            ),
-            Values::Boolean(values, validity) => {
-                let dtype = physical.to_arrow(CompatLevel::newest());
-                BooleanArray::new(dtype, values.clone(), validity.clone()).boxed()
-            },
-            Values::Binary(values) => unsafe { self.binary_array(values.decompress()) },
+            values => values.decompress(&self.dtype.to_physical()),
         };
         // SAFETY: the array has the physical type of the column.
         let mut column = unsafe { self.to_column(array) };
@@ -298,7 +307,9 @@ impl CompressedColumn {
                 let chunks = unwrap_chunks!(chunks, Values::Raw(series) => series);
                 return take_raw(chunks, rows).into();
             },
-            Values::Ipc(_) => panic!("cannot read rows of a frame that is not indexable"),
+            Values::Ipc(_) | Values::List { .. } | Values::Struct { .. } => {
+                panic!("cannot read rows of a frame that is not indexable")
+            },
             Values::Primitive(_) => {
                 let chunks = unwrap_chunks!(chunks, Values::Primitive(values) => values);
                 with_packable!(&physical, unreachable!(), |$T| {
@@ -312,7 +323,8 @@ impl CompressedColumn {
                 let [int, uint] = [DataType::Int64, DataType::UInt64]
                     .map(|dtype| dtype.to_arrow(CompatLevel::newest()));
                 unsafe {
-                    this.wide_array(
+                    wide_array(
+                        &physical,
                         CompressedPrimitive::take(high, rows, int),
                         CompressedPrimitive::take(low, rows, uint),
                     )
@@ -330,7 +342,7 @@ impl CompressedColumn {
             },
             Values::Binary(_) => {
                 let chunks = unwrap_chunks!(chunks, Values::Binary(values) => values);
-                unsafe { this.binary_array(CompressedBinary::take(chunks, rows)) }
+                unsafe { binary_array(&physical, CompressedBinary::take(chunks, rows)) }
             },
         };
         // SAFETY: the array has the physical type of the column.
@@ -363,6 +375,20 @@ fn take_raw(chunks: &[&Series], rows: &[RowRef]) -> Series {
     unsafe { series.take_slice_unchecked(&position) }
 }
 
+/// Whether arrays of this physical type have a format of their own.
+fn has_format(physical: &DataType) -> bool {
+    match physical {
+        DataType::String
+        | DataType::Binary
+        | DataType::Boolean
+        | DataType::Int128
+        | DataType::UInt128 => true,
+        DataType::List(inner) => has_format(inner),
+        DataType::Struct(fields) => fields.iter().all(|field| has_format(field.dtype())),
+        physical => with_packable!(physical, false, |$T| true),
+    }
+}
+
 /// Whether arrays of this type can be read back from IPC. Those with lists of width zero cannot.
 fn has_ipc_format(dtype: &ArrowDataType) -> bool {
     match dtype {
@@ -379,8 +405,48 @@ impl Values {
     fn new(column: &Column, indexable: bool) -> Self {
         let series = column.as_materialized_series().rechunk();
         let physical = series.to_physical_repr();
-        let array = &physical.chunks()[0];
-        match physical.dtype() {
+        let array = physical.chunks()[0].as_ref();
+        let has_format = !series.dtype().contains_objects()
+            && (!indexable || !series.dtype().is_nested())
+            && has_format(physical.dtype());
+        if has_format {
+            Self::from_array(array, physical.dtype())
+        } else if indexable || !has_ipc_format(array.dtype()) || series.dtype().contains_objects() {
+            Self::Raw(series)
+        } else {
+            Self::Ipc(to_ipc(series.into()))
+        }
+    }
+
+    /// The array must have this type, which must have a format of its own.
+    fn from_array(array: &dyn Array, physical: &DataType) -> Self {
+        match physical {
+            DataType::List(inner) => {
+                let array: &ListArray<i64> = array.as_any().downcast_ref().unwrap();
+                let first = *array.offsets().first();
+                let offsets = array.offsets().iter().map(|offset| offset - first);
+                let offsets = PrimitiveArray::from_vec(offsets.collect::<Vec<i64>>());
+                let len = array.offsets().range() as usize;
+                let values = array.values().sliced(first as usize, len);
+                let validity = array.validity().filter(|v| v.unset_bits() > 0);
+                return Self::List {
+                    offsets: CompressedPrimitive::new(&offsets),
+                    validity: validity.map(compact),
+                    values: Box::new(Self::from_array(values.as_ref(), inner)),
+                };
+            },
+            DataType::Struct(fields) => {
+                let array: &StructArray = array.as_any().downcast_ref().unwrap();
+                let validity = array.validity().filter(|v| v.unset_bits() > 0);
+                let arrays = array.values().iter().zip(fields);
+                return Self::Struct {
+                    len: array.len(),
+                    validity: validity.map(compact),
+                    fields: arrays
+                        .map(|(array, field)| Self::from_array(array.as_ref(), field.dtype()))
+                        .collect(),
+                };
+            },
             DataType::String => {
                 let array: &Utf8ViewArray = array.as_any().downcast_ref().unwrap();
                 return Self::Binary(CompressedBinary::new(&array.to_binview()));
@@ -404,24 +470,59 @@ impl Values {
             },
             _ => {},
         }
-        with_packable!(
-            physical.dtype(),
-            if indexable || !has_ipc_format(array.dtype()) || series.dtype().contains_objects() {
-                Self::Raw(series)
-            } else {
-                Self::Ipc(to_ipc(series.into()))
-            },
-            |$T| {
-                let array: &PrimitiveArray<$T> = array.as_any().downcast_ref().unwrap();
-                Self::Primitive(CompressedPrimitive::new(array))
-            }
-        )
+        with_packable!(physical, unreachable!("no format for {physical}"), |$T| {
+            let array: &PrimitiveArray<$T> = array.as_any().downcast_ref().unwrap();
+            Self::Primitive(CompressedPrimitive::new(array))
+        })
     }
 
-    fn wide<T: polars_arrow::types::NativeType>(
-        array: &PrimitiveArray<T>,
-        to_int: impl Fn(T) -> i128,
-    ) -> Self {
+    /// The array, which has this type. Not for columns that are stored as a whole.
+    fn decompress(&self, physical: &DataType) -> Box<dyn Array> {
+        let arrow_dtype = || physical.to_arrow(CompatLevel::newest());
+        match self {
+            Self::Raw(_) | Self::Ipc(_) => unreachable!(),
+            Self::Primitive(values) => with_packable!(physical, unreachable!(), |$T| {
+                values.decompress::<$T>(arrow_dtype()).boxed()
+            }),
+            Self::Wide(high, low) => wide_array(
+                physical,
+                high.decompress(DataType::Int64.to_arrow(CompatLevel::newest())),
+                low.decompress(DataType::UInt64.to_arrow(CompatLevel::newest())),
+            ),
+            Self::Boolean(values, validity) => {
+                BooleanArray::new(arrow_dtype(), values.clone(), validity.clone()).boxed()
+            },
+            // SAFETY: the values are those of an array of this type.
+            Self::Binary(values) => unsafe { binary_array(physical, values.decompress()) },
+            Self::List {
+                offsets,
+                validity,
+                values,
+            } => {
+                let DataType::List(inner) = physical else {
+                    unreachable!()
+                };
+                let offsets = offsets.decompress(DataType::Int64.to_arrow(CompatLevel::newest()));
+                let offsets = OffsetsBuffer::try_from(offsets.values().clone()).unwrap();
+                let values = values.decompress(inner);
+                ListArray::<i64>::new(arrow_dtype(), offsets, values, validity.clone()).boxed()
+            },
+            Self::Struct {
+                len,
+                validity,
+                fields,
+            } => {
+                let DataType::Struct(dtypes) = physical else {
+                    unreachable!()
+                };
+                let arrays = fields.iter().zip(dtypes);
+                let arrays = arrays.map(|(values, field)| values.decompress(field.dtype()));
+                StructArray::new(arrow_dtype(), *len, arrays.collect(), validity.clone()).boxed()
+            },
+        }
+    }
+
+    fn wide<T: NativeType>(array: &PrimitiveArray<T>, to_int: impl Fn(T) -> i128) -> Self {
         let validity = array.validity().cloned();
         let high: Vec<i64> = array
             .values_iter()
@@ -445,6 +546,14 @@ impl Values {
                 validity_size(Some(values)) + validity_size(validity.as_ref())
             },
             Self::Binary(values) => values.size(),
+            Self::List {
+                offsets,
+                validity,
+                values,
+            } => offsets.size() + validity_size(validity.as_ref()) + values.size(),
+            Self::Struct {
+                validity, fields, ..
+            } => validity_size(validity.as_ref()) + fields.iter().map(Self::size).sum::<usize>(),
             Self::Ipc(ipc) => ipc.len(),
         }
     }

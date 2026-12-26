@@ -1,6 +1,8 @@
 //! Group-bys with aggregations that need all rows of a group at once, such as a median.
 //!
-//! 1. The rows are partitioned by key as they arrive, and kept compressed.
+//! 1. The rows are partitioned by key as they arrive, and kept compressed. If only the first or
+//!    last rows of each group are needed, most others are dropped before, see
+//!    [`super::rows_per_group`].
 //! 2. The in-memory engine aggregates one partition per pipeline at a time.
 //!
 //! The rows of a group keep their order. The groups are returned in any order. A small input is
@@ -17,10 +19,11 @@ use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::{Column, PlRandomState};
 use polars_core::runtime::RAYON;
 use polars_core::schema::SchemaRef;
-use polars_core::series::IsSorted;
+use polars_core::series::builder::SeriesBuilder;
+use polars_core::series::{IsSorted, Series};
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_error::PolarsResult;
-use polars_expr::hash_keys::KeyEncoder;
+use polars_expr::hash_keys::{HashKeys, KeyEncoder};
 use polars_expr::prelude::{ExecutionState, PhysicalExpr};
 use polars_mem_engine::group_by_helper;
 use polars_ooc::{CompressedFrame, memory_manager};
@@ -30,6 +33,7 @@ use polars_utils::pl_str::PlSmallStr;
 use rayon::prelude::*;
 
 use super::in_memory_source::{InMemorySourceNode, spawn_in_memory_senders};
+use super::rows_per_group::{RowSelector, RowsPerGroup};
 use super::{ComputeNode, NodeMemoryUsage};
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
@@ -42,6 +46,10 @@ const DEFAULT_MIN_BYTES: u64 = 32 << 20;
 
 /// The partitions buffer about this much together before they compress their rows.
 const BUFFER_BYTES: usize = 64 << 20;
+
+/// The rows that are moved to the partitions at once.
+const BLOCK_BYTES: usize = 1 << 20;
+const MIN_BLOCK_ROWS: usize = 4096;
 
 const MIN_PARTITIONS: usize = 64;
 const PARTITIONS_PER_PIPELINE: usize = 8;
@@ -57,6 +65,8 @@ struct Params {
     random_state: PlRandomState,
     partitioner: HashPartitioner,
     min_bytes: u64,
+    /// Set if the aggregations read no other rows.
+    rows_per_group: Option<RowsPerGroup>,
 }
 
 /// Rows of one partition from several morsels.
@@ -104,32 +114,53 @@ impl Partition {
     }
 
     /// All rows in the order of the input.
-    fn into_df(self) -> DataFrame {
+    fn into_df(self, num_columns: usize) -> DataFrame {
         let mut parts = Vec::new();
         let mut frames = Vec::with_capacity(self.frames.len());
+        let mut num_rows = 0;
         for (i, frame) in self.frames.into_iter().enumerate() {
             let mut offset = 0;
             for (seq, height) in frame.morsels {
                 parts.push((seq, i, offset, height));
                 offset += height;
             }
-            frames.push(match frame.rows {
-                FrameRows::Plain(df) => df,
-                FrameRows::Compressed(df) => df.decompress(),
-                FrameRows::Pending => unreachable!(),
-            });
+            num_rows += offset;
+            frames.push(frame.rows);
         }
         // Parts of the same morsel sequence number are in the order in which they arrived.
         if parts.is_sorted() && frames.len() == 1 {
-            return frames.pop().unwrap();
+            return match frames.pop().unwrap() {
+                FrameRows::Plain(df) => df,
+                FrameRows::Compressed(df) => df.decompress(),
+                FrameRows::Pending => unreachable!(),
+            };
         }
         parts.sort_unstable();
-        let mut builder = DataFrameBuilder::new(frames[0].schema().clone());
-        builder.reserve(frames.iter().map(DataFrame::height).sum());
-        for (_, i, offset, height) in parts {
-            builder.subslice_extend(&frames[i], offset, height, ShareStrategy::Always);
-        }
-        builder.freeze()
+        // One column after the other, so that the parts are still in the cache when they are
+        // copied.
+        let columns = (0..num_columns)
+            .map(|i| {
+                let parts_of_column: Vec<Series> = frames
+                    .iter()
+                    .map(|rows| match rows {
+                        FrameRows::Plain(df) => df.columns()[i].as_materialized_series().clone(),
+                        FrameRows::Compressed(df) => {
+                            df.decompress_column_at(i).take_materialized_series()
+                        },
+                        FrameRows::Pending => unreachable!(),
+                    })
+                    .collect();
+                let mut builder = SeriesBuilder::new(parts_of_column[0].dtype().clone());
+                builder.reserve(num_rows);
+                for (_, i, offset, height) in &parts {
+                    let part = &parts_of_column[*i];
+                    builder.subslice_extend(part, *offset, *height, ShareStrategy::Always);
+                }
+                builder.freeze(parts_of_column[0].name().clone()).into()
+            })
+            .collect();
+        // SAFETY: the columns have all rows, and their names are those of the input.
+        unsafe { DataFrame::new_unchecked(num_rows, columns) }
     }
 }
 
@@ -155,36 +186,55 @@ impl Sink {
         // Gathering rows by index needs single-chunk columns.
         df.rechunk_mut();
         let row_bytes = df.estimated_size(false) as f64 / df.height() as f64;
-        let keys = df.select(params.keys.iter().map(|(name, _)| name.clone()))?;
-        let random_state = params.random_state.clone();
-        let keys = params.key_encoder.hash_keys(&keys, random_state, true);
+        let keys = params.hash_keys(&df)?;
         let split = split(&keys, None, &params.partitioner, NullRows::FirstPartition);
         let split = split.expect("there are several partitions");
         drop(keys);
 
-        let frame_bytes = BUFFER_BYTES / self.partitions.len();
-        for (p, partition) in self.partitions.iter().enumerate() {
-            let rows = split.partition(p);
-            if rows.is_empty() {
-                continue;
-            }
-            let (frame, df) = {
-                let mut partition = partition.lock();
-                let builder = partition
-                    .builder
-                    .get_or_insert_with(|| DataFrameBuilder::new(df.schema().clone()));
-                // SAFETY: the rows were split from `df`.
-                unsafe { builder.gather_extend(&df, rows, ShareStrategy::Never) };
-                partition.morsels.push((seq, rows.len()));
-                partition.builder_bytes += (rows.len() as f64 * row_bytes) as usize;
-                if partition.builder_bytes < frame_bytes {
+        let num_partitions = self.partitions.len();
+        let frame_bytes = BUFFER_BYTES / num_partitions;
+        // The partitions take the rows of one block after the other, which stays in the cache.
+        let block_rows = ((BLOCK_BYTES as f64 / row_bytes.max(1.0)) as usize).max(MIN_BLOCK_ROWS);
+        // With room for the last of these blocks.
+        let frame_rows = (frame_bytes as f64 / row_bytes.max(1.0)) as usize * 9 / 8;
+        let mut done = vec![0; num_partitions];
+        // Threads that work at the same time start at different partitions, to not wait for locks.
+        let first = seq.to_u64() as usize;
+        for end in (0..df.height())
+            .step_by(block_rows)
+            .map(|start| start + block_rows)
+        {
+            for p in (0..num_partitions).map(|p| (first + p) % num_partitions) {
+                let rows = &split.partition(p)[done[p]..];
+                let rows = &rows[..rows.partition_point(|row| (*row as usize) < end)];
+                if rows.is_empty() {
                     continue;
                 }
-                let df = partition.freeze().unwrap();
-                (partition.frames.len() - 1, df)
-            };
-            let rows = FrameRows::Compressed(CompressedFrame::new(&df));
-            partition.lock().frames[frame].rows = rows;
+                done[p] += rows.len();
+                let (frame, df) = {
+                    let mut partition = self.partitions[p].lock();
+                    let builder = partition
+                        .builder
+                        .get_or_insert_with(|| DataFrameBuilder::new(df.schema().clone()));
+                    if builder.is_empty() {
+                        builder.reserve(frame_rows);
+                    }
+                    // SAFETY: the rows were split from `df`.
+                    unsafe { builder.gather_extend(&df, rows, ShareStrategy::Never) };
+                    match partition.morsels.last_mut() {
+                        Some((last, height)) if *last == seq => *height += rows.len(),
+                        _ => partition.morsels.push((seq, rows.len())),
+                    }
+                    partition.builder_bytes += (rows.len() as f64 * row_bytes) as usize;
+                    if partition.builder_bytes < frame_bytes {
+                        continue;
+                    }
+                    let df = partition.freeze().unwrap();
+                    (partition.frames.len() - 1, df)
+                };
+                let rows = FrameRows::Compressed(CompressedFrame::new(&df));
+                self.partitions[p].lock().frames[frame].rows = rows;
+            }
         }
         Ok(())
     }
@@ -248,6 +298,7 @@ impl PartitionedGroupByNode {
         input_schema: SchemaRef,
         output_schema: SchemaRef,
         num_pipelines: usize,
+        rows_per_group: Option<RowsPerGroup>,
     ) -> Self {
         const MIN_BYTES: &str = "POLARS_PARTITIONED_GROUP_BY_MIN_BYTES";
         let min_bytes = match std::env::var(MIN_BYTES) {
@@ -269,6 +320,7 @@ impl PartitionedGroupByNode {
                 random_state: PlRandomState::default(),
                 partitioner: HashPartitioner::new(num_partitions, 0),
                 min_bytes,
+                rows_per_group,
             },
             state: State::Sink(Sink::new(num_partitions)),
         }
@@ -276,6 +328,12 @@ impl PartitionedGroupByNode {
 }
 
 impl Params {
+    fn hash_keys(&self, df: &DataFrame) -> PolarsResult<HashKeys> {
+        let keys = df.select(self.keys.iter().map(|(name, _)| name.clone()))?;
+        let random_state = self.random_state.clone();
+        Ok(self.key_encoder.hash_keys(&keys, random_state, true))
+    }
+
     fn aggregate(&self, mut df: DataFrame, state: &ExecutionState) -> PolarsResult<DataFrame> {
         if let Some(in_memory) = &self.in_memory {
             set_sorted_flags(&mut df, &in_memory.sorted);
@@ -356,7 +414,9 @@ impl Partitions {
         let partition = partition.lock().take().unwrap();
         // The rows and what the in-memory engine needs to aggregate them.
         let _reservation = memory_manager().reserve(2 * partition.bytes() as u64).await;
-        params.aggregate(partition.into_df(), state).map(Some)
+        params
+            .aggregate(partition.into_df(params.input_schema.len()), state)
+            .map(Some)
     }
 }
 
@@ -431,16 +491,12 @@ impl ComputeNode for PartitionedGroupByNode {
             State::Sink(sink) => {
                 assert!(send_ports[0].is_none());
                 let sink = &*sink;
-                for mut recv in recv_ports[0].take().unwrap().parallel() {
+                let receivers = recv_ports[0].take().unwrap().parallel();
+                let max_held_bytes = params.min_bytes as usize / receivers.len();
+                for mut recv in receivers {
                     join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                         let mut whole = Vec::new();
-                        while let Ok(mut morsel) = recv.recv().await {
-                            morsel.take_consume_token();
-                            let seq = morsel.seq();
-                            let df = morsel.into_df().await;
-                            if df.height() == 0 {
-                                continue;
-                            }
+                        let mut insert = |seq, df: DataFrame| {
                             let size = df.estimated_size(false) as u64;
                             whole.push((seq, df));
                             let bytes = sink.bytes.fetch_add(size, Ordering::Relaxed) + size;
@@ -448,6 +504,36 @@ impl ComputeNode for PartitionedGroupByNode {
                                 for (seq, df) in whole.drain(..) {
                                     sink.insert(seq, df, params)?;
                                 }
+                            }
+                            PolarsResult::Ok(())
+                        };
+                        let mut selector = params.rows_per_group.map(|limit| {
+                            RowSelector::new(limit, &params.key_encoder, max_held_bytes)
+                        });
+                        let mut selected = Vec::new();
+                        while let Ok(mut morsel) = recv.recv().await {
+                            morsel.take_consume_token();
+                            let seq = morsel.seq();
+                            let mut df = morsel.into_df().await;
+                            if df.height() == 0 {
+                                continue;
+                            }
+                            match &mut selector {
+                                Some(selector) if selector.is_useful() => {
+                                    df.rechunk_mut();
+                                    let keys = params.hash_keys(&df)?;
+                                    selector.push(seq, &df, &keys, &mut selected);
+                                    for (seq, df) in selected.drain(..) {
+                                        insert(seq, df)?;
+                                    }
+                                },
+                                _ => insert(seq, df)?,
+                            }
+                        }
+                        if let Some(selector) = &mut selector {
+                            selector.flush(&mut selected);
+                            for (seq, df) in selected.drain(..) {
+                                insert(seq, df)?;
                             }
                         }
                         sink.whole.lock().append(&mut whole);

@@ -61,11 +61,13 @@ pub trait GenericUniqueKernel {
 }
 
 mod boolean;
+mod count;
 mod dictionary;
 mod distinct;
 mod primitive;
 
 pub use boolean::BooleanUniqueKernelState;
+pub use count::DistinctCounter;
 pub use dictionary::DictionaryRangedUniqueState;
 pub use distinct::{AmortizedUnique, amortized_unique_from_dtype};
 pub use primitive::PrimitiveRangedUniqueState;
