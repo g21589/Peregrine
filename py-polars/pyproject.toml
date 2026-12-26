@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=70.1"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.15.0"]
+build-backend = "maturin"
 
 [project]
 name = "peregrine-df"
@@ -9,10 +9,10 @@ readme = "README.md"
 authors = [
   { name = "Ritchie Vink", email = "ritchie46@gmail.com" },
 ]
-# example: 1.35.0b1
-version = "2.2.0"
+# The version of Polars it is based on, and a number that goes up with each build for others.
+version = "2.2.0.post1"
 license = { file = "LICENSE" }
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 
 keywords = ["dataframe", "arrow", "out-of-core"]
 classifiers = [
@@ -24,16 +24,17 @@ classifiers = [
   "Programming Language :: Python",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Programming Language :: Rust",
   "Topic :: Scientific/Engineering",
   "Typing :: Typed",
 ]
-# example: 1.35.0b1
-dependencies = ["peregrine-runtime == 2.2.0"]
+dependencies = []
 
 [project.urls]
 Repository = "https://github.com/g21589/Peregrine"
@@ -42,7 +43,7 @@ Documentation = "https://docs.pola.rs/api/python/stable/reference/index.html"
 [project.optional-dependencies]
 # NOTE: keep this list in sync with show_versions() and requirements-dev.txt
 # Leaves out the extras of Polars for the GPU engine and Polars Cloud, which are not available,
-# and for other runtimes. `src/polars-*.dist-info/METADATA` lists the same extras.
+# and for other runtimes.
 # Interop
 numpy = ["numpy >= 1.16.0"]
 pandas = ["pandas", "peregrine-df[pyarrow]"]
@@ -92,11 +93,18 @@ all = [
   "peregrine-df[async,cloudpickle,database,deltalake,excel,fsspec,graph,iceberg,numpy,pandas,plot,pyarrow,pydantic,style,timezone]",
 ]
 
+[tool.maturin]
+manifest-path = "runtime/polars-runtime-32/Cargo.toml"
+module-name = "peregrine._polars_runtime"
+python-source = "src"
+include = [{ path = "src/peregrine/_build_feature_flags.py", format = ["sdist", "wheel"] }]
+exclude = ["**/__pycache__/**"]
+
 [tool.pyrefly]
-project-includes = ["src/peregrine", "src/polars", "tests"]
+project-includes = ["src/peregrine", "tests"]
 search-path = ["./src", ".", "./polars-database"]
 ignore-missing-imports = [
-  "_peregrine_runtime.*",
+  "peregrine._polars_runtime",
   "IPython.*",
   "altair.*",
   "clickhouse_connect.*",
@@ -117,18 +125,18 @@ replace-imports-with-any = [
   "torch.*",
 ]
 # Pyrefly equivalent of mypy ignoring `no-any-return`
-# We exclude the polars module from warn_return_any, because the PyO3 api does not have Python
+# We exclude the peregrine module from warn_return_any, because the PyO3 api does not have Python
 # type annotations. See https://github.com/PyO3/pyo3/issues/1112 for a discussion on adding
-# this capability. We could add a stub file for polars._plr (the PyO3 api), but that
+# this capability. We could add a stub file for peregrine._plr (the PyO3 api), but that
 # amounts to duplicating almost all type annotations on our api, as the Python api itself is a
 # thin wrapper around the PyO3 api to start with.
 [[tool.pyrefly.sub-config]]
-matches = "src/polars/**"
+matches = "src/peregrine/**"
 [tool.pyrefly.sub-config.errors]
 bad-return = false
 
 [tool.mypy]
-files = ["src/polars", "tests", "polars-database/polars_database"]
+files = ["src/peregrine", "tests", "polars-database/polars_database"]
 num_workers = 4
 strict = true
 enable_error_code = [
@@ -166,8 +174,8 @@ module = [
   "moto.server",
   "openpyxl",
   "oracledb",
-  "polars.polars",
-  "polars._plr",
+    "peregrine._plr",
+  "peregrine._polars_runtime",
   "polars_cloud",
   "polars_database",
   "polars_nanook",
@@ -194,15 +202,17 @@ module = [
 follow_imports = "skip"
 
 [[tool.mypy.overrides]]
-module = ["polars.*"]
-# We exclude the polars module from warn_return_any, because the PyO3 api does not have Python
+module = ["peregrine.*"]
+# We exclude the peregrine module from warn_return_any, because the PyO3 api does not have Python
 # type annotations. See https://github.com/PyO3/pyo3/issues/1112 for a discussion on adding
-# this capability. We could add a stub file for polars._plr (the PyO3 api), but that
+# this capability. We could add a stub file for peregrine._plr (the PyO3 api), but that
 # amounts to duplicating almost all type annotations on our api, as the Python api itself is a
 # thin wrapper around the PyO3 api to start with.
 warn_return_any = false
 
 [tool.ruff]
+# The oldest Python of Polars itself. Peregrine also runs on 3.10, see `_utils/compat.py`.
+target-version = "py311"
 line-length = 88
 fix = true
 
@@ -285,6 +295,9 @@ max-doc-length = 88
 [tool.ruff.lint.pydocstyle]
 convention = "numpy"
 
+[tool.ruff.lint.flake8-import-conventions.extend-aliases]
+peregrine = "pl"
+
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
 
@@ -346,7 +359,7 @@ filterwarnings = [
 xfail_strict = true
 
 [tool.coverage.run]
-source = ["polars"]
+source = ["peregrine"]
 branch = true
 
 [tool.coverage.report]

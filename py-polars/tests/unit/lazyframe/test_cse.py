@@ -11,14 +11,14 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.io.plugins import register_io_source
-from polars.testing import assert_frame_equal, assert_frame_not_equal
+import peregrine as pl
+from peregrine.io.plugins import register_io_source
+from peregrine.testing import assert_frame_equal, assert_frame_not_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 

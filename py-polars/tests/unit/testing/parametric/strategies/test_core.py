@@ -5,9 +5,9 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given, settings
 
-import polars as pl
-from polars.exceptions import ArgumentRemovedError
-from polars.testing.parametric import (
+import peregrine as pl
+from peregrine.exceptions import ArgumentRemovedError
+from peregrine.testing.parametric import (
     column,
     dataframes,
     dtypes,

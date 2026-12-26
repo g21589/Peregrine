@@ -1,7 +1,7 @@
 """Run the unit tests of the pinned Polars release against the baseline and a candidate.
 
 The baseline run shows which tests can pass in this environment. The candidate must
-pass every one of them. The tests import `polars`, which Peregrine installs under that name.
+pass every one of them, in a copy that imports `peregrine` instead of `polars`.
 """
 
 from __future__ import annotations
@@ -14,12 +14,19 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from acceptance import POLARS_VERSION
-from acceptance.bench import Target
+from acceptance.bench import ROOT, Target
+from acceptance.rename import rename, rename_files
 
 REPOSITORY = "https://github.com/pola-rs/polars"
 
 # Tests that cannot pass on Peregrine, with the reason.
 KNOWN_DIFFERENCES = {
+    "tests.unit.io.database.test_scan_planning::test_sqlglot_older_than_the_minimum_is_refused": (
+        "imports `polars_database` alone, which needs Polars or `peregrine.as_polars`"
+    ),
+    "tests.unit.meta.test_init::test_version": (
+        "the version of the package has the number of the build of Peregrine at the end"
+    ),
     # The same queries are in Peregrine's copy of this test, which compares their results.
     **{
         "tests.unit.streaming.test_streaming_sort"
@@ -50,6 +57,17 @@ def fetch_tests(cache: Path) -> Path:
     return checkout
 
 
+def renamed_tests(checkout: Path) -> Path:
+    """Copy the tests for Peregrine, which has another module name."""
+    renamed = checkout.with_name(f"{checkout.name}-peregrine")
+    if renamed.exists():
+        shutil.rmtree(renamed)  # The rules may have changed since.
+    caches = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(checkout, renamed, symlinks=True, ignore=caches)
+    rename_files(renamed / "tests")
+    return renamed
+
+
 def read_report(xml: Path) -> dict[str, str]:
     """Map each test to `passed`, `failed` or `skipped`."""
     results: dict[str, str] = {}
@@ -74,11 +92,16 @@ def run_tests(target: Target, checkout: Path, xml: Path, args: list[str]) -> dic
     # Test ids in `args` are relative to the checkout, like pytest's own.
     cmd = [target.python, "-m", "pytest", "-p", "no:cacheprovider"]
     cmd += ["-q", f"--junitxml={xml}", *args]
+    env = dict(os.environ)
+    if target.module != "polars":
+        cmd += ["-p", "acceptance.peregrine_plugin"]
+        env["PYTHONPATH"] = str(ROOT)
     with log.open("w") as file:
-        subprocess.run(cmd, cwd=checkout, stdout=file, stderr=subprocess.STDOUT)
-    if not xml.exists():
-        raise RuntimeError(f"pytest did not finish, see {log}")
-    return read_report(xml)
+        subprocess.run(cmd, cwd=checkout, env=env, stdout=file, stderr=subprocess.STDOUT)
+    results = read_report(xml) if xml.exists() else {}
+    if not results:
+        raise RuntimeError(f"pytest did not run any tests, see {log}")
+    return results
 
 
 def regressions(baseline: dict[str, str], candidate: dict[str, str]) -> list[str]:
@@ -100,7 +123,11 @@ def run(baseline: Target, candidate: Target, cache: Path, out: Path, args: list[
     out.mkdir(parents=True, exist_ok=True)
     args = args or ["tests/unit", "-n", str(os.cpu_count() or 1)]
     expected = run_tests(baseline, checkout, out.resolve() / "baseline.xml", args)
+    # Some ids have a parameter with a module name.
+    expected = {rename(name, Path("test.py")): result for name, result in expected.items()}
     print(f"Baseline:  {_count(expected)}", flush=True)
+    if candidate.module != "polars":
+        checkout = renamed_tests(checkout)
     actual = run_tests(candidate, checkout, out.resolve() / "candidate.xml", args)
     print(f"Candidate: {_count(actual)}")
     broken = regressions(expected, actual)

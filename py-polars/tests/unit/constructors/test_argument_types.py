@@ -8,7 +8,7 @@ not include pyarrow stubs.
 import numpy as np
 import pandas as pd
 
-from polars._typing import NumpyArray, PandasDataFrame, PandasIndex, PandasSeries
+from peregrine._typing import NumpyArray, PandasDataFrame, PandasIndex, PandasSeries
 
 
 def test_protocols() -> None:

@@ -2,8 +2,8 @@ from datetime import date
 
 import pytest
 
-import polars as pl
-from polars.exceptions import NoRowsReturnedError, TooManyRowsReturnedError
+import peregrine as pl
+from peregrine.exceptions import NoRowsReturnedError, TooManyRowsReturnedError
 from tests.unit.conftest import INTEGER_DTYPES
 
 

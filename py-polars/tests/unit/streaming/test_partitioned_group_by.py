@@ -8,9 +8,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.exceptions import PolarsError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import PolarsError
+from peregrine.testing import assert_frame_equal
 
 N = 5000
 c = pl.col

@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-import polars as pl
-from polars._utils.cloud import prepare_cloud_plan
+import peregrine as pl
+from peregrine._utils.cloud import prepare_cloud_plan
 
 CLOUD_SOURCE = "s3://my-nonexistent-bucket/dataset"
 DST = "s3://my-nonexistent-bucket/output"

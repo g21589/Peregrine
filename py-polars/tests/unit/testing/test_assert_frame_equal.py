@@ -7,14 +7,14 @@ from typing import Any
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.exceptions import ArgumentRemovedError
-from polars.testing import (
+import peregrine as pl
+from peregrine.exceptions import ArgumentRemovedError
+from peregrine.testing import (
     assert_frame_equal,
     assert_frame_not_equal,
     assert_schema_equal,
 )
-from polars.testing.parametric import dataframes
+from peregrine.testing.parametric import dataframes
 
 nan = float("nan")
 pytest_plugins = ["pytester"]
@@ -487,8 +487,8 @@ def test_tracebackhide(testdir: pytest.Testdir) -> None:
     testdir.makefile(
         ".py",
         test_path="""\
-import polars as pl
-from polars.testing import assert_frame_equal, assert_frame_not_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal, assert_frame_not_equal
 
 def test_frame_equal_fail():
     df1 = pl.DataFrame({"a": [1, 2]})

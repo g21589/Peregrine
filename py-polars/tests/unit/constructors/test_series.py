@@ -13,15 +13,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import polars as pl
-from polars.exceptions import InvalidOperationError
-from polars.testing.asserts.frame import assert_frame_equal
-from polars.testing.asserts.series import assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import InvalidOperationError
+from peregrine.testing.asserts.frame import assert_frame_equal
+from peregrine.testing.asserts.series import assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import PolarsDataType, TimeUnit
+    from peregrine._typing import PolarsDataType, TimeUnit
 
 
 requires_pandas_as_unit = pytest.mark.skipif(

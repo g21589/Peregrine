@@ -7,16 +7,16 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
-import polars as pl
-from polars._utils.convert import (
+import peregrine as pl
+from peregrine._utils.convert import (
     date_to_int,
     datetime_to_int,
     parse_as_duration_string,
     time_to_int,
     timedelta_to_int,
 )
-from polars._utils.reduce_balanced import reduce_balanced
-from polars._utils.various import (
+from peregrine._utils.reduce_balanced import reduce_balanced
+from peregrine._utils.various import (
     _in_notebook,
     is_bool_sequence,
     is_int_sequence,
@@ -25,12 +25,12 @@ from polars._utils.various import (
     parse_percentiles,
     parse_version,
 )
-from polars.exceptions import ComputeError, SchemaError
+from peregrine.exceptions import ComputeError, SchemaError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from polars._typing import TimeUnit
+    from peregrine._typing import TimeUnit
 
 
 @pytest.mark.parametrize(

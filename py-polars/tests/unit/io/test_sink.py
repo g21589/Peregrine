@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING, Any
 import pyarrow.ipc
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError, InvalidOperationError
+from peregrine.testing import assert_frame_equal
 from tests.unit.io.conftest import format_file_uri
 
 if TYPE_CHECKING:
-    from polars._typing import EngineType
-    from polars.io.partition import SinkedPath, SinkedPathsCallbackArgs
+    from peregrine._typing import EngineType
+    from peregrine.io.partition import SinkedPath, SinkedPathsCallbackArgs
     from tests.conftest import PlMonkeyPatch
 
 
@@ -820,7 +820,7 @@ def test_sink_deadlock_28284(tmp_path: Path) -> None:
                 """\
 import sys
 
-import polars as pl
+import peregrine as pl
 
 (_, data_path, out_path) = sys.argv
 
@@ -952,7 +952,7 @@ def test_sink_max_blocking_threads_28526(tmp_path: Path) -> None:
             """\
 import sys
 
-import polars as pl
+import peregrine as pl
 
 (_, path) = sys.argv
 

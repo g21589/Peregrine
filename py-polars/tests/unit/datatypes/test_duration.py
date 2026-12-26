@@ -7,17 +7,17 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from hypothesis import assume, given
 
-import polars as pl
-from polars._utils.constants import I64_MAX, I64_MIN
-from polars.series.datetime import DateTimeNameSpace
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import series
+import peregrine as pl
+from peregrine._utils.constants import I64_MAX, I64_MIN
+from peregrine.series.datetime import DateTimeNameSpace
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import series
 from tests.unit.conftest import FLOAT_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import TimeUnit
+    from peregrine._typing import TimeUnit
 
 
 def test_duration_cum_sum() -> None:

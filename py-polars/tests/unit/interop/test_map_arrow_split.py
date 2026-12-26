@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pytest
 
-import polars as pl
-from polars.exceptions import InvalidOperationError
+import peregrine as pl
+from peregrine.exceptions import InvalidOperationError
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

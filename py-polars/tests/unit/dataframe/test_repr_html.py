@@ -1,6 +1,6 @@
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 
 def test_repr_html() -> None:

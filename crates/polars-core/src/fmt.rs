@@ -23,7 +23,7 @@ use num_traits::{Num, NumCast};
     feature = "dtype-time"
 ))]
 use polars_arrow::temporal_conversions::*;
-use polars_error::feature_gated;
+use polars_error::{env_var, feature_gated};
 use polars_utils::relaxed_cell::RelaxedCell;
 
 use crate::config::*;
@@ -98,7 +98,7 @@ pub fn set_trim_decimal_zeros(trim: Option<bool>) {
 ///
 /// Negative values (e.g. -1) are parsed as 'no limit' or [`usize::MAX`].
 fn parse_env_var_limit(name: &str, default: usize) -> usize {
-    let Ok(v) = std::env::var(name) else {
+    let Ok(v) = env_var(name) else {
         return default;
     };
 
@@ -128,7 +128,7 @@ fn get_list_len_limit() -> usize {
 }
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 fn get_ellipsis() -> &'static str {
-    match std::env::var(FMT_TABLE_FORMATTING).as_deref().unwrap_or("") {
+    match env_var(FMT_TABLE_FORMATTING).as_deref().unwrap_or("") {
         preset if preset.starts_with("ASCII") => "...",
         _ => "…",
     }
@@ -579,7 +579,7 @@ fn prepare_row(
 
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
 fn env_is_true(varname: &str) -> bool {
-    std::env::var(varname).as_deref().unwrap_or("0") == "1"
+    env_var(varname).as_deref().unwrap_or("0") == "1"
 }
 
 #[cfg(any(feature = "fmt", feature = "fmt_no_tty"))]
@@ -602,7 +602,7 @@ impl Display for DataFrame {
                 "The column lengths in the DataFrame are not equal."
             );
 
-            let table_style = std::env::var(FMT_TABLE_FORMATTING).unwrap_or("DEFAULT".to_string());
+            let table_style = env_var(FMT_TABLE_FORMATTING).unwrap_or("DEFAULT".to_string());
             let is_utf8 = !table_style.starts_with("ASCII");
             let preset = match table_style.as_str() {
                 "ASCII_FULL" => ASCII_FULL,
@@ -740,7 +740,7 @@ impl Display for DataFrame {
                 table.add_row(dots);
             }
             let tbl_fallback_width = 100;
-            let tbl_width = std::env::var("POLARS_TABLE_WIDTH")
+            let tbl_width = env_var("POLARS_TABLE_WIDTH")
                 .map(|s| {
                     let n = s
                         .parse::<i64>()
@@ -802,12 +802,12 @@ impl Display for DataFrame {
             }
 
             // set alignment of cells, if defined
-            if std::env::var(FMT_TABLE_CELL_ALIGNMENT).is_ok()
-                | std::env::var(FMT_TABLE_CELL_NUMERIC_ALIGNMENT).is_ok()
+            if env_var(FMT_TABLE_CELL_ALIGNMENT).is_ok()
+                | env_var(FMT_TABLE_CELL_NUMERIC_ALIGNMENT).is_ok()
             {
-                let str_preset = std::env::var(FMT_TABLE_CELL_ALIGNMENT)
+                let str_preset = env_var(FMT_TABLE_CELL_ALIGNMENT)
                     .unwrap_or_else(|_| "DEFAULT".to_string());
-                let num_preset = std::env::var(FMT_TABLE_CELL_NUMERIC_ALIGNMENT)
+                let num_preset = env_var(FMT_TABLE_CELL_NUMERIC_ALIGNMENT)
                     .unwrap_or_else(|_| str_preset.to_string());
                 for (column_index, column) in table.column_iter_mut().enumerate() {
                     let dtype = fields[column_index].dtype();

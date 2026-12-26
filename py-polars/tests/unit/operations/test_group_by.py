@@ -12,23 +12,23 @@ import numpy as np
 import pytest
 from hypothesis import given
 
-import polars as pl
-import polars.selectors as cs
-from polars import Expr
-from polars.exceptions import (
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine import Expr
+from peregrine.exceptions import (
     AttributeRemovedError,
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
 )
-from polars.meta import get_index_type
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import column, dataframes, series
+from peregrine.meta import get_index_type
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import column, dataframes, series
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from polars._typing import EngineType, PolarsDataType, TimeUnit
+    from peregrine._typing import EngineType, PolarsDataType, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -2692,7 +2692,7 @@ def test_grouped_agg_parametric(
         types["over"] = (lambda e: e.forward_fill().over(e), False, True)
 
     def slit(s: pl.Series) -> pl.Expr:
-        import polars._plr as plr
+        import peregrine._plr as plr
 
         return pl.Expr._from_pyexpr(plr.lit(s._s, False, is_scalar=True))
 

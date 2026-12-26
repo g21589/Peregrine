@@ -4,8 +4,8 @@ from typing import Any
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError, NoDataError
+import peregrine as pl
+from peregrine.exceptions import ComputeError, NoDataError
 
 
 def test_from_records_schema_inference() -> None:

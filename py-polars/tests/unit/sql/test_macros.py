@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars.exceptions import SQLInterfaceError
+import peregrine as pl
+from peregrine.exceptions import SQLInterfaceError
 
 if TYPE_CHECKING:
     from pathlib import Path

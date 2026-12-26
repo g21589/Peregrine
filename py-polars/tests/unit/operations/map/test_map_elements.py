@@ -8,13 +8,13 @@ from typing import Any, NamedTuple
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.exceptions import PolarsInefficientMapWarning
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import PolarsInefficientMapWarning
+from peregrine.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import NUMERIC_DTYPES, TEMPORAL_DTYPES
 
 pytestmark = pytest.mark.filterwarnings(
-    "ignore::polars.exceptions.PolarsInefficientMapWarning"
+    "ignore::peregrine.exceptions.PolarsInefficientMapWarning"
 )
 
 

@@ -1,0 +1,38 @@
+"""Shared utilities for query monitoring."""
+
+from __future__ import annotations
+
+from typing import Final
+
+from peregrine._utils.environment import get_option
+
+MONITORING_ENV_VAR: Final[str] = "POLARS_QUERY_MONITORING"
+MONITORING_WORKSPACE_ENV_VAR: Final[str] = "POLARS_QUERY_MONITORING_WORKSPACE"
+MONITORING_ORGANIZATION_ENV_VAR: Final[str] = "POLARS_QUERY_MONITORING_ORGANIZATION"
+
+
+def monitoring_enabled_globally() -> bool:
+    return get_option(MONITORING_ENV_VAR) == "1"
+
+
+def monitoring_workspace() -> str | None:
+    """The Polars Nanook workspace metrics are sent to, `None` for the default."""
+    return get_option(MONITORING_WORKSPACE_ENV_VAR) or None
+
+
+def monitoring_organization() -> str | None:
+    """The Polars Nanook organization metrics are sent to, `None` for the default."""
+    return get_option(MONITORING_ORGANIZATION_ENV_VAR) or None
+
+
+def activate_monitoring() -> None:
+    """Ensure `polars_nanook` is installed and this session is authenticated."""
+    from peregrine._dependencies import import_optional, polars_cloud
+
+    import_optional(
+        polars_cloud.__name__,
+        err_prefix="query monitoring requires the",
+        install_message=(
+            "Please install using the command `pip install 'polars-nanook>=0.13.0'`."
+        ),
+    ).authenticate()

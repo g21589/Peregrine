@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING
 import pytest
 from hypothesis import given
 
-import polars as pl
-import polars.selectors as cs
-from polars.datatypes.group import FLOAT_DTYPES, INTEGER_DTYPES, TEMPORAL_DTYPES
-from polars.testing import assert_frame_equal
-from polars.testing.parametric import dtypes
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.datatypes.group import FLOAT_DTYPES, INTEGER_DTYPES, TEMPORAL_DTYPES
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.parametric import dtypes
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 c = pl.col
 

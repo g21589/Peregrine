@@ -10,16 +10,16 @@ import pyarrow as pa
 import pyarrow.dataset as pad
 import pytest
 
-import polars as pl
-from polars.exceptions import ArgumentRemovedError
-from polars.lazyframe.opt_flags import QueryOptFlags
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import ArgumentRemovedError
+from peregrine.lazyframe.opt_flags import QueryOptFlags
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 

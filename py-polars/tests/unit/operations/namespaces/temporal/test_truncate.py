@@ -7,13 +7,13 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars._utils.convert import parse_as_duration_string
-from polars.exceptions import ComputeError, InvalidOperationError
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine._utils.convert import parse_as_duration_string
+from peregrine.exceptions import ComputeError, InvalidOperationError
+from peregrine.testing import assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsTemporalType, TimeUnit
+    from peregrine._typing import PolarsTemporalType, TimeUnit
 
 
 @given(

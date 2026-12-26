@@ -11,15 +11,16 @@ import copy
 import math
 import operator
 import pickle
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
 
-import polars as pl
-from polars import _deferred, _deferred_series
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine import _deferred, _deferred_series
+from peregrine._utils.compat import UTC
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable

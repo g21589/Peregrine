@@ -5,9 +5,9 @@ from decimal import Decimal
 
 import pytest
 
-import polars as pl
-from polars.exceptions import InvalidOperationError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import InvalidOperationError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 
 @pytest.fixture

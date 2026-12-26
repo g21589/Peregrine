@@ -16,18 +16,18 @@ import pytest
 from hypothesis import assume, given
 from numpy import nan
 
-import polars as pl
-from polars._utils.convert import parse_as_duration_string
-from polars.exceptions import (
+import peregrine as pl
+from peregrine._utils.convert import parse_as_duration_string
+from peregrine.exceptions import (
     ArgumentRemovedError,
     ComputeError,
     InvalidOperationError,
     SchemaError,
 )
-from polars.meta.index_type import get_index_type
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import column, dataframes, series
-from polars.testing.parametric.strategies.dtype import _time_units
+from peregrine.meta.index_type import get_index_type
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import column, dataframes, series
+from peregrine.testing.parametric.strategies.dtype import _time_units
 from tests.unit.conftest import INTEGER_DTYPES, NUMERIC_DTYPES, TEMPORAL_DTYPES
 
 if TYPE_CHECKING:
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
     from hypothesis.strategies import SearchStrategy
 
-    from polars._typing import (
+    from peregrine._typing import (
         ClosedInterval,
         EngineType,
         PolarsDataType,
@@ -3100,8 +3100,8 @@ def test_rolling_by_keys_matches_each_key_28597() -> None:
     # get the results of its own frame. A fresh process fixes the pool size.
     script = textwrap.dedent(
         """
-        import polars as pl
-        from polars.testing import assert_frame_equal
+        import peregrine as pl
+        from peregrine.testing import assert_frame_equal
 
         assert pl.thread_pool_size() == 8
         i = pl.int_range(0, 4000, eager=True)

@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import pytest
 
-import polars as pl
-from polars.lazyframe import engine as plengine
-from polars.testing import assert_schema_equal
+import peregrine as pl
+from peregrine.lazyframe import engine as plengine
+from peregrine.testing import assert_schema_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterable
@@ -186,7 +186,7 @@ def _patched_cloud(
         import uuid
         from pathlib import Path
 
-        from polars._dependencies import polars_cloud as pc
+        from peregrine._dependencies import polars_cloud as pc
 
         TIMEOUT_SECS = 20
 
@@ -378,14 +378,14 @@ def _patched_cloud(
         # fix: these need to become supported somehow
         BASE_UNSUPPORTED = ["engine", "optimizations", "mkdir", "retries"]
         for ext in ["parquet", "csv", "ipc", "ndjson"]:
-            plmonkeypatch.setattr(f"polars.scan_{ext}", create_cloud_scan(ext))
-            plmonkeypatch.setattr(f"polars.read_{ext}", create_read(ext))
+            plmonkeypatch.setattr(f"peregrine.scan_{ext}", create_cloud_scan(ext))
+            plmonkeypatch.setattr(f"peregrine.read_{ext}", create_read(ext))
             plmonkeypatch.setattr(
-                f"polars.LazyFrame.sink_{ext}",
+                f"peregrine.LazyFrame.sink_{ext}",
                 create_cloud_sink(ext, BASE_UNSUPPORTED),
             )
 
-        plmonkeypatch.setattr("polars.LazyFrame.collect", cloud_collect)
+        plmonkeypatch.setattr("peregrine.LazyFrame.collect", cloud_collect)
         plmonkeypatch.setenv("POLARS_SKIP_CLIENT_CHECK", "1")
 
 

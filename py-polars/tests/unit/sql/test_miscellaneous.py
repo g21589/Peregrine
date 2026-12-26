@@ -7,18 +7,18 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-import polars as pl
-from polars.exceptions import (
+import peregrine as pl
+from peregrine.exceptions import (
     ArgumentRemovedError,
     ColumnNotFoundError,
     SQLInterfaceError,
     SQLSyntaxError,
 )
-from polars.testing import assert_frame_equal
+from peregrine.testing import assert_frame_equal
 from tests.unit.utils.pycapsule_utils import PyCapsuleStreamHolder
 
 if TYPE_CHECKING:
-    from polars.datatypes import DataType
+    from peregrine.datatypes import DataType
 
 
 @pytest.fixture
@@ -220,7 +220,7 @@ def test_frame_sql_globals_error() -> None:
 def test_global_misc_lookup() -> None:
     # check that `col` in global namespace is not incorrectly identified
     # as supporting pycapsule (as it can look like it has *any* attr)
-    from polars import col  # noqa: F401
+    from peregrine import col  # noqa: F401
 
     df = pl.DataFrame({"col": [90, 80, 70]})
     df_res = pl.sql("SELECT col FROM df WHERE col > 75", eager=True)

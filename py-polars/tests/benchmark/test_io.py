@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 pytestmark = pytest.mark.benchmark()
 

@@ -3,8 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import polars as pl
-import polars.selectors as cs
+import peregrine as pl
+import peregrine.selectors as cs
 
 
 def test_n_unique() -> None:

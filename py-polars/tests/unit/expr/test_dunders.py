@@ -1,5 +1,5 @@
-import polars as pl
-from polars.testing.asserts.frame import assert_frame_equal
+import peregrine as pl
+from peregrine.testing.asserts.frame import assert_frame_equal
 
 
 def test_add_parse_str_input_as_literal() -> None:

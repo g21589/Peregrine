@@ -1,5 +1,5 @@
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 
 def test_rename_invalidate_cache_15884() -> None:

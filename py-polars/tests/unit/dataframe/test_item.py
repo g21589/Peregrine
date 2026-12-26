@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 
 def test_df_item() -> None:

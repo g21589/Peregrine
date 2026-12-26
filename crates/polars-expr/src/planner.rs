@@ -1,3 +1,4 @@
+use polars_core::error::env_var;
 use polars_core::prelude::*;
 use polars_plan::constants::{get_literal_name, get_pl_structfields_name};
 use polars_plan::prelude::expr_ir::ExprIR;
@@ -10,7 +11,7 @@ use crate::expressions::*;
 use crate::reduce::GroupedReduction;
 
 pub fn get_expr_depth_limit() -> PolarsResult<u16> {
-    let depth = if let Ok(d) = std::env::var("POLARS_MAX_EXPR_DEPTH") {
+    let depth = if let Ok(d) = env_var("POLARS_MAX_EXPR_DEPTH") {
         let v = d
             .parse::<u64>()
             .map_err(|_| polars_err!(ComputeError: "could not parse 'max_expr_depth': {}", d))?;

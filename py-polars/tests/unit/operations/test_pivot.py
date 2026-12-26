@@ -6,13 +6,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import ComputeError, DuplicateError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import ComputeError, DuplicateError
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from polars._typing import PivotAgg, PolarsIntegerType, PolarsTemporalType
+    from peregrine._typing import PivotAgg, PolarsIntegerType, PolarsTemporalType
 
 
 def test_pivot() -> None:

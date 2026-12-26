@@ -1,4 +1,4 @@
-import polars as pl
+import peregrine as pl
 
 
 def test_constructor_non_strict_schema_17956() -> None:

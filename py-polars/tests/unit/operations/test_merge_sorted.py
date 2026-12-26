@@ -3,9 +3,9 @@ from datetime import time
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import column, dataframes, series
+import peregrine as pl
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import column, dataframes, series
 
 left = pl.DataFrame({"a": [42, 13, 37], "b": [3, 8, 9]})
 right = pl.DataFrame({"a": [5, 10, 1996], "b": [1, 5, 7]})

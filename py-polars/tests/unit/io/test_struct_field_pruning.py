@@ -11,15 +11,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-import polars as pl
-from polars.exceptions import (
+import peregrine as pl
+from peregrine.exceptions import (
     ComputeError,
     DuplicateError,
     PolarsError,
     SchemaError,
     ShapeError,
 )
-from polars.testing import assert_frame_equal
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable

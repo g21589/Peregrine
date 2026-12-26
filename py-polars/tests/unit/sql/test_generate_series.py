@@ -4,13 +4,13 @@ from datetime import date, datetime
 
 import pytest
 
-import polars as pl
-from polars.exceptions import (
+import peregrine as pl
+from peregrine.exceptions import (
     InvalidOperationError,
     SQLInterfaceError,
     SQLSyntaxError,
 )
-from polars.testing import assert_frame_equal
+from peregrine.testing import assert_frame_equal
 
 
 @pytest.mark.parametrize(

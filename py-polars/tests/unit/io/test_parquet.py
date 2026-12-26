@@ -24,18 +24,18 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-import polars as pl
-from polars._utils.polars_version import get_polars_build_commit
-from polars._utils.various import parse_version
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import column, dataframes
-from polars.testing.parametric.strategies.core import series
+import peregrine as pl
+from peregrine._utils.polars_version import get_polars_build_commit
+from peregrine._utils.various import parse_version
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import column, dataframes
+from peregrine.testing.parametric.strategies.core import series
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import (
+    from peregrine._typing import (
         EngineType,
         ParallelStrategy,
         ParquetCompression,
@@ -5211,7 +5211,7 @@ def test_parquet_data_page_size_dictionary_encoding_20141(tmp_path: Path) -> Non
     if sys.platform.startswith("win"):
         return
 
-    code = f'import os; os.environ["PARQUET_DO_VERBOSE"]="1"; import polars as pl; pl.read_parquet("{tmp_file}")'
+    code = f'import os; os.environ["PARQUET_DO_VERBOSE"]="1"; import peregrine as pl; pl.read_parquet("{tmp_file}")'
     result = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True
     )
@@ -5246,7 +5246,7 @@ def test_parquet_nested_dictionary_multipage(tmp_path: Path) -> None:
     if sys.platform.startswith("win"):
         return
 
-    code = f'import os; os.environ["PARQUET_DO_VERBOSE"]="1"; import polars as pl; pl.read_parquet("{path}")'
+    code = f'import os; os.environ["PARQUET_DO_VERBOSE"]="1"; import peregrine as pl; pl.read_parquet("{path}")'
     result = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True
     )
@@ -6905,7 +6905,7 @@ def test_delta_strings_keep_only_selected_values(
 import resource
 import sys
 
-import polars as pl
+import peregrine as pl
 
 lf = pl.scan_parquet(sys.argv[1], parallel="prefiltered")
 expected = [int(sys.argv[2])]

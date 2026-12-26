@@ -7,13 +7,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars._typing import SelectorType
-from polars._utils.various import qualified_type_name
-from polars.exceptions import ColumnNotFoundError
-from polars.selectors import expand_selector, is_selector
-from polars.testing import assert_frame_equal
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine._typing import SelectorType
+from peregrine._utils.various import qualified_type_name
+from peregrine.exceptions import ColumnNotFoundError
+from peregrine.selectors import expand_selector, is_selector
+from peregrine.testing import assert_frame_equal
 from tests.unit.conftest import INTEGER_DTYPES, TEMPORAL_DTYPES
 
 

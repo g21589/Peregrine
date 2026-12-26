@@ -40,20 +40,18 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.11' # The oldest that is supported.
+          python-version: '3.10' # The oldest that is supported.
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ inputs.profile || 'fast-release' }}
           cache-on-failure: true
-      - run: python -m pip install maturin==1.17.0 build
-      - name: Build the wheels
+      - run: python -m pip install maturin==1.17.0
+      - name: Build the wheel
         run: |
-          maturin build --profile ${{ inputs.profile || 'fast-release' }} \
-            --manifest-path py-polars/runtime/polars-runtime-32/Cargo.toml \
-            --interpreter python --out dist
-          python -m build --wheel --outdir dist py-polars
+          (cd py-polars && maturin build --profile ${{ inputs.profile || 'fast-release' }} \
+            --interpreter python --out ../dist)
           ls -l dist
-      - name: Try them out
+      - name: Try it out
         run: |
           python -m pip install dist/*.whl
           python -c 'import peregrine as pl; pl.show_versions(); print(pl.DataFrame({"a": [1, 2]}).sum())'
@@ -97,9 +95,9 @@ jobs:
           uv pip install --python baseline "${requirements[@]}" polars==2.2.0
           uv venv candidate
           uv pip install --python candidate "${requirements[@]}"
-          runtimes=(polars-runtime-32 polars-runtime-64 polars-nanook)
           uv pip uninstall --python baseline polars-runtime-64
-          uv pip uninstall --python candidate polars "${runtimes[@]}"
+          # Without Polars, a test fails if Peregrine imports it.
+          uv pip uninstall --python candidate polars polars-runtime-32 polars-runtime-64 polars-nanook
           uv pip install --python candidate --no-deps dist/*.whl
       - name: Tests of deferred DataFrames
         if: matrix.suite == 'deferred'
@@ -108,7 +106,7 @@ jobs:
           cp -r py-polars/tests empty/
           cp py-polars/pyproject.toml empty/
           cd empty
-          ../candidate/Scripts/python -m pytest -q -n auto tests/unit/test_deferred.py tests/unit/test_deferred_series.py
+          ../candidate/Scripts/python -m pytest -q -n auto tests/unit/test_deferred.py tests/unit/test_deferred_series.py tests/unit/test_peregrine.py
       - name: Tests of Polars
         if: matrix.suite == 'upstream'
         run: |

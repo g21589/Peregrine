@@ -12,9 +12,9 @@ from unittest.mock import Mock
 
 import pytest
 
-import polars as pl
-from polars._utils.various import parse_version
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine._utils.various import parse_version
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars._plr import _parquet_metadata_pruned_json
+import peregrine as pl
+from peregrine._plr import _parquet_metadata_pruned_json
 
 if TYPE_CHECKING:
     from pathlib import Path

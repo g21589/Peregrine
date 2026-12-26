@@ -14,28 +14,28 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import polars as pl
-from polars import _deferred
-from polars import selectors as cs
-from polars.datatypes.group import (
+import peregrine as pl
+from peregrine import _deferred
+from peregrine import selectors as cs
+from peregrine.datatypes.group import (
     FLOAT_DTYPES,
     INTEGER_DTYPES,
     SIGNED_INTEGER_DTYPES,
 )
-from polars.exceptions import (
+from peregrine.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
     PolarsError,
     ShapeError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import (
+    from peregrine._typing import (
         ConcatMethod,
         EngineType,
         JoinStrategy,

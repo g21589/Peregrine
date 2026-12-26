@@ -67,15 +67,14 @@ compare the order of groups and distinct values too, where Polars always returns
 second time from their definitions, in exact arithmetic, so that an error of Polars itself would be
 noticed too.
 
-The Polars unit tests need its development requirements in both environments, from
-`py-polars/requirements-dev.txt` at the tag `py-2.2.0`. They also install
-`polars-runtime-64`, which Polars prefers over the default 32-bit runtime. Remove it, and
-remove Polars itself from the environment of the candidate before installing Peregrine:
+The Polars unit tests need its development requirements in both environments. This script creates
+two in the current directory, `baseline` with Polars and `candidate` with Peregrine. The latter does
+not contain Polars, so a test fails if Peregrine imports it. The candidate runs the same tests, in a
+copy that `acceptance/rename.py` changed to import `peregrine`:
 
 ```sh
-.venv/bin/pip uninstall polars-runtime-64  # in the baseline environment
-pip uninstall polars polars-runtime-32 polars-runtime-64 polars-nanook  # in the candidate's
-.venv/bin/python -m acceptance upstream --candidate-python path/to/python --candidate-module peregrine
+acceptance/environments.sh 3.13 path/to/peregrine_df.whl
+baseline/bin/python -m acceptance upstream --candidate-python candidate/bin/python
 ```
 
 Tests of the harness itself:

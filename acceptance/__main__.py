@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -8,6 +10,11 @@ from acceptance import bench, group_by, upstream
 from acceptance.group_by_worker import MODES
 from acceptance.queries import QUERIES
 from acceptance.tpch import TPCH_QUERIES
+
+
+def _absolute(python: str) -> str:
+    """The path in any working directory. Links stay links, as virtual environments need."""
+    return os.path.abspath(shutil.which(python) or python)
 
 
 def main() -> int:
@@ -42,8 +49,8 @@ def main() -> int:
     g.add_argument("modes", nargs="*", metavar="MODE", help=f"default: {', '.join(MODES)}")
 
     args = parser.parse_args()
-    baseline = bench.Target(args.baseline_python, "polars")
-    candidate = bench.Target(args.candidate_python, args.candidate_module)
+    baseline = bench.Target(_absolute(args.baseline_python), "polars")
+    candidate = bench.Target(_absolute(args.candidate_python), args.candidate_module)
     cache = args.cache.resolve()
     if args.command == "bench":
         known = TPCH_QUERIES if args.tpch else QUERIES

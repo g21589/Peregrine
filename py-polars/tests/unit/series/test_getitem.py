@@ -7,9 +7,9 @@ import numpy as np
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.testing import assert_series_equal
-from polars.testing.parametric import series
+import peregrine as pl
+from peregrine.testing import assert_series_equal
+from peregrine.testing.parametric import series
 
 
 @given(

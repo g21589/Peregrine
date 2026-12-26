@@ -8,10 +8,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-import polars as pl
-from polars._plr import _expr_nodes, _ir_nodes  # type: ignore[attr-defined]
-from polars._utils.wrap import wrap_df, wrap_expr
-from polars.functions.lazy import _row_encode
+import peregrine as pl
+from peregrine._plr import _expr_nodes, _ir_nodes  # type: ignore[attr-defined]
+from peregrine._utils.wrap import wrap_df, wrap_expr
+from peregrine.functions.lazy import _row_encode
 from tests.unit.io.conftest import format_file_uri
 
 if TYPE_CHECKING:
@@ -909,7 +909,7 @@ def test_ffi_plugin_expr_visitor(
     expected_is_elementwise: bool,
 ) -> None:
     """An FFI plugin exposes its dispatch metadata without loading the library."""
-    from polars._plr import register_plugin_function  # type: ignore[attr-defined]
+    from peregrine._plr import register_plugin_function  # type: ignore[attr-defined]
 
     expr = wrap_expr(
         register_plugin_function(

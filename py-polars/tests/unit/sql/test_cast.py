@@ -5,15 +5,15 @@ from typing import Any
 
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import (
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import (
     ComputeError,
     InvalidOperationError,
     SQLInterfaceError,
     SQLSyntaxError,
 )
-from polars.testing import assert_frame_equal
+from peregrine.testing import assert_frame_equal
 
 
 def test_cast() -> None:

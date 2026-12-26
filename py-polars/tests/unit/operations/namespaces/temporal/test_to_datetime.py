@@ -8,15 +8,15 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError
-from polars.testing import assert_series_equal
-from polars.testing.asserts.frame import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError, InvalidOperationError
+from peregrine.testing import assert_series_equal
+from peregrine.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
     from hypothesis.strategies import DrawFn
 
-    from polars._typing import EngineType, TimeUnit
+    from peregrine._typing import EngineType, TimeUnit
 
 
 DATE_FORMATS = ["%Y{}%m{}%d", "%d{}%m{}%Y"]

@@ -1,8 +1,8 @@
 from hypothesis import given
 
-import polars as pl
-from polars.testing import assert_frame_equal
-from polars.testing.parametric import dataframes, series
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.parametric import dataframes, series
 
 
 @given(s=series(allow_null=False))

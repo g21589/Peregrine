@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.testing.parametric import load_profile
+import peregrine as pl
+from peregrine.testing.parametric import load_profile
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator

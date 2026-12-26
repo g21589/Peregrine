@@ -7,8 +7,6 @@ VENV := .venv
 endif
 PYTHON ?= python3
 
-RUNTIME_CARGO_TOML=py-polars/runtime/polars-runtime-32/Cargo.toml
-
 ifeq ($(OS),Windows_NT)
 	VENV_BIN=$(VENV)/Scripts
 else
@@ -82,8 +80,6 @@ $(VENV_BIN)/python:
 .PHONY: .venv
 .venv: $(VENV_BIN)/python  ## Set up Python virtual environment and install requirements
 
-# Some requirements install Polars itself. It has the same files as Peregrine, so remove it
-# first.
 # Note: Installed separately as pyiceberg does not have wheels for 3.13, causing
 # --no-build to fail.
 .PHONY: requirements
@@ -97,9 +93,7 @@ requirements:  ## Install/refresh Python project requirements
 	   -r py-polars/requirements-lint.txt \
 	   -r py-polars/docs/requirements-docs.txt \
 	   -r docs/source/requirements.txt \
-	&& $(VENV_BIN)/uv pip install --upgrade --compile-bytecode "pyiceberg>=0.12.0" pyiceberg-core!=0.9.0 \
-	&& $(VENV_BIN)/uv pip uninstall polars polars-runtime-32 polars-runtime-64 \
-	&& $(VENV_BIN)/uv pip install --no-deps -e py-polars
+	&& $(VENV_BIN)/uv pip install --upgrade --compile-bytecode "pyiceberg>=0.12.0" pyiceberg-core!=0.9.0
 
 .PHONY: requirements-all
 requirements-all:  ## Install/refresh all Python requirements (including those needed for CI tests)
@@ -118,43 +112,43 @@ build: build-mindebug  ## Compile and install Python Polars for development (ali
 .PHONY: build-debug
 build-debug: update-cargo-env  ## Compile and install Python Polars for development with full debug symbols
 	@unset CONDA_PREFIX \
-	&& $(VENV_BIN)/maturin develop -m $(RUNTIME_CARGO_TOML) --features backtrace_filter --profile debug-dev $(ARGS) --uv \
+	&& cd py-polars && $(abspath $(VENV_BIN))/maturin develop --features backtrace_filter --profile debug-dev $(ARGS) --uv \
 	$(FILTER_PIP_WARNINGS)
 
 .PHONY: build-mindebug
 build-mindebug: update-cargo-env  ## Compile and install Python Polars for development with reduced debug symbols
 	@unset CONDA_PREFIX \
-	&& $(VENV_BIN)/maturin develop -m $(RUNTIME_CARGO_TOML) --features backtrace_filter $(ARGS) --uv \
+	&& cd py-polars && $(abspath $(VENV_BIN))/maturin develop --features backtrace_filter $(ARGS) --uv \
 	$(FILTER_PIP_WARNINGS)
 
 .PHONY: build-release
 build-release: update-cargo-env  ## Compile and install Python Polars binary with optimizations, with minimal debug symbols
 	@unset CONDA_PREFIX \
-	&& $(VENV_BIN)/maturin develop -m $(RUNTIME_CARGO_TOML) --features backtrace_filter --release $(ARGS) --uv \
+	&& cd py-polars && $(abspath $(VENV_BIN))/maturin develop --features backtrace_filter --release $(ARGS) --uv \
 	$(FILTER_PIP_WARNINGS)
 
 .PHONY: build-nodebug-release
 build-nodebug-release: update-cargo-env  ## Same as build-release, but without any debug symbols at all (a bit faster to build)
 	@unset CONDA_PREFIX \
-	&& $(VENV_BIN)/maturin develop -m $(RUNTIME_CARGO_TOML) --features backtrace_filter --profile nodebug-release $(ARGS) --uv \
+	&& cd py-polars && $(abspath $(VENV_BIN))/maturin develop --features backtrace_filter --profile nodebug-release $(ARGS) --uv \
 	$(FILTER_PIP_WARNINGS)
 
 .PHONY: build-fast-release
 build-fast-release: update-cargo-env  ## Same as build-release, but without LTO (much faster to build, a bit slower to run)
 	@unset CONDA_PREFIX \
-	&& $(VENV_BIN)/maturin develop -m $(RUNTIME_CARGO_TOML) --features backtrace_filter --profile fast-release $(ARGS) --uv \
+	&& cd py-polars && $(abspath $(VENV_BIN))/maturin develop --features backtrace_filter --profile fast-release $(ARGS) --uv \
 	$(FILTER_PIP_WARNINGS)
 
 .PHONY: build-debug-release
 build-debug-release: update-cargo-env  ## Same as build-release, but with full debug symbols turned on (a bit slower to build)
 	@unset CONDA_PREFIX \
-	&& $(VENV_BIN)/maturin develop -m $(RUNTIME_CARGO_TOML) --features backtrace_filter --profile debug-release $(ARGS) --uv \
+	&& cd py-polars && $(abspath $(VENV_BIN))/maturin develop --features backtrace_filter --profile debug-release $(ARGS) --uv \
 	$(FILTER_PIP_WARNINGS)
 
 .PHONY: build-dist-release
 build-dist-release: update-cargo-env  ## Compile and install Python Polars binary with super slow extra optimization turned on, for distribution
 	@unset CONDA_PREFIX \
-	&& $(VENV_BIN)/maturin develop -m $(RUNTIME_CARGO_TOML) --features backtrace_filter --profile dist-release $(ARGS) --uv \
+	&& cd py-polars && $(abspath $(VENV_BIN))/maturin develop --features backtrace_filter --profile dist-release $(ARGS) --uv \
 	$(FILTER_PIP_WARNINGS)
 
 .PHONY: build-polars-iceberg

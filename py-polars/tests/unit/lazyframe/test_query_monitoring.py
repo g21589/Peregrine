@@ -12,15 +12,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import polars as pl
-import polars._plr as plr
-from polars._dependencies import polars_cloud
-from polars._utils.monitoring import (
+import peregrine as pl
+import peregrine._plr as plr
+from peregrine._dependencies import polars_cloud
+from peregrine._utils.monitoring import (
     MONITORING_ENV_VAR,
     MONITORING_ORGANIZATION_ENV_VAR,
     MONITORING_WORKSPACE_ENV_VAR,
 )
-from polars.lazyframe.engine import StreamingEngine
+from peregrine.lazyframe.engine import StreamingEngine
 from tests.unit.conftest import mock_module_import
 
 if TYPE_CHECKING:
@@ -60,12 +60,12 @@ def _sample_lf() -> pl.LazyFrame:
 def test_config_enable_monitoring() -> None:
     module, observer = fake_cloud_observer()
     with mock_module_import(CLOUD_MODULE, module, replace_if_exists=True):
-        assert "POLARS_ENGINE_AFFINITY" not in os.environ
+        assert "PEREGRINE_ENGINE_AFFINITY" not in os.environ
 
         pl.Config.enable_monitoring()
         module.authenticate.assert_called_once()
-        assert os.environ[MONITORING_ENV_VAR] == "1"
-        assert os.environ["POLARS_ENGINE_AFFINITY"] == "streaming"
+        assert os.environ[MONITORING_ENV_VAR.replace("POLARS", "PEREGRINE")] == "1"
+        assert os.environ["PEREGRINE_ENGINE_AFFINITY"] == "streaming"
 
         # no engine argument: monitoring switches the affinity to streaming
         _sample_lf().collect()
@@ -74,7 +74,7 @@ def test_config_enable_monitoring() -> None:
 
         # disabling stops monitoring; the affinity is left as it is
         pl.Config.enable_monitoring(False)
-        assert MONITORING_ENV_VAR not in os.environ
+        assert MONITORING_ENV_VAR.replace("POLARS", "PEREGRINE") not in os.environ
         _sample_lf().collect()
 
     assert observer.on_query_started.call_count == 2
@@ -85,14 +85,20 @@ def test_config_enable_monitoring_workspace() -> None:
     module, _ = fake_cloud_observer()
     with mock_module_import(CLOUD_MODULE, module, replace_if_exists=True):
         pl.Config.enable_monitoring(workspace="my-workspace")
-        assert os.environ[MONITORING_WORKSPACE_ENV_VAR] == "my-workspace"
+        assert (
+            os.environ[MONITORING_WORKSPACE_ENV_VAR.replace("POLARS", "PEREGRINE")]
+            == "my-workspace"
+        )
 
         _sample_lf().collect()
         module.QueryCloudObserver.assert_called_with(workspace="my-workspace")
 
         # re-enabling without a workspace goes back to the default workspace
         pl.Config.enable_monitoring()
-        assert MONITORING_WORKSPACE_ENV_VAR not in os.environ
+        assert (
+            MONITORING_WORKSPACE_ENV_VAR.replace("POLARS", "PEREGRINE")
+            not in os.environ
+        )
 
         _sample_lf().collect()
         module.QueryCloudObserver.assert_called_with()
@@ -100,7 +106,10 @@ def test_config_enable_monitoring_workspace() -> None:
         # disabling monitoring clears the workspace as well
         pl.Config.enable_monitoring(workspace="my-workspace")
         pl.Config.enable_monitoring(False)
-        assert MONITORING_WORKSPACE_ENV_VAR not in os.environ
+        assert (
+            MONITORING_WORKSPACE_ENV_VAR.replace("POLARS", "PEREGRINE")
+            not in os.environ
+        )
 
 
 def test_config_enable_monitoring_organization() -> None:
@@ -108,8 +117,14 @@ def test_config_enable_monitoring_organization() -> None:
     module, _ = fake_cloud_observer()
     with mock_module_import(CLOUD_MODULE, module, replace_if_exists=True):
         pl.Config.enable_monitoring(organization="my-org")
-        assert os.environ[MONITORING_ORGANIZATION_ENV_VAR] == "my-org"
-        assert MONITORING_WORKSPACE_ENV_VAR not in os.environ
+        assert (
+            os.environ[MONITORING_ORGANIZATION_ENV_VAR.replace("POLARS", "PEREGRINE")]
+            == "my-org"
+        )
+        assert (
+            MONITORING_WORKSPACE_ENV_VAR.replace("POLARS", "PEREGRINE")
+            not in os.environ
+        )
 
         _sample_lf().collect()
         module.QueryCloudObserver.assert_called_with(organization="my-org")
@@ -123,7 +138,10 @@ def test_config_enable_monitoring_organization() -> None:
 
         # re-enabling without an organization goes back to the default organization
         pl.Config.enable_monitoring()
-        assert MONITORING_ORGANIZATION_ENV_VAR not in os.environ
+        assert (
+            MONITORING_ORGANIZATION_ENV_VAR.replace("POLARS", "PEREGRINE")
+            not in os.environ
+        )
 
         _sample_lf().collect()
         module.QueryCloudObserver.assert_called_with()
@@ -131,7 +149,10 @@ def test_config_enable_monitoring_organization() -> None:
         # disabling monitoring clears the organization as well
         pl.Config.enable_monitoring(organization="my-org")
         pl.Config.enable_monitoring(False)
-        assert MONITORING_ORGANIZATION_ENV_VAR not in os.environ
+        assert (
+            MONITORING_ORGANIZATION_ENV_VAR.replace("POLARS", "PEREGRINE")
+            not in os.environ
+        )
 
 
 def test_config_scope_monitoring_organization() -> None:
@@ -145,7 +166,10 @@ def test_config_scope_monitoring_organization() -> None:
             _sample_lf().collect()
             module.QueryCloudObserver.assert_called_with(organization="inner-org")
 
-        assert os.environ[MONITORING_ORGANIZATION_ENV_VAR] == "outer-org"
+        assert (
+            os.environ[MONITORING_ORGANIZATION_ENV_VAR.replace("POLARS", "PEREGRINE")]
+            == "outer-org"
+        )
         _sample_lf().collect()
         module.QueryCloudObserver.assert_called_with(organization="outer-org")
 
@@ -161,7 +185,10 @@ def test_config_scope_monitoring_workspace() -> None:
             _sample_lf().collect()
             module.QueryCloudObserver.assert_called_with(workspace="inner-workspace")
 
-        assert os.environ[MONITORING_WORKSPACE_ENV_VAR] == "outer-workspace"
+        assert (
+            os.environ[MONITORING_WORKSPACE_ENV_VAR.replace("POLARS", "PEREGRINE")]
+            == "outer-workspace"
+        )
         _sample_lf().collect()
         module.QueryCloudObserver.assert_called_with(workspace="outer-workspace")
 
@@ -198,19 +225,19 @@ def test_collect_calls_observer() -> None:
 def test_config_scope_monitoring() -> None:
     module, observer = fake_cloud_observer()
     with mock_module_import(CLOUD_MODULE, module, replace_if_exists=True):
-        assert "POLARS_ENGINE_AFFINITY" not in os.environ
+        assert "PEREGRINE_ENGINE_AFFINITY" not in os.environ
 
         with pl.Config(enable_monitoring=True):
-            assert os.environ[MONITORING_ENV_VAR] == "1"
-            assert os.environ["POLARS_ENGINE_AFFINITY"] == "streaming"
+            assert os.environ[MONITORING_ENV_VAR.replace("POLARS", "PEREGRINE")] == "1"
+            assert os.environ["PEREGRINE_ENGINE_AFFINITY"] == "streaming"
             _sample_lf().collect()
         observer.on_query_started.assert_called_once()
 
         # leaving the scope stops monitoring
         _sample_lf().collect()
 
-        assert MONITORING_ENV_VAR not in os.environ
-        assert "POLARS_ENGINE_AFFINITY" not in os.environ
+        assert MONITORING_ENV_VAR.replace("POLARS", "PEREGRINE") not in os.environ
+        assert "PEREGRINE_ENGINE_AFFINITY" not in os.environ
 
     observer.on_query_started.assert_called_once()
 
@@ -245,7 +272,7 @@ def test_engine_monitoring_overrides_config_off() -> None:
 
     observer.on_query_started.assert_called_once()
     # The engine override must not modify the environment-backed Config setting.
-    assert MONITORING_ENV_VAR not in os.environ
+    assert MONITORING_ENV_VAR.replace("POLARS", "PEREGRINE") not in os.environ
 
 
 def test_engine_monitoring_overrides_config_on() -> None:
@@ -288,7 +315,7 @@ def test_engine_affinity_object_carries_monitoring() -> None:
         _sample_lf().collect()
 
     observer.on_query_started.assert_called_once()
-    assert MONITORING_ENV_VAR not in os.environ
+    assert MONITORING_ENV_VAR.replace("POLARS", "PEREGRINE") not in os.environ
 
 
 def _run_collect(lf: pl.LazyFrame, engine: StreamingEngine) -> None:
