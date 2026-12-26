@@ -5,11 +5,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import Ambiguous, TimeUnit
+    from pereg._typing import Ambiguous, TimeUnit
 
 
 @pytest.mark.parametrize(

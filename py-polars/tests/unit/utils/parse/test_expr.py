@@ -5,10 +5,10 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-from peregrine._utils.parse.expr import parse_into_expression
-from peregrine._utils.wrap import wrap_expr
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg._utils.parse.expr import parse_into_expression
+from pereg._utils.wrap import wrap_expr
+from pereg.testing import assert_frame_equal
 
 
 def assert_expr_equal(result: pl.Expr, expected: pl.Expr) -> None:

@@ -83,7 +83,7 @@ fn changed_error() -> PolarsError {
         ComputeError:
         "a file was changed while a DataFrame that was read from it is still in use\n\n\
         Peregrine reads large files when their data is needed. Write to a new file \
-        and rename it, or set `PEREGRINE_DEFER_MIN_MB=inf` to read files at once."
+        and rename it, or set `PEREG_DEFER_MIN_MB=inf` to read files at once."
     )
 }
 
@@ -337,7 +337,7 @@ mod tests {
     }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("peregrine-pin-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pereg-pin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join(name)
     }

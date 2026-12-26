@@ -7,14 +7,14 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from peregrine._typing import ClosedInterval
+    from pereg._typing import ClosedInterval
     from tests.conftest import PlMonkeyPatch
 
 
@@ -662,7 +662,7 @@ def test_scan_pyarrow_dataset_filter_slice_order() -> None:
 
     import pyarrow.compute as pc
 
-    import peregrine.io.pyarrow_dataset.anonymous_scan
+    import pereg.io.pyarrow_dataset.anonymous_scan
 
     # Test post-filter in engine: this tests the correct result.
     # Head is applied in scan_pyarrow, filter is applied in engine.
@@ -675,7 +675,7 @@ def test_scan_pyarrow_dataset_filter_slice_order() -> None:
 
     # Test post-filter in engine: this tests that the filter is not applied pyarrow.
     assert_frame_equal(
-        peregrine.io.pyarrow_dataset.anonymous_scan._scan_pyarrow_dataset_impl(
+        pereg.io.pyarrow_dataset.anonymous_scan._scan_pyarrow_dataset_impl(
             dataset,
             n_rows=2,
             predicate=year_eq_2026,
@@ -687,7 +687,7 @@ def test_scan_pyarrow_dataset_filter_slice_order() -> None:
     # Head is applied in _scan_pyarrow
     assert_frame_equal(
         pl.concat(
-            peregrine.io.pyarrow_dataset.anonymous_scan._scan_pyarrow_dataset_impl(
+            pereg.io.pyarrow_dataset.anonymous_scan._scan_pyarrow_dataset_impl(
                 dataset,
                 n_rows=1,
                 predicate=None,
@@ -698,7 +698,7 @@ def test_scan_pyarrow_dataset_filter_slice_order() -> None:
         pl.DataFrame({"index": 0, "year": 2025, "month": 0}),
     )
 
-    assert not peregrine.io.pyarrow_dataset.anonymous_scan._scan_pyarrow_dataset_impl(
+    assert not pereg.io.pyarrow_dataset.anonymous_scan._scan_pyarrow_dataset_impl(
         dataset,
         n_rows=0,
         predicate=year_eq_2026,

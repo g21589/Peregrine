@@ -1,6 +1,6 @@
 import pytest
 
-import peregrine as pl
+import pereg as pl
 from tests.benchmark.data import generate_group_by_data
 
 

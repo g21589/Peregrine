@@ -1,7 +1,7 @@
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg.testing import assert_series_equal
 
 
 @pytest.mark.parametrize("maintain_order", [False, True])

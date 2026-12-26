@@ -4,19 +4,19 @@ import re
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import AttributeRemovedError
+import pereg as pl
+from pereg.exceptions import AttributeRemovedError
 
 
 def test_init_nonexistent_attribute() -> None:
     with pytest.raises(
-        AttributeError, match="module 'peregrine' has no attribute 'stroopwafel'"
+        AttributeError, match="module 'pereg' has no attribute 'stroopwafel'"
     ):
         pl.stroopwafel  # type: ignore[attr-defined]
 
 
 def test_init_exceptions_not_found() -> None:
-    msg = "accessing `ComputeError` from the top-level `peregrine` module was deprecated in version 1.0.0"
+    msg = "accessing `ComputeError` from the top-level `pereg` module was deprecated in version 1.0.0"
     with pytest.raises(AttributeRemovedError, match=re.escape(msg)):
         pl.ComputeError  # type: ignore[attr-defined]
 
@@ -28,7 +28,7 @@ def test_dtype_groups_not_found() -> None:
 
 
 def test_import_all() -> None:
-    exec("from peregrine import *")
+    exec("from pereg import *")
 
 
 def test_version() -> None:
@@ -39,7 +39,7 @@ def test_version() -> None:
         .replace("-rc.", "rc")
     )
     # The number of the build of Peregrine follows the version of Polars.
-    rhs = importlib.metadata.version("peregrine-df").partition(".post")[0]
+    rhs = importlib.metadata.version("pereg").partition(".post")[0]
 
     assert lhs == rhs, (
         f"`static PYPOLARS_VERSION` ({lhs}) at `crates/polars-python/src/lib.rs` "

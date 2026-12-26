@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
-from peregrine.plugins import (
+import pereg as pl
+from pereg.exceptions import ComputeError
+from pereg.plugins import (
     _is_dynamic_lib,
     _resolve_plugin_path,
     _serialize_kwargs,

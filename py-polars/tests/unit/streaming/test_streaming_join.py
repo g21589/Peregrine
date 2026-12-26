@@ -12,19 +12,19 @@ import pandas as pd
 import pytest
 from hypothesis import given, settings
 
-import peregrine as pl
-from peregrine._typing import AsofJoinStrategy
-from peregrine.datatypes.group import (
+import pereg as pl
+from pereg._typing import AsofJoinStrategy
+from pereg.datatypes.group import (
     FLOAT_DTYPES,
     INTEGER_DTYPES,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
-from peregrine.testing.parametric.strategies.core import column, dataframes
+from pereg.testing import assert_frame_equal, assert_series_equal
+from pereg.testing.parametric.strategies.core import column, dataframes
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from peregrine._typing import (
+    from pereg._typing import (
         AsofJoinStrategy,
         JoinBuildSide,
         JoinStrategy,

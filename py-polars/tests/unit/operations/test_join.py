@@ -9,22 +9,22 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.exceptions import (
+import pereg as pl
+import pereg.selectors as cs
+from pereg.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     DuplicateError,
     InvalidOperationError,
     SchemaError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import time_func
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import (
+    from pereg._typing import (
         EngineType,
         JoinStrategy,
         MaintainOrderJoin,

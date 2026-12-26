@@ -4,9 +4,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine._dependencies import _lazy_import
+import pereg as pl
+import pereg.selectors as cs
+from pereg._dependencies import _lazy_import
 
 # don't import jax until an actual test is triggered (the decorator already
 # ensures the tests aren't run locally; this avoids premature local import)
@@ -16,7 +16,7 @@ jxn, _ = _lazy_import("jax.numpy")
 pytestmark = pytest.mark.ci_only
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 @pytest.fixture

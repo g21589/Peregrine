@@ -3,9 +3,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import peregrine as pl
-from peregrine._typing import MaintainOrderJoin
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg._typing import MaintainOrderJoin
+from pereg.testing import assert_frame_equal
 
 
 def test_cross_join_predicate_pushdown_block_16956() -> None:

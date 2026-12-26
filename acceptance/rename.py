@@ -1,4 +1,4 @@
-"""Rename the `polars` package to `peregrine` in sources and tests of Polars.
+"""Rename the `polars` package to `pereg` in sources and tests of Polars.
 
 Peregrine is installed next to Polars, so it cannot use the same module name. Releases of
 Polars go through this before they are merged, and so do its unit tests before they run
@@ -24,49 +24,49 @@ MODULE = r"(?<![\w./@:-])polars(?=\.[A-Za-z_])"
 NO_MODULES = r"(?!\.(?:io_plugin|sink-uuid|custom)\b)"
 
 PYTHON = [
-    (re.compile(MODULE + NO_MODULES), "peregrine"),
+    (re.compile(MODULE + NO_MODULES), "pereg"),
     # `filterwarnings("ignore::polars.x")`.
-    (re.compile(r"(?<=:)polars(?=\.exceptions\.)"), "peregrine"),
-    (re.compile(r"\bimport polars\b"), "import peregrine"),
-    (re.compile(r"\bfrom polars(?= import\b)"), "from peregrine"),
-    (re.compile(r"\bpolars as pl\b"), "peregrine as pl"),
+    (re.compile(r"(?<=:)polars(?=\.exceptions\.)"), "pereg"),
+    (re.compile(r"\bimport polars\b"), "import pereg"),
+    (re.compile(r"\bfrom polars(?= import\b)"), "from pereg"),
+    (re.compile(r"\bpolars as pl\b"), "pereg as pl"),
     # Names of the module in a string.
-    (re.compile(r"""(sys\.modules\[|str\.strip_chars\(\) == )"polars\""""), r'\1"peregrine"'),
-    (re.compile(r"""(\bmodule\.startswith\()"polars\.\""""), r'\1"peregrine."'),
-    (re.compile(r"module 'polars'"), "module 'peregrine'"),
-    (re.compile(r"`polars` module\b"), "`peregrine` module"),
+    (re.compile(r"""(sys\.modules\[|str\.strip_chars\(\) == )"polars\""""), r'\1"pereg"'),
+    (re.compile(r"""(\bmodule\.startswith\()"polars\.\""""), r'\1"pereg."'),
+    (re.compile(r"module 'polars'"), "module 'pereg'"),
+    (re.compile(r"`polars` module\b"), "`pereg` module"),
     # Names of the distribution.
-    (re.compile(r"""\b(metadata\.version|_package)\((["'])polars\2"""), r"\1(\2peregrine-df\2"),
-    (re.compile(r"\bpolars(?===\{importlib)"), "peregrine-df"),
-    (re.compile(r"(?<=pip install ')polars(?=\[)"), "peregrine-df"),
+    (re.compile(r"""\b(metadata\.version|_package)\((["'])polars\2"""), r"\1(\2pereg\2"),
+    (re.compile(r"\bpolars(?===\{importlib)"), "pereg"),
+    (re.compile(r"(?<=pip install ')polars(?=\[)"), "pereg"),
 ]
 
 # These files of Peregrine import both.
-OWN_FILES = {"as_polars.py", "test_peregrine.py"}
+OWN_FILES = {"as_polars.py", "test_pereg.py"}
 
 # The tests of the options in `Config`, which Peregrine writes to variables of its own.
 CONFIG_TESTS = {"test_config.py", "test_engine.py", "test_query_monitoring.py"}
 CONFIG = [
-    (re.compile(r"""(\bos\.environ(?:\.get\(|\[)")POLARS_"""), r"\1PEREGRINE_"),
-    (re.compile(r"""(?<=")POLARS_(?=\w+" (?:not )?in os\.environ)"""), "PEREGRINE_"),
+    (re.compile(r"""(\bos\.environ(?:\.get\(|\[)")POLARS_"""), r"\1PEREG_"),
+    (re.compile(r"""(?<=")POLARS_(?=\w+" (?:not )?in os\.environ)"""), "PEREG_"),
     (
         re.compile(r"\bos\.environ\[(environment_variable|MONITORING_\w+)\]"),
-        r'os.environ[\1.replace("POLARS", "PEREGRINE")]',
+        r'os.environ[\1.replace("POLARS", "PEREG")]',
     ),
     (
         re.compile(r"\b(environment_variable|MONITORING_\w+)(?= not in os\.environ)"),
-        r'\1.replace("POLARS", "PEREGRINE")',
+        r'\1.replace("POLARS", "PEREG")',
     ),
 ]
 
 RUST = [
-    (re.compile(r"\bpolars(?=\.exceptions,)"), "peregrine"),
+    (re.compile(r"\bpolars(?=\.exceptions,)"), "pereg"),
     # `py.import("polars.x")`, `PyModule::import(py, "polars")`, `.import(intern!(py, "polars.x"))`
     (
         re.compile(
             r"""(\bimport\((?:[\w.()]+,\s*)?(?:intern!\(\w+(?:\.py\(\))?,\s*)?")polars(?=[."])"""
         ),
-        r"\1peregrine",
+        r"\1pereg",
     ),
 ]
 

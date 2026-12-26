@@ -10,9 +10,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError
+from pereg.testing import assert_frame_equal
 
 pytest.importorskip("pyiceberg.catalog.sql")
 
@@ -20,13 +20,13 @@ import pyiceberg.catalog
 from pyiceberg.catalog.noop import NoopCatalog
 from pyiceberg.catalog.sql import SqlCatalog
 
-from peregrine.io.iceberg import _catalog_resolver
-from peregrine.io.iceberg._catalog_resolver import (
+from pereg.io.iceberg import _catalog_resolver
+from pereg.io.iceberg._catalog_resolver import (
     check_catalog_name,
     resolve_catalog,
     set_iceberg_catalog_resolver,
 )
-from peregrine.io.iceberg._sink import IcebergSinkState
+from pereg.io.iceberg._sink import IcebergSinkState
 from tests.unit.io.conftest import (
     failing_catalog_resolver,
     recording_catalog_resolver,
@@ -118,7 +118,7 @@ def test_default_resolver_reads_pyiceberg_env(sales: SqlCatalog) -> None:
         "PYICEBERG_CATALOG__SALES__WAREHOUSE": sales.properties["warehouse"],
     }
     script = (
-        "from peregrine.io.iceberg._catalog_resolver import resolve_catalog\n"
+        "from pereg.io.iceberg._catalog_resolver import resolve_catalog\n"
         "table = resolve_catalog('sales').load_table('ns.t')\n"
         "print(table.scan().to_arrow().num_rows)\n"
     )

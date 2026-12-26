@@ -8,13 +8,13 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given, settings
 
-import peregrine as pl
-from peregrine.datatypes import DTYPE_TEMPORAL_UNITS
-from peregrine.exceptions import ComputeError, InvalidOperationError, SchemaError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.datatypes import DTYPE_TEMPORAL_UNITS
+from pereg.exceptions import ComputeError, InvalidOperationError, SchemaError
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import ClosedInterval, PolarsDataType, TimeUnit
+    from pereg._typing import ClosedInterval, PolarsDataType, TimeUnit
 
 
 def test_datetime_range() -> None:

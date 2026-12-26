@@ -16,14 +16,14 @@ from urllib.parse import quote, unquote
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 from tests.unit.io.database._scan_corpus import check_filter_ids, planned_sql
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 pytest.importorskip("polars_database")
 pytest.importorskip("sqlglot")
@@ -323,7 +323,7 @@ def test_read_database_uri_adbc_manifest_driver(
     )
     monkeypatch.setenv("ADBC_DRIVER_PATH", str(manifest_dir))
 
-    import peregrine.io.database._utils as utils
+    import pereg.io.database._utils as utils
 
     real_import: Callable[..., Any] = utils._import_optional_adbc_driver
 
@@ -1453,7 +1453,7 @@ def test_connectorx_checks_the_connection_once(
     # a failed login fails `connect`, rather than every catalog lookup in turn
     from polars_database import _bridge
 
-    from peregrine.io.database import _utils
+    from pereg.io.database import _utils
 
     calls: list[str] = []
 
@@ -1821,7 +1821,7 @@ def test_scan_engine_with_a_shared_connection_pool() -> None:
 
 def test_engine_pool_capacity() -> None:
     sqlalchemy = pytest.importorskip("sqlalchemy")
-    from peregrine.io.database._scan import _engine_pool_capacity
+    from pereg.io.database._scan import _engine_pool_capacity
 
     def capacity(**kwargs: Any) -> int | None:
         engine = sqlalchemy.create_engine(
@@ -2971,7 +2971,7 @@ def test_scan_duckdb_stopped_early_exits_cleanly(tmp_path: Path, stop: str) -> N
     code = (
         textwrap.dedent(
             f"""
-        import peregrine as pl
+        import pereg as pl
         lf = pl.scan_database(
             "t", {f"duckdb:///{path}"!r}, batch_size=1000, pushdown=False
         )
@@ -3207,7 +3207,7 @@ def test_scan_in_an_atexit_hook_registered_before_the_first_scan(
     code = textwrap.dedent(
         f"""
         import atexit
-        import peregrine as pl
+        import pereg as pl
 
         def hook():
             n = pl.scan_database("orders", {f"sqlite:///{shop_db}"!r}).collect().height
@@ -3246,7 +3246,7 @@ def test_scan_sqlite3_factory_subclass_from_main(shop_db: Path) -> None:
     code = textwrap.dedent(
         f"""
         import sqlite3
-        import peregrine as pl
+        import pereg as pl
 
         class MyConn(sqlite3.Connection):
             pass
@@ -3552,7 +3552,7 @@ def test_cancel_is_repeated_through_delayed_sqlite_execute(
 
     from polars_database._bridge import _Session
 
-    from peregrine.io.database._executor import ConnectionExecutor
+    from pereg.io.database._executor import ConnectionExecutor
 
     entered = threading.Event()
     original = ConnectionExecutor.execute
@@ -4366,7 +4366,7 @@ def test_scan_orm_sessions_keep_their_transaction_and_give_back_their_checkout(
 
 def test_scan_function_engine_lookup_reads_only_its_globals_and_defaults() -> None:
     sqlalchemy = pytest.importorskip("sqlalchemy")
-    from peregrine.io.database._scan import _factory_shared_engine
+    from pereg.io.database._scan import _factory_shared_engine
 
     engine = sqlalchemy.create_engine("sqlite://")
     try:

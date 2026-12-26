@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing.asserts.frame import assert_frame_equal
+import pereg as pl
+from pereg.testing.asserts.frame import assert_frame_equal
 from tests.unit.io.conftest import format_file_uri
 
 if TYPE_CHECKING:

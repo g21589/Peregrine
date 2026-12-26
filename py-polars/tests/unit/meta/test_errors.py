@@ -10,9 +10,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import peregrine as pl
-from peregrine.datatypes.convert import dtype_to_py_type
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.datatypes.convert import dtype_to_py_type
+from pereg.exceptions import (
     ArgumentRemovedError,
     AttributeRemovedError,
     ColumnNotFoundError,
@@ -24,13 +24,13 @@ from peregrine.exceptions import (
     ShapeError,
     StructFieldNotFoundError,
 )
-from peregrine.testing import assert_frame_equal
+from pereg.testing import assert_frame_equal
 from tests.unit.conftest import TEMPORAL_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import ConcatMethod
+    from pereg._typing import ConcatMethod
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")  # cut

@@ -9,15 +9,15 @@ import pyarrow.parquet as pq
 import pytest
 from hypothesis import example, given
 
-import peregrine as pl
-from peregrine.exceptions import InvalidOperationError
-from peregrine.testing import assert_frame_equal, assert_series_equal
-from peregrine.testing.parametric.strategies import dataframes
+import pereg as pl
+from pereg.exceptions import InvalidOperationError
+from pereg.testing import assert_frame_equal, assert_series_equal
+from pereg.testing.parametric.strategies import dataframes
 from tests.unit.io.conftest import format_file_uri
 
 if TYPE_CHECKING:
-    from peregrine._typing import EngineType
-    from peregrine.io.partition import FileProviderArgs
+    from pereg._typing import EngineType
+    from pereg.io.partition import FileProviderArgs
 
 
 class IOType(TypedDict):

@@ -1,6 +1,6 @@
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 
 def test_list_constructor_strictness() -> None:

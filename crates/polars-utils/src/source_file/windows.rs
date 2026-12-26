@@ -225,7 +225,7 @@ fn completion_port() -> io::Result<HANDLE> {
         }
         let port = port as usize;
         std::thread::Builder::new()
-            .name("peregrine-files".into())
+            .name("pereg-files".into())
             .spawn(move || wait_for_programs(port as HANDLE))
             .map_err(|err| err.raw_os_error().unwrap_or_default())?;
         Ok(port)

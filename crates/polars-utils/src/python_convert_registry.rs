@@ -35,7 +35,7 @@ impl ToPythonConvertRegistry {
     pub fn df_to_wrapped_pydf(&self, df: &dyn Any) -> PyResult<Py<PyAny>> {
         static WRAP_DF: LazyLock<Py<PyAny>> = LazyLock::new(|| {
             Python::attach(|py| {
-                py.import("peregrine._utils.wrap")
+                py.import("pereg._utils.wrap")
                     .unwrap()
                     .getattr("wrap_df")
                     .unwrap()
@@ -60,7 +60,7 @@ impl PythonConvertRegistry {
         static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
         CLS.get_or_init(py, || {
-            py.import("peregrine.io.partition")
+            py.import("pereg.io.partition")
                 .unwrap()
                 .getattr("FileProviderArgs")
                 .unwrap()
@@ -72,7 +72,7 @@ impl PythonConvertRegistry {
         static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
         CLS.get_or_init(py, || {
-            py.import("peregrine.io.partition")
+            py.import("pereg.io.partition")
                 .unwrap()
                 .getattr("SinkedPathsCallbackArgs")
                 .unwrap()
@@ -84,7 +84,7 @@ impl PythonConvertRegistry {
         static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
         CLS.get_or_init(py, || {
-            py.import("peregrine.io.partition")
+            py.import("pereg.io.partition")
                 .unwrap()
                 .getattr("SinkedPath")
                 .unwrap()
@@ -96,7 +96,7 @@ impl PythonConvertRegistry {
         static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
         CLS.get_or_init(py, || {
-            py.import("peregrine.io.iceberg._sink")
+            py.import("pereg.io.iceberg._sink")
                 .unwrap()
                 .getattr("IcebergSinkState")
                 .unwrap()
@@ -108,7 +108,7 @@ impl PythonConvertRegistry {
         static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
         CLS.get_or_init(py, || {
-            py.import("peregrine.io.delta._sink")
+            py.import("pereg.io.delta._sink")
                 .unwrap()
                 .getattr("DeltaSinkState")
                 .unwrap()

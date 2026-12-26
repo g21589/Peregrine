@@ -4,9 +4,9 @@ from collections import OrderedDict
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError
+from pereg.testing import assert_frame_equal
 
 
 def test_name_change_case() -> None:

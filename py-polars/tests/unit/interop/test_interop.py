@@ -13,8 +13,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ArgumentRemovedError,
     ComputeError,
     DuplicateError,
@@ -22,8 +22,8 @@ from peregrine.exceptions import (
     PanicException,
     UnstableWarning,
 )
-from peregrine.interchange.protocol import CompatLevel
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.interchange.protocol import CompatLevel
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.utils.pycapsule_utils import PyCapsuleArrayHolder, PyCapsuleStreamHolder
 
 if TYPE_CHECKING:
@@ -540,10 +540,10 @@ def test_from_arrow_with_bigquery_metadata() -> None:
 
 
 def test_from_optional_not_available() -> None:
-    from peregrine._dependencies import _LazyModule
+    from pereg._dependencies import _LazyModule
 
     # proxy module is created dynamically if the required module is not available
-    # (see the peregrine._dependencies source code for additional detail/comments)
+    # (see the pereg._dependencies source code for additional detail/comments)
 
     np = _LazyModule("numpy", module_available=False)
     with pytest.raises(ImportError, match=r"np\.array requires 'numpy'"):

@@ -6,17 +6,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal, assert_series_equal
-from peregrine.testing.parametric.strategies import column, dataframes, series
+import pereg as pl
+from pereg.testing import assert_frame_equal, assert_series_equal
+from pereg.testing.parametric.strategies import column, dataframes, series
 from tests.unit.conftest import NUMERIC_DTYPES
 
 if TYPE_CHECKING:
-    from peregrine._typing import (
-        InterpolationMethod,
-        PolarsDataType,
-        PolarsTemporalType,
-    )
+    from pereg._typing import InterpolationMethod, PolarsDataType, PolarsTemporalType
 
 from zoneinfo import ZoneInfo
 

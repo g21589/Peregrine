@@ -16,14 +16,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, InvalidOperationError, SchemaError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, InvalidOperationError, SchemaError
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import EngineType, ParallelStrategy
+    from pereg._typing import EngineType, ParallelStrategy
     from tests.conftest import PlMonkeyPatch
 
 
@@ -930,8 +930,8 @@ os.environ["POLARS_MAX_THREADS"] = "2"
 
 import io
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 
 assert pl.thread_pool_size() == 2
 
@@ -972,7 +972,7 @@ import io
 import sys
 from threading import Thread
 
-import peregrine as pl
+import pereg as pl
 
 assert pl.thread_pool_size() == 1
 

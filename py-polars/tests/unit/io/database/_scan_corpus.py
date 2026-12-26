@@ -20,10 +20,10 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-import peregrine as pl
+import pereg as pl
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 # Logical columns of the edge table, in order. Dialects map them to their own types.
 EDGE_COLUMNS = [

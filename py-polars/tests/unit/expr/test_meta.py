@@ -1,8 +1,8 @@
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg.testing import assert_frame_equal
 
 
 def test_expression_hash_set() -> None:

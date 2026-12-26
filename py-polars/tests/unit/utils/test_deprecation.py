@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING, Any, get_args
 
 import pytest
 
-from peregrine._typing import DeprecationType
-from peregrine._utils.deprecation import (
+from pereg._typing import DeprecationType
+from pereg._utils.deprecation import (
     deprecate_nonkeyword_arguments,
     deprecate_parameter_as_multi_positional,
     deprecate_renamed_parameter,

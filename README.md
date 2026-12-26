@@ -81,24 +81,30 @@ is about to do that. Files on Windows network drives are read at once for the sa
 
 | Environment variable | |
 |---|---|
-| `PEREGRINE_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. Files that take 4 MB or more are no longer read at once when a program has read this much from such files. |
-| `PEREGRINE_COMPRESS_MIN_MB` | Keep results that take less memory than this as they are. Default 16. |
+| `PEREG_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. Files that take 4 MB or more are no longer read at once when a program has read this much from such files. |
+| `PEREG_COMPRESS_MIN_MB` | Keep results that take less memory than this as they are. Default 16. |
 | `POLARS_PARTITIONED_GROUP_BY_MIN_BYTES` | Aggregations that need all values of a group split their rows into parts from this size on. Default 32 MB. |
 | `POLARS_GROUP_BY_SAMPLE_ROWS` | Estimate the number of groups from this many rows. Default 131072; 0 splits rows into parts only for aggregations that need all values of a group. |
 | `POLARS_OOC_MEMORY_BUDGET_MB` | Compress intermediate data when the process uses more memory than this. If not set, when a query uses 500 MB on top of what was in use before it, or 300 MB if it only groups rows. |
 
 ## Using it
 
-Peregrine needs neither Polars nor any other package, and runs on Python 3.10 to 3.15. Change the
-import, and the rest of a program stays as it is:
+The package is called `pereg`. It needs neither Polars nor any other package, and runs on Python
+3.10 to 3.15:
+
+```sh
+pip install pereg
+```
+
+Change the import, and the rest of a program stays as it is:
 
 ```python
-import peregrine as pl
+import pereg as pl
 
 pl.read_parquet("data.parquet").group_by("key").agg(pl.col("value").sum())
 ```
 
-The same goes for the modules in it, such as `from peregrine.testing import assert_frame_equal`.
+The same goes for the modules in it, such as `from pereg.testing import assert_frame_equal`.
 
 Polars can be installed in the same environment, and a program can use both. They share no files,
 types, options or caches. Data goes from one to the other without a copy, through Arrow:
@@ -106,13 +112,13 @@ types, options or caches. Data goes from one to the other without a copy, throug
 
 - `Config` applies to only one of them. Peregrine reads the `POLARS_*` environment variables too,
   so that settings such as `POLARS_MAX_THREADS` keep working, but its `Config` writes to
-  `PEREGRINE_*` variables, which take precedence.
+  `PEREG_*` variables, which take precedence.
 - Packages that look for Polars objects, such as great_tables, do not know those of Peregrine. Give
   them a DataFrame of Polars, or let the whole program use Peregrine as Polars, without changing
   it:
 
   ```python
-  import peregrine.as_polars  # Before anything imports Polars.
+  import pereg.as_polars  # Before anything imports Polars.
 
   import polars as pl  # Peregrine, in this program only.
   ```
@@ -151,20 +157,23 @@ types, options or caches. Data goes from one to the other without a copy, throug
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
 - The GPU engine and Polars Cloud are not available.
 
-## Installing
+## Releases
+
+There are wheels for Linux on x86-64 and ARM, and for Windows on x86-64. Processors of the x86-64
+kind need AVX2, as those since about 2015 have. A wheel works with Python 3.10 and all later
+versions, except builds without the GIL. Those for Linux need glibc 2.17 or later, as in every
+distribution since 2014, but not Alpine.
 
 The workflows [Linux](https://github.com/g21589/Peregrine/actions/workflows/linux.yml) and
-[Windows](https://github.com/g21589/Peregrine/actions/workflows/windows.yml) build a wheel each for
-x86-64, and for Linux on ARM too, run the tests of Polars with them, and keep them with each run. A
-wheel works with Python 3.10 and all later versions, except builds without the GIL. Those for Linux
-need glibc 2.17 or later, as in every distribution since 2014, but not Alpine:
+[Windows](https://github.com/g21589/Peregrine/actions/workflows/windows.yml) build the wheels, run
+the tests of Polars with them, and keep them with each run. To release them, start
+[Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) with the numbers of a
+run of each. It installs them on every version of Python, uploads the same files to PyPI, and
+installs them again from there. PyPI does not take a version twice, so change it in
+`py-polars/pyproject.toml` before building.
 
-```sh
-pip install peregrine_df-2.2.0.post1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
-```
-
-Before version 2.2.0.post1, Peregrine consisted of two packages that took the place of Polars. Run
-`pip uninstall peregrine-df peregrine-runtime` first if you have those.
+Until December 2026 the package was called `peregrine-df`, and `peregrine` in programs. Run
+`pip uninstall peregrine-df peregrine-runtime` if you have it.
 
 ## Building
 
@@ -181,7 +190,7 @@ The branch `upstream` holds copies of Polars releases, with the package renamed.
 the tree of the branch with that of the new release, rename the package, and commit the result:
 
 ```sh
-git mv py-polars/src/polars py-polars/src/peregrine
+git mv py-polars/src/polars py-polars/src/pereg
 python -m acceptance.rename py-polars/src py-polars/tests crates  # `acceptance` is on `main`.
 cd py-polars  # With the `pyproject.toml` of `main`, for the settings of Ruff.
 ruff check --select W505 --add-noqa src tests

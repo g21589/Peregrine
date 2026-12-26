@@ -104,15 +104,15 @@ jobs:
         run: |
           python -m pip install dist/*.whl
           python -m pip list
-          python -c 'import peregrine as pl; pl.show_versions(); print(pl.DataFrame({"a": [1, 2]}).sum())'
+          python -c 'import pereg as pl; pl.show_versions(); print(pl.DataFrame({"a": [1, 2]}).sum())'
           python -m pip install hypothesis pytest
-          python -m pytest -q -p no:cacheprovider --noconftest -c /dev/null py-polars/tests/unit/test_peregrine.py
+          python -m pytest -q -p no:cacheprovider --noconftest -c /dev/null py-polars/tests/unit/test_pereg.py
       - name: Install Polars next to it
         if: matrix.python != '3.10' # Polars 2.2.0 needs 3.11.
         run: |
           python -m pip install polars==2.2.0
-          python -m pytest -q -p no:cacheprovider --noconftest -c /dev/null py-polars/tests/unit/test_peregrine.py
-          python -m pip uninstall -y peregrine-df
+          python -m pytest -q -p no:cacheprovider --noconftest -c /dev/null py-polars/tests/unit/test_pereg.py
+          python -m pip uninstall -y pereg
           python -c 'import polars as pl; print(pl.__file__, pl.DataFrame({"a": [1, 2]}).sum())'
 
   # The tests of Polars and those of deferred DataFrames.
@@ -151,7 +151,7 @@ jobs:
           cp -r py-polars/tests py-polars/pyproject.toml empty/
           cd empty
           ../candidate/bin/python -m pytest -q -n auto \
-            tests/unit/test_deferred.py tests/unit/test_deferred_series.py tests/unit/test_peregrine.py
+            tests/unit/test_deferred.py tests/unit/test_deferred_series.py tests/unit/test_pereg.py
       - name: Tests of Polars
         if: always()
         run: baseline/bin/python -m acceptance upstream --candidate-python candidate/bin/python

@@ -1,8 +1,8 @@
 import pytest
 
-import peregrine as pl
-from peregrine._typing import ConcatMethod
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg._typing import ConcatMethod
+from pereg.testing import assert_frame_equal
 
 
 def test_union_single_element() -> None:

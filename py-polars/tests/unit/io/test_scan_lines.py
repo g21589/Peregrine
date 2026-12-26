@@ -4,9 +4,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
-from peregrine.testing.asserts.frame import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError
+from pereg.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
     from pathlib import Path

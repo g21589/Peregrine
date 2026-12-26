@@ -6,9 +6,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.exceptions import AttributeRemovedError, ComputeError
+import pereg as pl
+import pereg.selectors as cs
+from pereg.exceptions import AttributeRemovedError, ComputeError
 from tests.unit.conftest import NUMERIC_DTYPES
 
 if TYPE_CHECKING:

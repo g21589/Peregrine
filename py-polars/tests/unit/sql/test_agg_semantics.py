@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import InvalidOperationError
-from peregrine.meta import get_index_type
+import pereg as pl
+from pereg.exceptions import InvalidOperationError
+from pereg.meta import get_index_type
 from tests.unit.sql import assert_sql_matches
 
 

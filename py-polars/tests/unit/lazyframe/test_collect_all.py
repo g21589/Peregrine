@@ -3,8 +3,8 @@ from typing import cast
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 
 
 def test_collect_all_type_coercion_21805() -> None:

@@ -7,13 +7,13 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from peregrine._typing import JoinStrategy, MaintainOrderJoin
+    from pereg._typing import JoinStrategy, MaintainOrderJoin
     from tests.conftest import PlMonkeyPatch
 
 N = 20_000

@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-import peregrine as pl
-from peregrine._utils.cloud import prepare_cloud_plan
+import pereg as pl
+from pereg._utils.cloud import prepare_cloud_plan
 
 CLOUD_SOURCE = "s3://my-nonexistent-bucket/dataset"
 DST = "s3://my-nonexistent-bucket/output"

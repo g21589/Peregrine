@@ -11,16 +11,16 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import numpy as np
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine import lit, when
-from peregrine.exceptions import (
+import pereg as pl
+import pereg.selectors as cs
+from pereg import lit, when
+from pereg.exceptions import (
     AttributeRemovedError,
     InvalidOperationError,
     PerformanceWarning,
     PolarsInefficientMapWarning,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import FLOAT_DTYPES, NUMERIC_DTYPES
 
 if TYPE_CHECKING:
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
     from _pytest.capture import CaptureFixture
 
-    from peregrine._typing import (
+    from pereg._typing import (
         EpochTimeUnit,
         MapElementsStrategy,
         PolarsDataType,

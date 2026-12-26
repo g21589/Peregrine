@@ -8,15 +8,15 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, InvalidOperationError
-from peregrine.testing import assert_series_equal
-from peregrine.testing.asserts.frame import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, InvalidOperationError
+from pereg.testing import assert_series_equal
+from pereg.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
     from hypothesis.strategies import DrawFn
 
-    from peregrine._typing import EngineType, TimeUnit
+    from pereg._typing import EngineType, TimeUnit
 
 
 DATE_FORMATS = ["%Y{}%m{}%d", "%d{}%m{}%Y"]

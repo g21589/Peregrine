@@ -10,13 +10,13 @@ import numpy as np
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
-from peregrine.testing.parametric.strategies import series
-from peregrine.testing.parametric.strategies.data import datetimes
+import pereg as pl
+from pereg.testing import assert_frame_equal
+from pereg.testing.parametric.strategies import series
+from pereg.testing.parametric.strategies.data import datetimes
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 from enum import StrEnum

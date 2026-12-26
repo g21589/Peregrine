@@ -12,8 +12,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -262,7 +262,7 @@ def test_dictionary_codes_round_trip_and_ipc(tmp_path: Path) -> None:
     assert_frame_equal(pl.from_arrow(arrow), df)  # type: ignore[arg-type]
 
 
-@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PolarsInefficientMapWarning")
+@pytest.mark.filterwarnings("ignore::pereg.exceptions.PolarsInefficientMapWarning")
 def test_dictionary_codes_length_one_arguments(tmp_path: Path) -> None:
     df = pl.DataFrame({"s": ["a", "b", "c", None] * 500})
     path = _write(df, tmp_path / "f.parquet")

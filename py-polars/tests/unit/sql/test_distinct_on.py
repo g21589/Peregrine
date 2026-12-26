@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import peregrine as pl
+import pereg as pl
 from tests.unit.sql import assert_sql_matches
 
 # Note: SQLite does not support "DISTINCT ON", so only compare results against DuckDB

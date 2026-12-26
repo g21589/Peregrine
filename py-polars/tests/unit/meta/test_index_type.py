@@ -1,4 +1,4 @@
-import peregrine as pl
+import pereg as pl
 
 
 def test_get_index_type() -> None:

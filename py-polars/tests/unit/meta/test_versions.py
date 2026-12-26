@@ -3,7 +3,7 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 
 @pytest.mark.slow

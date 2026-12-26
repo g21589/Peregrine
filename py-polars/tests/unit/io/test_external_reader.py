@@ -5,19 +5,19 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-from peregrine._typing import SchemaDict
-from peregrine.io.external_reader import (
+import pereg as pl
+from pereg._typing import SchemaDict
+from pereg.io.external_reader import (
     FileReader,
     FileReaderBuilder,
     FilterExpr,
     ReaderCapabilities,
 )
-from peregrine.lazyframe.resolver._resolver import (
+from pereg.lazyframe.resolver._resolver import (
     LazyFrameResolver,
     ResolvedLazyFrameProps,
 )
-from peregrine.testing.asserts.frame import assert_frame_equal
+from pereg.testing.asserts.frame import assert_frame_equal
 
 
 def test_external_reader() -> None:
@@ -609,9 +609,9 @@ PROJECT */0 COLUMNS"""
 def test_external_reader_hive_slice_ends_in_file_skipped_by_predicate(
     tmp_path: Path,
 ) -> None:
-    from peregrine._plr import PyLazyFrame
-    from peregrine._utils.wrap import wrap_ldf
-    from peregrine.io.scan_options._options import ScanOptions
+    from pereg._plr import PyLazyFrame
+    from pereg._utils.wrap import wrap_ldf
+    from pereg.io.scan_options._options import ScanOptions
 
     data = {}
     for p, n in [("a", 5), ("b", 11), ("c", 3)]:

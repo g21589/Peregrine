@@ -2,9 +2,9 @@ from datetime import datetime
 
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing import assert_series_equal
-from peregrine.testing.parametric import series
+import pereg as pl
+from pereg.testing import assert_series_equal
+from pereg.testing.parametric import series
 
 
 def test_unique_counts() -> None:

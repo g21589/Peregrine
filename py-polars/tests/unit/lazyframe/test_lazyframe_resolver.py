@@ -8,19 +8,19 @@ from unittest.mock import Mock
 
 import pytest
 
-import peregrine as pl
-from peregrine._plr import ComputeError
-from peregrine.exceptions import ShapeError
-from peregrine.lazyframe.resolver import LazyFrameResolver
-from peregrine.lazyframe.resolver._resolver import ResolvedLazyFrameProps
-from peregrine.testing.asserts.frame import assert_frame_equal
+import pereg as pl
+from pereg._plr import ComputeError
+from pereg.exceptions import ShapeError
+from pereg.lazyframe.resolver import LazyFrameResolver
+from pereg.lazyframe.resolver._resolver import ResolvedLazyFrameProps
+from pereg.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from peregrine._typing import SchemaDict
-    from peregrine.lazyframe.resolver._resolver import FilterExpr
+    from pereg._typing import SchemaDict
+    from pereg.lazyframe.resolver._resolver import FilterExpr
     from tests.conftest import PlMonkeyPatch
 
 

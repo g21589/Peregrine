@@ -3305,12 +3305,12 @@ impl Collected {
     }
 }
 
-/// Results that take less memory than this are not compressed. `PEREGRINE_COMPRESS_MIN_MB`.
+/// Results that take less memory than this are not compressed. `PEREG_COMPRESS_MIN_MB`.
 fn min_compressed_bytes() -> usize {
-    let mb = match std::env::var("PEREGRINE_COMPRESS_MIN_MB") {
+    let mb = match std::env::var("PEREG_COMPRESS_MIN_MB") {
         Ok(mb) => mb
             .parse::<f64>()
-            .unwrap_or_else(|_| panic!("invalid value for PEREGRINE_COMPRESS_MIN_MB: {mb}")),
+            .unwrap_or_else(|_| panic!("invalid value for PEREG_COMPRESS_MIN_MB: {mb}")),
         Err(_) => 16.0,
     };
     (mb * 1024.0 * 1024.0) as usize

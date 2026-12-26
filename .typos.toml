@@ -5,7 +5,7 @@ extend-exclude = [
   "*.gz",
   "dists.dss",
   "**/images/*",
-  "**/py-polars/src/peregrine/_utils/nest_asyncio.py",
+  "**/py-polars/src/pereg/_utils/nest_asyncio.py",
   "*.nix",
   "**/crates/polars-plan/dsl-schema-hashes.json",
 ]

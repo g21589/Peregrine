@@ -14,9 +14,9 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-import peregrine as pl
-from peregrine._utils.construction import iterable_to_pyseries
-from peregrine.datatypes import (
+import pereg as pl
+from pereg._utils.construction import iterable_to_pyseries
+from pereg.datatypes import (
     Datetime,
     Field,
     Float64,
@@ -27,22 +27,22 @@ from peregrine.datatypes import (
     UInt64,
     Unknown,
 )
-from peregrine.exceptions import (
+from pereg.exceptions import (
     AttributeRemovedError,
     DuplicateError,
     InvalidOperationError,
     PolarsInefficientMapWarning,
     ShapeError,
 )
-from peregrine.series.utils import _is_empty_method
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.series.utils import _is_empty_method
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import FLOAT_DTYPES, INTEGER_DTYPES, NUMERIC_DTYPES
 from tests.unit.utils.pycapsule_utils import PyCapsuleStreamHolder
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from peregrine._typing import EpochTimeUnit, PolarsDataType, TimeUnit
+    from pereg._typing import EpochTimeUnit, PolarsDataType, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -283,7 +283,7 @@ def test_init_structured_objects() -> None:
     # validate init from dataclass, namedtuple, and pydantic model objects
     from typing import NamedTuple
 
-    from peregrine._dependencies import dataclasses, pydantic
+    from pereg._dependencies import dataclasses, pydantic
 
     @dataclasses.dataclass
     class TeaShipmentDC:
@@ -2578,7 +2578,7 @@ def test_raise_invalid_is_between() -> None:
 
 
 def test_construction_large_nested_u64_17231() -> None:
-    import peregrine as pl
+    import pereg as pl
 
     values = [{"f0": [9223372036854775808]}]
     dtype = pl.Struct({"f0": pl.List(pl.UInt64)})

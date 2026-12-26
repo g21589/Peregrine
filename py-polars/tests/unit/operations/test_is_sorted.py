@@ -8,9 +8,9 @@ import pandas as pd
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing import assert_series_equal
-from peregrine.testing.parametric.strategies import dataframes, series
+import pereg as pl
+from pereg.testing import assert_series_equal
+from pereg.testing.parametric.strategies import dataframes, series
 
 
 def is_sorted_any(s: pl.Series) -> bool:

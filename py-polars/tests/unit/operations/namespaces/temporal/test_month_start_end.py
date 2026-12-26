@@ -6,12 +6,12 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, InvalidOperationError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, InvalidOperationError
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import TimeUnit
+    from pereg._typing import TimeUnit
 
 
 @pytest.mark.parametrize(

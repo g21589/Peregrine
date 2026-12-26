@@ -12,15 +12,15 @@ import pytest
 from hypothesis import given, settings
 from numpy.testing import assert_array_equal
 
-import peregrine as pl
-from peregrine.exceptions import ArgumentRemovedError, InvalidOperationError
-from peregrine.testing import assert_series_equal
-from peregrine.testing.parametric import series
+import pereg as pl
+from pereg.exceptions import ArgumentRemovedError, InvalidOperationError
+from pereg.testing import assert_series_equal
+from pereg.testing.parametric import series
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 

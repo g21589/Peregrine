@@ -5,13 +5,9 @@ from decimal import Decimal as D
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
-    InvalidOperationError,
-    SQLInterfaceError,
-    SQLSyntaxError,
-)
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import InvalidOperationError, SQLInterfaceError, SQLSyntaxError
+from pereg.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 

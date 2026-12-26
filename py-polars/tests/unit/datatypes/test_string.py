@@ -1,7 +1,7 @@
 import json
 
-import peregrine as pl
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg.testing import assert_series_equal
 
 
 def test_series_init_string() -> None:

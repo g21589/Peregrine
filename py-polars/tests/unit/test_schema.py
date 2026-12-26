@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import peregrine as pl
+import pereg as pl
 
 
 def test_contains_dtype_top_level() -> None:

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch

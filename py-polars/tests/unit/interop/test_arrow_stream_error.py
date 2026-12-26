@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 import pyarrow as pa
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
+import pereg as pl
+from pereg.exceptions import ComputeError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -526,7 +526,7 @@ def test_scalar_window_spill_writes_no_files(tmp_path: Path) -> None:
     # Polars is fixed per process, so use a fresh one.
     script = textwrap.dedent(
         """
-        import peregrine as pl
+        import pereg as pl
 
         n = 100_000
         i = pl.col("id")

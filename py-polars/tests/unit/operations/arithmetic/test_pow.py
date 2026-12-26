@@ -1,4 +1,4 @@
-import peregrine as pl
+import pereg as pl
 
 
 def test_pow_dtype() -> None:

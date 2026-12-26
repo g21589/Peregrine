@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import DuplicateError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import DuplicateError
+from pereg.testing import assert_frame_equal
 from tests.unit.conftest import INTEGER_DTYPES
 
 if TYPE_CHECKING:

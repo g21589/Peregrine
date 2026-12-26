@@ -4,13 +4,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg.testing import assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
 
 
 def set_nulls(s: pl.Series, mask: list[bool]) -> pl.Series:
