@@ -55,8 +55,11 @@ def test_does_not_import_polars() -> None:
 import pkgutil, importlib
 import peregrine as pl
 for module in pkgutil.walk_packages(pl.__path__, "peregrine."):
-    if module.name != "peregrine.as_polars" and "torch" not in module.name:
-        importlib.import_module(module.name)
+    if module.name != "peregrine.as_polars":
+        try:
+            importlib.import_module(module.name)
+        except ImportError as error:  # Of an optional package that is not installed.
+            assert "require" in str(error).lower(), module.name
 df = pl.DataFrame({"a": [1, 2], "b": ["x", "y"]})
 df.lazy().select(pl.col("a").map_elements(lambda x: x + 1, pl.Int64)).collect()
 print([name for name in sys.modules if name.partition(".")[0] == "polars"])

@@ -40,11 +40,8 @@ if sys.version_info < (3, 11):
         if module.name != "peregrine.as_polars":
             try:
                 importlib.import_module(module.name)
-            except ModuleNotFoundError as error:
-                if error.name.partition(".")[0] == "peregrine":
-                    raise
-            except ImportError as error:
-                if not str(error).startswith("Required package"):
+            except ImportError as error:  # Of an optional package that is not installed.
+                if "require" not in str(error).lower():
                     raise
     add_missing_names()
 

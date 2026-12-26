@@ -160,7 +160,7 @@ wheel works with Python 3.10 and all later versions, except builds without the G
 need glibc 2.17 or later, as in every distribution since 2014, but not Alpine:
 
 ```sh
-pip install peregrine_df-2.2.0.post1-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install peregrine_df-2.2.0.post1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 ```
 
 Before version 2.2.0.post1, Peregrine consisted of two packages that took the place of Polars. Run
