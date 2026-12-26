@@ -8,9 +8,9 @@ import sys
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, SchemaError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, SchemaError
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 CATS = [
     pl.Categories(),
@@ -144,7 +144,7 @@ def test_global_categories_gc() -> None:
             sys.executable,
             "-c",
             """\
-import peregrine as pl
+import pereg as pl
 
 cats = pl.Categories()
 assert cats.is_global()

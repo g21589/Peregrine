@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg.testing import assert_series_equal
 
 
 def test_set_intersection_13765() -> None:

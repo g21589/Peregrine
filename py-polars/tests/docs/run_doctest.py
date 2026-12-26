@@ -1,5 +1,5 @@
 """
-Run all doctest examples of the `peregrine` module using Python's built-in doctest module.
+Run all doctest examples of the `pereg` module using Python's built-in doctest module.
 
 How to check examples: run this script, if exits with code 0, all is good. Otherwise,
 the errors will be reported.
@@ -25,7 +25,7 @@ Notes
   whilst not immediately having to add IGNORE_RESULT directives everywhere or changing
   all outputs, set `IGNORE_RESULT_ALL=True` below. Do note that this does mean no output
   is being checked anymore.
-"""  # noqa: W505
+"""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
-import peregrine as pl
+import pereg as pl
 
 if TYPE_CHECKING:
     from collections.abc import Iterator

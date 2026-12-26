@@ -5,11 +5,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import JoinBuildSide, JoinStrategy
+    from pereg._typing import JoinBuildSide, JoinStrategy
     from tests.conftest import PlMonkeyPatch
 
 LONG = "a string that is too long to be inlined"

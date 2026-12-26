@@ -4,8 +4,8 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing.parametric import series
+import pereg as pl
+from pereg.testing.parametric import series
 
 
 @given(s=series())

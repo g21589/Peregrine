@@ -10,16 +10,16 @@ import pyarrow as pa
 import pyarrow.dataset as pad
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ArgumentRemovedError
-from peregrine.lazyframe.opt_flags import QueryOptFlags
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ArgumentRemovedError
+from pereg.lazyframe.opt_flags import QueryOptFlags
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 

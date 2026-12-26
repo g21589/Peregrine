@@ -4,9 +4,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.io._utils import looks_like_url, parse_columns_arg, parse_row_index_args
-from peregrine.io.cloud._utils import _get_path_scheme
+import pereg as pl
+from pereg.io._utils import looks_like_url, parse_columns_arg, parse_row_index_args
+from pereg.io.cloud._utils import _get_path_scheme
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

@@ -4,8 +4,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 from tests.unit.io.cloud.conftest import SECRET_KEY
 
 if TYPE_CHECKING:

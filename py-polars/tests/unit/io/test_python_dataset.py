@@ -7,10 +7,10 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pytest
 
-import peregrine as pl
-from peregrine._plr import PyLazyFrame
-from peregrine._utils.wrap import wrap_ldf
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg._plr import PyLazyFrame
+from pereg._utils.wrap import wrap_ldf
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -65,7 +65,7 @@ def lowered_predicate(
     pyarrow_predicate = dataset.pyarrow_predicate
 
     if pyarrow_predicate is not None:
-        from peregrine._utils.convert import (
+        from pereg._utils.convert import (
             to_py_date,
             to_py_datetime,
             to_py_time,

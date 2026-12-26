@@ -7,14 +7,14 @@ import pytest
 from hypothesis import given
 from hypothesis.strategies import booleans
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
-from peregrine.testing.parametric.strategies import column, dataframes
+import pereg as pl
+from pereg.testing import assert_frame_equal
+from pereg.testing.parametric.strategies import column, dataframes
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from peregrine._typing import UniqueKeepStrategy
+    from pereg._typing import UniqueKeepStrategy
     from tests.conftest import PlMonkeyPatch
 
 

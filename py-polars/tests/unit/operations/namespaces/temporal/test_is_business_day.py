@@ -4,9 +4,9 @@ from datetime import date, datetime
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, ShapeError
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, ShapeError
+from pereg.testing import assert_series_equal
 
 
 @pytest.mark.parametrize(

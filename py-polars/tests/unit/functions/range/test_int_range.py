@@ -4,14 +4,14 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ComputeError,
     InvalidOperationError,
     SchemaError,
     ShapeError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 
 def test_int_range() -> None:

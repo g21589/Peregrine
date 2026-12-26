@@ -2,10 +2,10 @@ from pathlib import Path
 
 import pytest
 
-import peregrine as pl
-from peregrine._dependencies import _lazy_import
-from peregrine.plugins import register_plugin_function
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg._dependencies import _lazy_import
+from pereg.plugins import register_plugin_function
+from pereg.testing import assert_frame_equal
 
 # don't import polars_ds until an actual test is triggered (the decorator already
 # ensures the tests aren't run locally; this avoids premature local import)

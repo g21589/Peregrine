@@ -17,7 +17,7 @@ import pytest
 
 pytest.importorskip("polars_iceberg")
 
-import peregrine.io.iceberg._dataset as iceberg_dataset
+import pereg.io.iceberg._dataset as iceberg_dataset
 from tests.unit.io.test_iceberg import *  # noqa: F403
 
 # These tests count the reads of PyIceberg's FileIO, which the plugin planner does not

@@ -5,13 +5,13 @@ from collections import OrderedDict
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ColumnNotFoundError,
     InvalidOperationError,
     StructFieldNotFoundError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 
 def test_struct_various() -> None:

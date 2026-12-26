@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing.parametric.strategies.data import categories, data
+import pereg as pl
+from pereg.testing.parametric.strategies.data import categories, data
 
 
 @given(cat=categories(3))

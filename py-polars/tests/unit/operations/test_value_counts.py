@@ -4,9 +4,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import DuplicateError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import DuplicateError
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch

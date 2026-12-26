@@ -1,8 +1,8 @@
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing.parametric import dataframes
+import pereg as pl
+from pereg.testing.parametric import dataframes
 
 
 @given(lf=dataframes(lazy=True))

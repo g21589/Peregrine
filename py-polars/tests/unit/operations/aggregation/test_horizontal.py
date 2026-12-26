@@ -7,15 +7,15 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.exceptions import ComputeError, InvalidOperationError, PolarsError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg.exceptions import ComputeError, InvalidOperationError, PolarsError
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 def test_any_expr(fruits_cars: pl.DataFrame) -> None:
@@ -731,7 +731,7 @@ def test_expected_horizontal_dtype_errors(
 ) -> None:
     from decimal import Decimal as D
 
-    import peregrine as pl
+    import pereg as pl
 
     df = pl.DataFrame(
         {

@@ -9,13 +9,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from numpy import array
 
-import peregrine as pl
-from peregrine._plr import PySeries
-from peregrine._utils.wrap import wrap_s
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg._plr import PySeries
+from pereg._utils.wrap import wrap_s
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 @pytest.mark.parametrize(

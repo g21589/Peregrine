@@ -94,7 +94,7 @@ pub fn expr_to_py_filter_expr(
         static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
         CLS.get_or_init(py, || {
-            py.import("peregrine.lazyframe.resolver")
+            py.import("pereg.lazyframe.resolver")
                 .unwrap()
                 .getattr("FilterExpr")
                 .unwrap()

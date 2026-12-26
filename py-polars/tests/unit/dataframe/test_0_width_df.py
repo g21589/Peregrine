@@ -1,4 +1,4 @@
-import peregrine as pl
+import pereg as pl
 
 
 def test_0_width_df() -> None:

@@ -2,8 +2,8 @@ from datetime import date
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import NoRowsReturnedError, TooManyRowsReturnedError
+import pereg as pl
+from pereg.exceptions import NoRowsReturnedError, TooManyRowsReturnedError
 from tests.unit.conftest import INTEGER_DTYPES
 
 

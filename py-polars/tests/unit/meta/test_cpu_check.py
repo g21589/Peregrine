@@ -5,8 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from peregrine import _cpu_check
-from peregrine._cpu_check import check_cpu_flags
+from pereg import _cpu_check
+from pereg._cpu_check import check_cpu_flags
 
 if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch

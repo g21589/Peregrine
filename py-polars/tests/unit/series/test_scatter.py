@@ -5,9 +5,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine._typing import PolarsDataType, TimeUnit
-from peregrine.exceptions import (
+import pereg as pl
+from pereg._typing import PolarsDataType, TimeUnit
+from pereg.exceptions import (
     ComputeError,
     InvalidOperationError,
     OutOfBoundsError,
@@ -15,7 +15,7 @@ from peregrine.exceptions import (
     PolarsError,
     ShapeError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 
 @pytest.mark.parametrize(

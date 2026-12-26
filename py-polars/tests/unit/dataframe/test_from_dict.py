@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 def test_from_dict_with_column_order() -> None:

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import InvalidOperationError, SQLInterfaceError
+import pereg as pl
+from pereg.exceptions import InvalidOperationError, SQLInterfaceError
 
 
 @pytest.mark.parametrize(

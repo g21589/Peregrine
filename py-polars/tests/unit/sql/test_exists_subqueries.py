@@ -1,7 +1,7 @@
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ColumnNotFoundError, SQLInterfaceError
+import pereg as pl
+from pereg.exceptions import ColumnNotFoundError, SQLInterfaceError
 from tests.unit.sql import assert_sql_matches
 
 

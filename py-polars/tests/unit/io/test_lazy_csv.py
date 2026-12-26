@@ -15,15 +15,15 @@ import numpy as np
 import pytest
 import zstandard
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ComputeError,
     SchemaError,
 )
-from peregrine.testing import assert_frame_equal
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import CsvCompression
+    from pereg._typing import CsvCompression
     from tests.conftest import PlMonkeyPatch
 
 
@@ -1077,7 +1077,7 @@ def test_scan_csv_wide_rows_schema_inference_memory_30114(tmp_path: Path) -> Non
             """\
 import sys
 
-import peregrine as pl
+import pereg as pl
 
 (_, path) = sys.argv
 

@@ -1,7 +1,7 @@
 import pytest
 
-import peregrine as pl
-from peregrine.config import TableFormatNames
+import pereg as pl
+from pereg.config import TableFormatNames
 
 
 def test_df_show_default(capsys: pytest.CaptureFixture[str]) -> None:

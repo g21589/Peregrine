@@ -15,20 +15,20 @@ import pytest
 from packaging.version import parse as parse_version
 from pydantic import BaseModel, Field, TypeAdapter
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine._dependencies import dataclasses, pydantic
-from peregrine._utils.construction.utils import try_get_type_hints
-from peregrine.datatypes import numpy_char_code_to_dtype
-from peregrine.exceptions import DuplicateError, InvalidOperationError, ShapeError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg._dependencies import dataclasses, pydantic
+from pereg._utils.construction.utils import try_get_type_hints
+from pereg.datatypes import numpy_char_code_to_dtype
+from pereg.exceptions import DuplicateError, InvalidOperationError, ShapeError
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.utils.pycapsule_utils import PyCapsuleArrayHolder, PyCapsuleStreamHolder
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self, assert_type
 
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 
@@ -1702,7 +1702,7 @@ def test_nested_schema_construction2() -> None:
 
 
 def test_arrow_to_pyseries_with_one_chunk_does_not_copy_data() -> None:
-    from peregrine._utils.construction import arrow_to_pyseries
+    from pereg._utils.construction import arrow_to_pyseries
 
     original_array = pa.chunked_array([[1, 2, 3]], type=pa.int64())
     pyseries = arrow_to_pyseries("", original_array)

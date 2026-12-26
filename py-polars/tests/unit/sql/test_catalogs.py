@@ -15,14 +15,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
-    InvalidOperationError,
-    SQLInterfaceError,
-    SQLSyntaxError,
-)
-from peregrine.io.iceberg._catalog_resolver import set_iceberg_catalog_resolver
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import InvalidOperationError, SQLInterfaceError, SQLSyntaxError
+from pereg.io.iceberg._catalog_resolver import set_iceberg_catalog_resolver
+from pereg.testing import assert_frame_equal
 
 pytest.importorskip("pyiceberg.catalog.sql")
 
@@ -651,7 +647,7 @@ def test_create_catalog_table_errors(
 
 @pytest.mark.write_disk
 def test_create_catalog_table_type_errors(lake: CountingCatalog) -> None:
-    from peregrine.exceptions import DuplicateError
+    from pereg.exceptions import DuplicateError
 
     ctx = lake_ctx(lake)
     with pytest.raises(DuplicateError, match="column 'x' is defined more than once"):
@@ -868,7 +864,7 @@ def test_create_partition_spec_duplicate_name() -> None:
     from pyiceberg.schema import Schema
     from pyiceberg.types import LongType, NestedField
 
-    from peregrine.sql.context import _create_partition_spec
+    from pereg.sql.context import _create_partition_spec
 
     schema = Schema(NestedField(1, "id", LongType(), required=False))
     with pytest.raises(
@@ -1000,8 +996,8 @@ def test_create_catalog_table_as_select_created_meanwhile(
 def test_create_catalog_table_as_select_fails(
     lake: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.exceptions import InvalidOperationError
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.exceptions import InvalidOperationError
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     ctx = lake_ctx(lake)
     # a query that fails while it runs creates no table
@@ -1037,7 +1033,7 @@ def test_create_catalog_table_as_select_fails(
 def test_create_catalog_table_as_select_fails_location_suffix(
     lake: CountingCatalog, tmp_path: Path
 ) -> None:
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     # a fragment, query or glob in the location does not widen the cleanup
     other = tmp_path / "other"
@@ -1106,8 +1102,8 @@ def test_create_catalog_table_as_select_lost_response_snapshot_expired(
 def test_create_catalog_table_as_select_not_serializable(
     lake: CountingCatalog,
 ) -> None:
-    from peregrine.exceptions import ComputeError
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.exceptions import ComputeError
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     # elsewhere, the staged table would be loaded by name: maybe another writer's
     transaction = lake.create_table_transaction(
@@ -1385,7 +1381,7 @@ def test_create_catalog_table_as_select_cleanup_purge_finds_table_gone(
 def test_create_catalog_table_as_select_cleanup_storage_options(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg import _sink
+    from pereg.io.iceberg import _sink
 
     def fail(*args: Any, **kwargs: Any) -> None:
         msg = "commit failed"
@@ -1401,11 +1397,11 @@ def test_create_catalog_table_as_select_cleanup_storage_options(
     monkeypatch.setattr(_sink.IcebergSinkState, "_commit_create", fail)
     monkeypatch.setattr(_sink, "_delete_dir", record)
     # the files are deleted with the storage options they were written with
-    ctx = lake_ctx(lake, storage_options={"peregrine.test-option": "x"})
+    ctx = lake_ctx(lake, storage_options={"pereg.test-option": "x"})
     with pytest.raises(RuntimeError, match="commit failed"):
         ctx.execute("CREATE TABLE t AS SELECT * FROM lineitem")
     assert deleted_with
-    assert deleted_with[0]["peregrine.test-option"] == "x"
+    assert deleted_with[0]["pereg.test-option"] == "x"
 
     with pytest.raises(NotImplementedError):
         delete_dir(object(), "file:///nowhere")  # type: ignore[arg-type]
@@ -1415,7 +1411,7 @@ def test_create_catalog_table_as_select_cleanup_storage_options(
 def test_create_catalog_table_as_select_cleanup_fails(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg import _sink
+    from pereg.io.iceberg import _sink
 
     def fail(*args: Any, **kwargs: Any) -> None:
         msg = "commit failed"
@@ -1438,7 +1434,7 @@ def test_create_catalog_table_as_select_fsspec_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("fsspec")
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     catalog = SqlCatalog(
         "lake",
@@ -1512,8 +1508,8 @@ def test_create_catalog_table_as_select_without_staged_create_fails(
 ) -> None:
     from pyiceberg.exceptions import CommitFailedException
 
-    from peregrine.exceptions import InvalidOperationError
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.exceptions import InvalidOperationError
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     monkeypatch.setattr(lake, "create_table_transaction", no_staged_create)
     ctx = lake_ctx(lake)
@@ -1558,7 +1554,7 @@ def test_create_catalog_table_as_select_without_staged_create_fails(
 def test_create_catalog_table_as_select_without_staged_create_written_meanwhile(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     monkeypatch.setattr(lake, "create_table_transaction", no_staged_create)
 
@@ -1587,7 +1583,7 @@ def test_create_catalog_table_as_select_without_staged_create_unknown_outcome(
 ) -> None:
     from pyiceberg.exceptions import CommitStateUnknownException
 
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     monkeypatch.setattr(lake, "create_table_transaction", no_staged_create)
 
@@ -1639,7 +1635,7 @@ def test_create_catalog_table_as_select_lost_response_created_meanwhile(
 def test_create_catalog_table_as_select_fails_after_commit(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch, staged: bool
 ) -> None:
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     if not staged:
         monkeypatch.setattr(lake, "create_table_transaction", no_staged_create)
@@ -1730,7 +1726,7 @@ def test_create_catalog_table_without_warehouse(
 
 @pytest.mark.write_disk
 def test_create_catalog_table_from_catalog_config(lake: CountingCatalog) -> None:
-    from peregrine.io.iceberg import IcebergCatalogConfig
+    from pereg.io.iceberg import IcebergCatalogConfig
 
     config = IcebergCatalogConfig.from_catalog(lake)
     ctx = pl.SQLContext().register_catalog(
@@ -2106,7 +2102,7 @@ def test_drop_catalog_table_checks(
 
 @pytest.mark.write_disk
 def test_drop_catalog_table_from_catalog_config(lake: CountingCatalog) -> None:
-    from peregrine.io.iceberg import IcebergCatalogConfig
+    from pereg.io.iceberg import IcebergCatalogConfig
 
     config = IcebergCatalogConfig.from_catalog(lake)
     ctx = pl.SQLContext().register_catalog(
@@ -2642,7 +2638,7 @@ def test_alter_catalog_table_column_type(lake: CountingCatalog) -> None:
 def test_alter_catalog_table_decimal_type(lake: CountingCatalog) -> None:
     from decimal import Decimal
 
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     ctx = lake_ctx(lake)
     ctx.execute("CREATE TABLE dec AS SELECT CAST(1.25 AS DECIMAL(10, 2)) AS d")
@@ -2681,7 +2677,7 @@ def test_alter_catalog_table_if_exists(lake: CountingCatalog) -> None:
 
 @pytest.mark.write_disk
 def test_alter_catalog_table_column_errors(lake: CountingCatalog) -> None:
-    from peregrine.exceptions import ColumnNotFoundError, DuplicateError
+    from pereg.exceptions import ColumnNotFoundError, DuplicateError
 
     ctx = lake_ctx(lake)
     ctx.execute("CREATE TABLE nested (s STRUCT<x INT>)")
@@ -2716,7 +2712,7 @@ def test_alter_catalog_table_catalog_errors(lake: CountingCatalog) -> None:
     from pyiceberg.schema import Schema
     from pyiceberg.types import LongType, NestedField
 
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     schema = Schema(
         NestedField(1, "id", LongType(), required=True),
@@ -2745,7 +2741,7 @@ def test_alter_catalog_table_catalog_errors(lake: CountingCatalog) -> None:
 
 @pytest.mark.write_disk
 def test_alter_catalog_table_type_changes(lake: CountingCatalog) -> None:
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     ctx = lake_ctx(lake)
     ctx.execute("CREATE TABLE typed (s STRUCT<x INT>, l INT[], b VARBINARY, t VARCHAR)")
@@ -2802,7 +2798,7 @@ def test_alter_catalog_table_name_mapping(
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from peregrine.exceptions import DuplicateError
+    from pereg.exceptions import DuplicateError
 
     # a data file without field ids, read by name through the table's name mapping
     table = lake.create_table(
@@ -2850,7 +2846,7 @@ def test_alter_catalog_table_reuses_renamed_name(lake: CountingCatalog) -> None:
 
 @pytest.mark.write_disk
 def test_alter_catalog_table_drop_only_column(lake: CountingCatalog) -> None:
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     ctx = lake_ctx(lake)
     ctx.execute("ALTER TABLE lineitem DROP COLUMN v")
@@ -2992,7 +2988,7 @@ def test_view_and_describe_with_catalog(lake: CountingCatalog) -> None:
 
 def forbid_sink(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail a statement that writes a data file."""
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     def fail(*args: Any) -> None:
         msg = "a data file was written"
@@ -3188,7 +3184,7 @@ def test_alter_catalog_table_partitioning_names(lake: CountingCatalog) -> None:
 
 @pytest.mark.write_disk
 def test_alter_catalog_table_partitioning_errors(lake: CountingCatalog) -> None:
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     ctx = events_ctx(lake)
     location = lake.load_table(("tpch", "ev")).metadata_location
@@ -3267,7 +3263,7 @@ def test_alter_catalog_table_partitioning_upgraded_v1(lake: CountingCatalog) -> 
 def test_alter_catalog_table_partitioning_concurrent(lake: CountingCatalog) -> None:
     from pyiceberg.exceptions import CommitFailedException
 
-    from peregrine.io.iceberg._partition_evolution import (
+    from pereg.io.iceberg._partition_evolution import (
         commit_spec_change,
         spec_change,
     )
@@ -3336,7 +3332,7 @@ def test_delete_after_partition_change(
 ) -> None:
     from pyiceberg.exceptions import ValidationException
 
-    import peregrine.io.iceberg._sink as sink
+    import pereg.io.iceberg._sink as sink
 
     ctx = events_ctx(lake)
     ctx.execute("ALTER TABLE ev SET PARTITIONED BY (bucket(4, id))")
@@ -3365,7 +3361,7 @@ def test_drop_column_of_older_partition_spec(lake: CountingCatalog) -> None:
     from pyiceberg.transforms import DayTransform
     from pyiceberg.types import LongType, NestedField, StructType, TimestampType
 
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     schema = Schema(
         NestedField(1, "id", LongType()),
@@ -3495,7 +3491,7 @@ def test_alter_catalog_table_sort_order_reuse(
 def test_alter_catalog_table_sort_order_concurrent(lake: CountingCatalog) -> None:
     from pyiceberg.exceptions import CommitFailedException
 
-    from peregrine.io.iceberg._sort_order import (
+    from pereg.io.iceberg._sort_order import (
         commit_sort_order_change,
         sort_order_change,
     )
@@ -3721,7 +3717,7 @@ def test_alter_catalog_table_ref_concurrent(
 
 @pytest.mark.write_disk
 def test_alter_catalog_table_ref_errors(lake: CountingCatalog) -> None:
-    from peregrine.exceptions import DuplicateError, InvalidOperationError
+    from pereg.exceptions import DuplicateError, InvalidOperationError
 
     ctx = lake_ctx(lake)
     ctx.execute("ALTER TABLE lineitem CREATE BRANCH b")
@@ -3761,7 +3757,7 @@ def test_alter_catalog_table_ref_errors(lake: CountingCatalog) -> None:
 
 @pytest.mark.write_disk
 def test_drop_column_of_sort_order(lake: CountingCatalog) -> None:
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     ctx = lake_ctx(lake)
     ctx.execute("CREATE TABLE d (id BIGINT, s STRUCT<f INT>, x INT)")
@@ -3783,7 +3779,7 @@ def test_drop_column_concurrent(
 ) -> None:
     from pyiceberg.exceptions import CommitFailedException
 
-    from peregrine.sql import context as sql_context
+    from pereg.sql import context as sql_context
 
     ctx, other = lake_ctx(lake), lake_ctx(lake)
     ctx.execute("CREATE TABLE d (id BIGINT, x INT)")
@@ -3843,7 +3839,7 @@ def test_insert_catalog_table(lake: CountingCatalog, name: str) -> None:
 
 @pytest.mark.write_disk
 def test_insert_catalog_table_columns(lake: CountingCatalog) -> None:
-    from peregrine.exceptions import ColumnNotFoundError, DuplicateError
+    from pereg.exceptions import ColumnNotFoundError, DuplicateError
 
     ctx = lake_ctx(lake)
     ctx.register("src", pl.LazyFrame({"x": [5], "y": ["e"]}))
@@ -3908,7 +3904,7 @@ def test_insert_catalog_table_partitioned(lake: CountingCatalog) -> None:
 def test_insert_catalog_table_casts(lake: CountingCatalog) -> None:
     from decimal import Decimal
 
-    from peregrine.exceptions import InvalidOperationError, SchemaError
+    from pereg.exceptions import InvalidOperationError, SchemaError
 
     ctx = lake_ctx(lake)
     ctx.execute(
@@ -3957,7 +3953,7 @@ def test_insert_catalog_table_nested_literals(lake: CountingCatalog) -> None:
     from pyiceberg.schema import Schema
     from pyiceberg.types import LongType, MapType, NestedField, StringType, StructType
 
-    from peregrine.exceptions import SchemaError
+    from pereg.exceptions import SchemaError
 
     schema = Schema(
         NestedField(1, "id", LongType()),
@@ -3984,7 +3980,7 @@ def test_insert_catalog_table_nested_literals(lake: CountingCatalog) -> None:
 @pytest.mark.write_disk
 def test_insert_catalog_table_conversions(lake: CountingCatalog) -> None:
 
-    from peregrine.exceptions import InvalidOperationError, SchemaError
+    from pereg.exceptions import InvalidOperationError, SchemaError
 
     ctx = lake_ctx(lake)
     ctx.execute(
@@ -4038,7 +4034,7 @@ def test_insert_catalog_table_required(lake: CountingCatalog) -> None:
     from pyiceberg.schema import Schema
     from pyiceberg.types import LongType, NestedField, StringType
 
-    from peregrine.exceptions import InvalidOperationError
+    from pereg.exceptions import InvalidOperationError
 
     schema = Schema(
         NestedField(1, "id", LongType(), required=True),
@@ -4232,7 +4228,7 @@ def test_truncate_catalog_table_without_record_count(
     from pyiceberg.manifest import DataFile, DataFileContent
     from pyiceberg.table.snapshots import Operation
 
-    import peregrine.io.iceberg.functions
+    import pereg.io.iceberg.functions
 
     # a data file whose writer did not record its row count is dropped too
     file = next(iter(lake.load_table(("tpch", "lineitem")).scan().plan_files())).file
@@ -4257,7 +4253,7 @@ def test_truncate_catalog_table_without_record_count(
     assert len(table_rows(lake, "tpch", "legacy")) == 2 * (1 + with_counted_file)
     # without reading or writing a data file
     forbid_sink(monkeypatch)
-    monkeypatch.setattr(peregrine.io.iceberg.functions, "_scan_iceberg_files", None)
+    monkeypatch.setattr(pereg.io.iceberg.functions, "_scan_iceberg_files", None)
     lake_ctx(lake).execute("TRUNCATE TABLE legacy")
     assert table_rows(lake, "tpch", "legacy") == []
     snapshots = lake.load_table(("tpch", "legacy")).metadata.snapshots
@@ -5015,7 +5011,7 @@ def test_update_catalog_table_files(
         return False
 
     monkeypatch.setattr(
-        "peregrine.io.iceberg._dataset.use_plugin_planner", use_plugin_planner
+        "pereg.io.iceberg._dataset.use_plugin_planner", use_plugin_planner
     )
 
     def snapshots() -> Any:
@@ -5327,7 +5323,7 @@ def test_update_catalog_table_refused_on_retry(
     from pyiceberg.exceptions import ValidationException
     from pyiceberg.types import LongType
 
-    import peregrine.io.iceberg._sink as sink
+    import pereg.io.iceberg._sink as sink
 
     lake = RacingCatalog(
         "lake", uri=f"sqlite:///{tmp_path / 'c.db'}", warehouse=f"file://{tmp_path}"
@@ -5552,7 +5548,7 @@ def test_update_catalog_table_replaced_file_changed(
 
 @pytest.mark.write_disk
 def test_update_catalog_table_isolation_attribute(lake: CountingCatalog) -> None:
-    from peregrine.io.iceberg._sink import _set_isolation_operation
+    from pereg.io.iceberg._sink import _set_isolation_operation
 
     # a PyIceberg without the private attribute: refuse, rather than validate wrongly
     with pytest.raises(NotImplementedError, match="isolation level"):
@@ -6205,7 +6201,7 @@ def test_merge_catalog_table_round_two(lake: CountingCatalog) -> None:
 def test_merge_catalog_table_key_filter_kinds(lake: CountingCatalog) -> None:
     from pyiceberg.expressions import AlwaysTrue
 
-    from peregrine.sql.context import _merge_key_filter
+    from pereg.sql.context import _merge_key_filter
 
     table = lake.load_table(("tpch", "lineitem"))
     # keys without an exact order or range leave the filter as is, past the IN limit
@@ -6241,7 +6237,7 @@ def test_merge_registered_frame_refused(lake: CountingCatalog) -> None:
 def test_merge_catalog_table_key_filter(lake: CountingCatalog) -> None:
     from pyiceberg.expressions import AlwaysFalse, AlwaysTrue, And, In
 
-    from peregrine.sql.context import _merge_key_filter
+    from pereg.sql.context import _merge_key_filter
 
     table = lake.load_table(("tpch", "lineitem"))
     target = pl.Schema({"k": pl.Int64, "v": pl.String})
@@ -7428,7 +7424,7 @@ def test_catalog_time_travel_metadata_files(
 ) -> None:
     import gzip
 
-    from peregrine.io.iceberg._time_travel import _read_metadata
+    from pereg.io.iceberg._time_travel import _read_metadata
 
     ctx, _ = history
     table = lake.load_table(("tpch", "hist"))
@@ -7723,7 +7719,7 @@ def test_call_rewrite_manifests_refused(
 def test_call_rewrite_manifests_double_partitions_30832(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import peregrine.io.iceberg._maintenance as maintenance
+    import pereg.io.iceberg._maintenance as maintenance
 
     # as PyIceberg 0.12.0's Cython decoder, which reads doubles as 32-bit floats
     monkeypatch.setattr(maintenance, "_pyiceberg_rounds_doubles", lambda: True)
@@ -7778,7 +7774,7 @@ def test_call_rewrite_manifests_entries_kept(
 def test_call_rewrite_manifests_concurrent_rewrite(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg._maintenance import rewrite_manifests
+    from pereg.io.iceberg._maintenance import rewrite_manifests
 
     ctx = lake_ctx(lake)
     ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
@@ -7805,7 +7801,7 @@ def test_call_rewrite_manifests_double_partitions_on_retry_30832(
     from pyiceberg.exceptions import ValidationException
     from pyiceberg.types import DoubleType
 
-    import peregrine.io.iceberg._maintenance as maintenance
+    import pereg.io.iceberg._maintenance as maintenance
 
     monkeypatch.setattr(maintenance, "_pyiceberg_rounds_doubles", lambda: True)
     ctx = lake_ctx(lake)
@@ -7870,7 +7866,7 @@ def test_call_rewrite_manifests_no_live_entries(lake: CountingCatalog) -> None:
 def test_call_rewrite_manifests_retry_fails(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import peregrine.io.iceberg._maintenance as maintenance
+    import pereg.io.iceberg._maintenance as maintenance
 
     ctx = lake_ctx(lake)
     ctx.execute("INSERT INTO lineitem VALUES (3, 'c')")
@@ -8315,7 +8311,7 @@ def test_call_rewrite_data_files_refused(
 ) -> None:
     from pyiceberg.table import Table
 
-    import peregrine.io.iceberg._maintenance as maintenance
+    import pereg.io.iceberg._maintenance as maintenance
     from tests.unit.io.test_iceberg import _add_position_deletes
 
     ctx = lake_ctx(lake)
@@ -8369,7 +8365,7 @@ def test_call_rewrite_data_files_refused(
 def test_call_rewrite_data_files_write_fails(
     lake: CountingCatalog, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import peregrine.io.iceberg._maintenance as maintenance
+    import pereg.io.iceberg._maintenance as maintenance
 
     ctx = lake_ctx(lake)
     # files next to other writers': removed by path
@@ -8806,7 +8802,7 @@ def test_call_add_files_arguments(
 def test_call_add_files_duplicates(
     lake: CountingCatalog, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg._add_files import add_files
+    from pereg.io.iceberg._add_files import add_files
 
     ctx = lake_ctx(lake)
     folder = tmp_path / "landing"
@@ -8869,7 +8865,7 @@ def test_call_add_files_concurrent_change(
     from pyiceberg.exceptions import ValidationException
     from pyiceberg.types import LongType
 
-    from peregrine.io.iceberg._add_files import add_files
+    from pereg.io.iceberg._add_files import add_files
 
     write_files(
         tmp_path / "landing", {"a.parquet": pl.DataFrame({"k": [7], "v": ["g"]})}

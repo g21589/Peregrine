@@ -5,16 +5,16 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     StructFieldNotFoundError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
 
 
 def test_list_eval_dtype_inference() -> None:
@@ -957,7 +957,7 @@ def test_list_eval_columns_optimizations(engine: EngineType) -> None:
 
 
 def test_list_eval_columns_io_plugin_predicate() -> None:
-    from peregrine.io.plugins import register_io_source
+    from pereg.io.plugins import register_io_source
 
     df = pl.DataFrame({"l": [[1], [2]], "x": [1, 2]})
 

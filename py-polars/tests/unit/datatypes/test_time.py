@@ -2,7 +2,7 @@ from datetime import time
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 
 def test_time_to_string_cast() -> None:

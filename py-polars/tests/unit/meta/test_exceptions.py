@@ -1,6 +1,6 @@
 import pytest
 
-from peregrine.exceptions import (
+from pereg.exceptions import (
     CategoricalRemappingWarning,
     ComputeError,
     CustomUFuncWarning,

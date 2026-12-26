@@ -4,8 +4,8 @@
 import hypothesis.strategies as st
 from hypothesis import example, given
 
-import peregrine as pl
-from peregrine.testing.parametric import column, dataframes
+import pereg as pl
+from pereg.testing.parametric import column, dataframes
 
 
 @given(

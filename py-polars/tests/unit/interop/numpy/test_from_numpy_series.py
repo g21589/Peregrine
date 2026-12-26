@@ -7,10 +7,10 @@ import numpy as np
 import pytest
 from numpy.testing import assert_array_equal
 
-import peregrine as pl
+import pereg as pl
 
 if TYPE_CHECKING:
-    from peregrine._typing import TimeUnit
+    from pereg._typing import TimeUnit
 
 
 @pytest.mark.parametrize("time_unit", ["ms", "us", "ns"])

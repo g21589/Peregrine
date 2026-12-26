@@ -6,16 +6,16 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from sqlalchemy.orm import Session
 
-import peregrine as pl
-from peregrine._utils.various import parse_version
-from peregrine.io.database._utils import _open_adbc_connection
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg._utils.various import parse_version
+from pereg.io.database._utils import _open_adbc_connection
+from pereg.testing import assert_frame_equal
 from tests.unit.io.database.conftest import close_connections, create_sqlite_engine
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from peregrine._typing import DbWriteEngine
+    from pereg._typing import DbWriteEngine
 
 
 def _read_via_uri(query: str, uri: str) -> pl.DataFrame:
@@ -339,7 +339,7 @@ class TestWriteDatabase:
             return
         # ignore ADBC drivers installed on this machine (e.g. with `dbc`)
         monkeypatch.setattr(
-            "peregrine.io.database._utils._find_installed_adbc_driver", lambda _: None
+            "pereg.io.database._utils._find_installed_adbc_driver", lambda _: None
         )
         df = pl.DataFrame({"colx": [1, 2, 3]})
         with pytest.raises(
@@ -481,10 +481,10 @@ def test_write_database_adbc_uri_with_manifest_driver(
         raise ModuleNotFoundError(msg)
 
     monkeypatch.setattr(
-        "peregrine.io.database._utils._import_optional_adbc_driver", no_package
+        "pereg.io.database._utils._import_optional_adbc_driver", no_package
     )
     monkeypatch.setattr(
-        "peregrine.io.database._utils._find_installed_adbc_driver",
+        "pereg.io.database._utils._find_installed_adbc_driver",
         lambda _: (adbc_driver_sqlite._driver_path(), None),
     )
     uri = f"sqlite:///{tmp_path / 'test.db'}"

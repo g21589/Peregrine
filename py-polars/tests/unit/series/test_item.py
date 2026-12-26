@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 
 def test_series_item() -> None:

@@ -17,9 +17,9 @@ import pytest
 from deltalake import DeltaTable
 from pyroaring import BitMap  # type: ignore[import-not-found]
 
-import peregrine as pl
-from peregrine.io.delta._dataset import _extract_delta_deletion_vectors
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.io.delta._dataset import _extract_delta_deletion_vectors
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from tests.conftest import PlMonkeyPatch

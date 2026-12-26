@@ -7,15 +7,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, InvalidOperationError, SQLSyntaxError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, InvalidOperationError, SQLSyntaxError
+from pereg.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:
     from typing import Literal
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
 
 
 @pytest.fixture

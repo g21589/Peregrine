@@ -12,16 +12,16 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
     SchemaError,
     ShapeError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
-from peregrine.testing.parametric import dataframes
+from pereg.testing import assert_frame_equal, assert_series_equal
+from pereg.testing.parametric import dataframes
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
 
-    from peregrine._typing import (
+    from pereg._typing import (
         ApproxQuantileMethod,
         EngineType,
         PolarsDataType,

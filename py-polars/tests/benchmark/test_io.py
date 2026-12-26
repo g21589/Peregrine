@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 pytestmark = pytest.mark.benchmark()
 

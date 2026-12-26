@@ -3,10 +3,10 @@ from typing import IO
 
 import pytest
 
-import peregrine as pl
-from peregrine._typing import ConcatMethod
-from peregrine.exceptions import ShapeError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg._typing import ConcatMethod
+from pereg.exceptions import ShapeError
+from pereg.testing import assert_frame_equal
 from tests.conftest import PlMonkeyPatch
 
 

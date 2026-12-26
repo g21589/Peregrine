@@ -6,13 +6,13 @@ import numpy as np
 import pytest
 from numpy.testing import assert_array_equal
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
-    from peregrine._typing import PolarsDataType, PolarsTemporalType
+    from pereg._typing import PolarsDataType, PolarsTemporalType
 
 
 def test_from_numpy() -> None:

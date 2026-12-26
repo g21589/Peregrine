@@ -14,16 +14,16 @@ from typing import TYPE_CHECKING, Any
 import pyarrow.parquet as pq
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
-from peregrine.io._expand_paths import _expand_paths
-from peregrine.testing.asserts.frame import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ComputeError
+from pereg.io._expand_paths import _expand_paths
+from pereg.testing.asserts.frame import assert_frame_equal
 from tests.unit.io.conftest import format_file_uri, normalize_path_separator_pl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import SchemaDict
+    from pereg._typing import SchemaDict
     from tests.conftest import PlMonkeyPatch
 
 

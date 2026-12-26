@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 
 @pytest.mark.parametrize(("reverse", "output"), [(False, [1, 2, 2]), (True, [2, 1, 0])])

@@ -23,12 +23,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-import peregrine._plr as plr
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+import pereg._plr as plr
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 pytest.importorskip("polars_iceberg")
@@ -47,7 +47,7 @@ from tests.unit.io.test_iceberg import (
 pytestmark = pytest.mark.write_disk
 
 # Pip requirements as they appear in error messages.
-POLARS = f"peregrine-df=={importlib.metadata.version('peregrine-df')}"
+POLARS = f"pereg=={importlib.metadata.version('pereg')}"
 PLUGIN = f"polars_iceberg=={importlib.metadata.version('polars_iceberg')}"
 
 ID_V1 = "polars.io_plugin.iceberg.v1"
@@ -618,7 +618,7 @@ def test_iceberg_plugin_verbose_filter_log_is_redacted(
 def test_iceberg_referenced_data_file() -> None:
     from types import SimpleNamespace
 
-    from peregrine.io.iceberg._dataset import (
+    from pereg.io.iceberg._dataset import (
         _DELETE_FILE_PATH_FIELD_ID,
         _referenced_data_file,
     )
@@ -657,7 +657,7 @@ def test_iceberg_unsupported_puffin_footer(
     # The PyIceberg planner falls back to the PyIceberg reader on these.
     from types import SimpleNamespace
 
-    from peregrine.io.iceberg._dataset import _read_puffin_deletion_vector_counts
+    from pereg.io.iceberg._dataset import _read_puffin_deletion_vector_counts
 
     footer = json.dumps(
         {"blobs": [{"type": "deletion-vector-v1", "properties": properties}]}
@@ -1242,7 +1242,7 @@ _CACHE_STATS = re.compile(
 
 @pytest.fixture
 def _fresh_metadata_file_cache() -> Any:
-    from peregrine.io.iceberg._cache import reset_metadata_file_cache
+    from pereg.io.iceberg._cache import reset_metadata_file_cache
 
     reset_metadata_file_cache()
     yield
@@ -1264,7 +1264,7 @@ def _scan_cache_stats(
 def test_iceberg_plugin_metadata_file_cache(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    from peregrine.io.iceberg._cache import get_metadata_file_cache
+    from pereg.io.iceberg._cache import get_metadata_file_cache
 
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
 
@@ -1297,7 +1297,7 @@ def test_iceberg_plugin_metadata_file_cache(
     assert stats[:2] == (3, 3)
 
     # Dropped with the PyIceberg planner's cache.
-    from peregrine.io.iceberg._cache import reset_metadata_file_cache
+    from pereg.io.iceberg._cache import reset_metadata_file_cache
 
     reset_metadata_file_cache()
     stats = _scan_cache_stats(
@@ -1361,7 +1361,7 @@ def test_iceberg_plugin_metadata_file_cache_incremental(
 def test_iceberg_plugin_metadata_file_cache_disabled(
     table: Any, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    from peregrine.io.iceberg._cache import reset_metadata_file_cache
+    from pereg.io.iceberg._cache import reset_metadata_file_cache
 
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
     plmonkeypatch.setenv("POLARS_ICEBERG_METADATA_FILE_CACHE_MB", "0")
@@ -1404,7 +1404,7 @@ def test_iceberg_plugin_metadata_file_cache_scoped_to_storage_options(
 def test_iceberg_plugin_storage_scope() -> None:
     from pyiceberg.io.pyarrow import PyArrowFileIO
 
-    from peregrine.io.iceberg._cache import plugin_storage_scope
+    from pereg.io.iceberg._cache import plugin_storage_scope
 
     io = PyArrowFileIO({"s3.region": "us-east-1"})
     scope = plugin_storage_scope(io, None)
@@ -1430,7 +1430,7 @@ def test_iceberg_plugin_storage_scope_credential_sources(
 ) -> None:
     from pyiceberg.io.pyarrow import PyArrowFileIO
 
-    from peregrine.io.iceberg._cache import plugin_storage_scope
+    from pereg.io.iceberg._cache import plugin_storage_scope
 
     io = PyArrowFileIO({"s3.region": "us-east-1"})
     scope = plugin_storage_scope(io, None)
@@ -1571,7 +1571,7 @@ def test_iceberg_plugin_renews_vended_credentials(
     # A scan by catalog name carries only the name.
     import pickle
 
-    from peregrine.io.iceberg import _catalog_resolver
+    from pereg.io.iceberg import _catalog_resolver
 
     plmonkeypatch.setattr(catalog, "load_table", lambda identifier: tbl)
     plmonkeypatch.setattr(
@@ -1585,7 +1585,7 @@ def test_iceberg_plugin_renews_vended_credentials(
 
 
 def test_iceberg_plugin_catalog_storage_options_by_scheme() -> None:
-    from peregrine.io.iceberg._plugin import _catalog_storage_options
+    from pereg.io.iceberg._plugin import _catalog_storage_options
 
     properties = {
         "client.access-key-id": "client-key",
@@ -1636,7 +1636,7 @@ def test_iceberg_plugin_catalog_storage_options_by_scheme() -> None:
     ],
 )
 def test_iceberg_plugin_is_credential_key(key: str, is_credential: bool) -> None:
-    from peregrine.io.iceberg._plugin import _is_credential_key
+    from pereg.io.iceberg._plugin import _is_credential_key
 
     assert _is_credential_key(key) == is_credential
 
@@ -1655,7 +1655,7 @@ def test_iceberg_plugin_is_credential_key(key: str, is_credential: bool) -> None
 def test_iceberg_plugin_unsupported_io_properties(
     properties: dict[str, str], location: str
 ) -> None:
-    from peregrine.io.iceberg._plugin import _catalog_storage_options
+    from pereg.io.iceberg._plugin import _catalog_storage_options
 
     with pytest.raises(NotImplementedError, match="unsupported"):
         _catalog_storage_options(properties, location)

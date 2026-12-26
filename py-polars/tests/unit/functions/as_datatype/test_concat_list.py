@@ -4,9 +4,9 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, ShapeError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, ShapeError
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 
 def test_list_concat() -> None:

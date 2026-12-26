@@ -7,15 +7,15 @@ from typing import TYPE_CHECKING
 import pytest
 from hypothesis import example, given
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
-from peregrine.testing import assert_frame_equal
-from peregrine.testing.parametric import dataframes
+import pereg as pl
+from pereg.exceptions import ComputeError
+from pereg.testing import assert_frame_equal
+from pereg.testing.parametric import dataframes
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from peregrine._typing import SerializationFormat
+    from pereg._typing import SerializationFormat
     from tests.conftest import PlMonkeyPatch
 
 
@@ -135,7 +135,7 @@ def test_lf_serde_scan_bytes() -> None:
     assert_frame_equal(result.collect(), expected)
 
 
-@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PolarsInefficientMapWarning")
+@pytest.mark.filterwarnings("ignore::pereg.exceptions.PolarsInefficientMapWarning")
 def test_lf_serde_version_specific_lambda() -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]}).select(
         pl.col("a").map_elements(lambda x: x + 1, return_dtype=pl.Int64)
@@ -152,7 +152,7 @@ def custom_function(x: pl.Series) -> pl.Series:
 
 
 @pytest.mark.may_fail_cloud  # reason: cloud does not have access to this scope
-@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PolarsInefficientMapWarning")
+@pytest.mark.filterwarnings("ignore::pereg.exceptions.PolarsInefficientMapWarning")
 def test_lf_serde_version_specific_named_function() -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]}).select(
         pl.col("a").map_batches(custom_function, return_dtype=pl.Int64)
@@ -164,7 +164,7 @@ def test_lf_serde_version_specific_named_function() -> None:
     assert_frame_equal(result, expected)
 
 
-@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PolarsInefficientMapWarning")
+@pytest.mark.filterwarnings("ignore::pereg.exceptions.PolarsInefficientMapWarning")
 def test_lf_serde_map_batches_on_lazyframe() -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]}).map_batches(lambda x: x + 1)
     ser = lf.serialize()

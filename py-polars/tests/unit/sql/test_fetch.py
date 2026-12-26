@@ -4,8 +4,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import SQLInterfaceError, SQLSyntaxError
+import pereg as pl
+from pereg.exceptions import SQLInterfaceError, SQLSyntaxError
 from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:

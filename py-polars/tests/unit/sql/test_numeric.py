@@ -7,18 +7,18 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ComputeError,
     SchemaError,
     SQLInterfaceError,
     SQLSyntaxError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:
-    from peregrine._typing import EngineType, PolarsDataType
+    from pereg._typing import EngineType, PolarsDataType
 
 
 def test_div() -> None:

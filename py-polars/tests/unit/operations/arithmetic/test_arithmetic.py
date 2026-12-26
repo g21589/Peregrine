@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine import (
+import pereg as pl
+from pereg import (
     Date,
     Float64,
     Int8,
@@ -28,18 +28,14 @@ from peregrine import (
     UInt64,
     UInt128,
 )
-from peregrine.exceptions import ColumnNotFoundError, InvalidOperationError
-from peregrine.testing import (
-    assert_frame_equal,
-    assert_schema_equal,
-    assert_series_equal,
-)
+from pereg.exceptions import ColumnNotFoundError, InvalidOperationError
+from pereg.testing import assert_frame_equal, assert_schema_equal, assert_series_equal
 from tests.unit.conftest import INTEGER_DTYPES, NUMERIC_DTYPES, UNSIGNED_INTEGER_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import EngineType, PolarsDataType, PolarsIntegerType
+    from pereg._typing import EngineType, PolarsDataType, PolarsIntegerType
 
 
 @pytest.mark.parametrize(

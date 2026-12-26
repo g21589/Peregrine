@@ -10,16 +10,16 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine._plr import InvalidOperationError
-from peregrine.exceptions import (
+import pereg as pl
+from pereg._plr import InvalidOperationError
+from pereg.exceptions import (
     ArgumentRemovedError,
     AttributeRemovedError,
     ChronoFormatWarning,
     ComputeError,
 )
-from peregrine.expr.string import _validate_format_argument
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.expr.string import _validate_format_argument
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import (
     DATETIME_DTYPES,
     DURATION_DTYPES,
@@ -32,7 +32,7 @@ from tests.unit.conftest import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 def assert_expression_repr_matches(expression: pl.Expr, match: str) -> None:
@@ -1208,7 +1208,7 @@ def test_expr_removed_classmethods(name: str, msg: str) -> None:
 @pytest.mark.parametrize(
     ("name", "msg"),
     [
-        ("register_plugin", "use `peregrine.plugins.register_plugin_function` instead"),
+        ("register_plugin", "use `pereg.plugins.register_plugin_function` instead"),
         ("shrink_dtype", "use `Series.shrink_dtype` instead"),
         ("where", "use `filter` instead"),
         ("agg_groups", "use `df.with_row_index().group_by(...).agg(pl.col('index'))`"),

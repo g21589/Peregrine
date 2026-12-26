@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.exceptions import (
+import pereg as pl
+import pereg.selectors as cs
+from pereg.exceptions import (
     SQLInterfaceError,
     SQLSyntaxError,
     StructFieldNotFoundError,
 )
-from peregrine.testing import assert_frame_equal
+from pereg.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 

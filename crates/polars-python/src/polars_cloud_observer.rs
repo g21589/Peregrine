@@ -149,7 +149,7 @@ pub fn set_query_monitoring(
     }
 
     let package_name: String = py
-        .import("peregrine._dependencies")?
+        .import("pereg._dependencies")?
         .getattr("polars_cloud")?
         .getattr("__name__")?
         .extract()?;

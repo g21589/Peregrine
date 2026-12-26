@@ -6,14 +6,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import InvalidOperationError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import InvalidOperationError
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from datetime import timezone
 
-    from peregrine._typing import FillNullStrategy, PolarsIntegerType
+    from pereg._typing import FillNullStrategy, PolarsIntegerType
 
 
 @pytest.mark.parametrize(

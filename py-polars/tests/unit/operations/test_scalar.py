@@ -3,9 +3,9 @@ from typing import Any, Literal
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import SchemaError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import SchemaError
+from pereg.testing import assert_frame_equal
 
 
 @pytest.mark.may_fail_cloud

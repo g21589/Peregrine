@@ -5,12 +5,12 @@ from decimal import Decimal
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     InvalidOperationError,
     SchemaError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 
 def test_transpose_supertype() -> None:

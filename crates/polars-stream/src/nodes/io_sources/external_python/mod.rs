@@ -506,7 +506,7 @@ fn py_send_dfs_loop_fn(py: Python<'_>) -> &'static Py<PyAny> {
     static SEND_DFS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
     SEND_DFS.get_or_init(py, || {
-        py.import("peregrine.io.external_reader._external_reader")
+        py.import("pereg.io.external_reader._external_reader")
             .unwrap()
             .getattr("send_dfs")
             .unwrap()

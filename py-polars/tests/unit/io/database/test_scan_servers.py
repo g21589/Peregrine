@@ -41,9 +41,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg.testing import assert_frame_equal
 from tests.unit.io.database._scan_corpus import (
     CORPUS_MODES,
     FULL,
@@ -62,7 +62,7 @@ from tests.unit.io.database._scan_corpus import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 pytest.importorskip("polars_database")
 pytest.importorskip("sqlglot")
@@ -4123,7 +4123,7 @@ def test_stopped_early_exits_cleanly(server: str, driver: str, stop: str) -> Non
         "collect_batches": "for df in lf.collect_batches():\n    break",
     }[stop]
     code = (
-        "import peregrine as pl\n"
+        "import pereg as pl\n"
         f"lf = pl.scan_database({_EARLY_STOP_SOURCES[server]!r}, {uri!r}, "
         f"driver={driver!r}, batch_size=1000)\n"
     ) + read
@@ -4536,7 +4536,7 @@ def test_oracle_numbers_without_arrow_are_exact(
 ) -> None:
     # oracledb < 3.4 has no Arrow fetch: NUMBER(p, s) came as floats, 1234567890123456
     # 789012345678.12 read as ...778777195970.56
-    from peregrine.io.database._cursor_proxies import OracleCursorProxy
+    from pereg.io.database._cursor_proxies import OracleCursorProxy
 
     monkeypatch.setattr(
         OracleCursorProxy, "supports_arrow", classmethod(lambda cls, conn: False)
@@ -5558,7 +5558,7 @@ def test_psycopg_cancel_stops_later_server_fetch(
     psycopg = pytest.importorskip("psycopg")
     from polars_database._bridge import _Session
 
-    from peregrine.io.database._executor import ConnectionExecutor
+    from pereg.io.database._executor import ConnectionExecutor
 
     entered = threading.Event()
     original = ConnectionExecutor.to_polars
@@ -7209,7 +7209,7 @@ def test_trino_time_zone_values_in_arrays_and_maps_read_the_instants(
 
 _DUPLICATE_COLUMNS_CHILD = """
 import sys
-import peregrine as pl
+import pereg as pl
 try:
     pl.scan_database(sys.argv[1], sys.argv[2], driver=sys.argv[3]).collect()
 except Exception as e:

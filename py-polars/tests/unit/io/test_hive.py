@@ -12,19 +12,19 @@ from typing import TYPE_CHECKING, Any
 import pyarrow.parquet as pq
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ComputeError,
     InvalidOperationError,
     SchemaFieldNotFoundError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.io.conftest import format_file_uri
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 
@@ -1331,11 +1331,11 @@ def test_hive_parquet_prefiltered_20894_21327(
 import os
 os.environ["POLARS_MAX_THREADS"] = "{n_threads}"
 
-import peregrine as pl
+import pereg as pl
 import datetime
 import base64
 
-from peregrine.testing import assert_frame_equal
+from pereg.testing import assert_frame_equal
 
 assert pl.thread_pool_size() == {n_threads}
 

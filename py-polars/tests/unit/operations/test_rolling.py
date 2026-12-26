@@ -6,12 +6,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, InvalidOperationError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, InvalidOperationError
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import ClosedInterval, EngineType, PolarsIntegerType
+    from pereg._typing import ClosedInterval, EngineType, PolarsIntegerType
     from tests.conftest import PlMonkeyPatch
 
 

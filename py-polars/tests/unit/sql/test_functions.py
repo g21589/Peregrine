@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import SQLInterfaceError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import SQLInterfaceError
+from pereg.testing import assert_frame_equal
 
 
 @pytest.fixture

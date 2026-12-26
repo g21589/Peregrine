@@ -10,10 +10,10 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.exceptions import ArgumentRemovedError, InvalidOperationError
-from peregrine.testing import assert_series_equal, assert_series_not_equal
-from peregrine.testing.parametric import dtypes, series
+import pereg as pl
+from pereg.exceptions import ArgumentRemovedError, InvalidOperationError
+from pereg.testing import assert_series_equal, assert_series_not_equal
+from pereg.testing.parametric import dtypes, series
 
 nan = float("nan")
 pytest_plugins = ["pytester"]
@@ -773,8 +773,8 @@ def test_tracebackhide(testdir: pytest.Testdir) -> None:
     testdir.makefile(
         ".py",
         test_path="""\
-import peregrine as pl
-from peregrine.testing import assert_series_equal, assert_series_not_equal
+import pereg as pl
+from pereg.testing import assert_series_equal, assert_series_not_equal
 
 nan = float("nan")
 

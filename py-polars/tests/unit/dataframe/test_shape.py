@@ -1,6 +1,6 @@
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 
 @pytest.mark.may_fail_cloud

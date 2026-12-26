@@ -2,9 +2,9 @@ from types import MappingProxyType
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ColumnNotFoundError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import ColumnNotFoundError
+from pereg.testing import assert_frame_equal
 
 
 def test_lazy_rename() -> None:

@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 
 def test_pass_name_alias_18914() -> None:

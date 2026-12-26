@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 from numpy.testing import assert_array_equal
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg.exceptions import ComputeError
+from pereg.testing import assert_series_equal
 
 
 def test_ufunc() -> None:
