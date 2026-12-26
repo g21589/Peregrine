@@ -52,6 +52,19 @@ Polars needs more than 15 GB of RAM for two of them:
 
 They are written from scratch for this comparison, so these are no official TPC-H results.
 
+Everything that can follow a `group_by`, on small data with many special cases: nulls, NaN and
+infinities, equal values, empty and constant groups, sorted keys and values, and all data types:
+
+```sh
+.venv/bin/python -m acceptance group-by --candidate-python path/to/python --candidate-module peregrine
+```
+
+This runs about 7,000 cases for each source of the DataFrame, once with the default settings and
+once with the data divided into many small parts. Each result has to be identical to that of Polars,
+except that floats may be rounded differently if they come from sums. `acceptance/exact_statistics.py`
+computes 73 statistics of each group, 42 of them quantiles, a second time from their definitions, in
+exact arithmetic, so that an error of Polars itself would be noticed too.
+
 The Polars unit tests need its development requirements in both environments, from
 `py-polars/requirements-dev.txt` at the tag `py-2.2.0`. They also install
 `polars-runtime-64`, which Polars prefers over the default 32-bit runtime. Remove it, and

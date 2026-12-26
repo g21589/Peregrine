@@ -7,6 +7,7 @@ use std::sync::Arc;
 use polars_arrow::array::builder::ShareStrategy;
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
+use polars_core::series::IsSorted;
 use polars_core::series::builder::SeriesBuilder;
 use polars_core::utils::accumulate_dataframes_vertical;
 pub use polars_ooc::{CompressedFrame, release_unused_memory};
@@ -76,6 +77,7 @@ impl CompressedTableBuilder {
                 dtype: dtype.clone(),
                 blocks: blocks.into(),
                 chunk_lengths: None,
+                sorted: None,
             };
             (name.clone(), column)
         });
@@ -92,6 +94,7 @@ struct TableColumn {
     dtype: DataType,
     blocks: Arc<[CompressedFrame]>,
     chunk_lengths: Option<Arc<[usize]>>,
+    sorted: Option<IsSorted>,
 }
 
 /// Columns that are kept compressed, in blocks that can be read one at a time.
@@ -156,6 +159,16 @@ impl CompressedTable {
         self.columns.get_mut(name).unwrap().chunk_lengths = Some(lengths);
     }
 
+    /// The flag that the column has in Polars, if it is known. Those of the blocks do not tell
+    /// whether the whole column is sorted.
+    pub fn sorted_flag(&self, name: &str) -> Option<IsSorted> {
+        self.columns.get(name)?.sorted
+    }
+
+    pub fn set_sorted_flag(&mut self, name: &str, sorted: IsSorted) {
+        self.columns.get_mut(name).unwrap().sorted = Some(sorted);
+    }
+
     /// Adds the columns of a table with as many rows.
     pub fn extend(&mut self, other: CompressedTable) {
         assert_eq!(other.height, self.height);
@@ -191,7 +204,11 @@ impl CompressedTable {
             .map(|(name, column)| {
                 let mut columns = column.blocks[block].decompress().into_columns();
                 // The column can have been renamed since.
-                columns.pop().unwrap().with_name(name.clone())
+                let mut rows = columns.pop().unwrap().with_name(name.clone());
+                if let Some(sorted @ (IsSorted::Ascending | IsSorted::Descending)) = column.sorted {
+                    rows.set_sorted_flag(sorted);
+                }
+                rows
             })
             .collect();
         // SAFETY: all columns have the same blocks.
@@ -222,7 +239,14 @@ impl CompressedTable {
         if blocks.is_empty() {
             return DataFrame::new(0, DataFrame::empty_with_schema(schema).into_columns());
         }
-        accumulate_dataframes_vertical(blocks)
+        let mut df = accumulate_dataframes_vertical(blocks)?;
+        // SAFETY: the columns keep their names and lengths.
+        for column in unsafe { df.columns_mut_retain_schema() } {
+            if let Some(sorted) = self.sorted_flag(column.name()) {
+                column.set_sorted_flag(sorted);
+            }
+        }
+        Ok(df)
     }
 }
 

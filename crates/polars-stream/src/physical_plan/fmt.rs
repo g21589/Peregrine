@@ -623,6 +623,9 @@ fn visualize_plan_rec(
             };
             (label.to_string(), inputs.as_slice())
         },
+        PhysNodeKind::GroupByChoice { input, .. } => {
+            ("group-by-choice".to_string(), from_ref(input))
+        },
         PhysNodeKind::Multiplexer { input } => ("multiplexer".to_string(), from_ref(input)),
         PhysNodeKind::MultiScan {
             scan_sources,

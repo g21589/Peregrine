@@ -10,7 +10,7 @@ use std::any::Any;
 #[cfg(feature = "parquet")]
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(feature = "parquet")]
 use polars_arrow::array::Array;
@@ -74,6 +74,32 @@ pub(super) fn make_sorts_stable(top: Node, flags: OptFlags, ir: &mut Arena<IR>) 
     }
 }
 
+/// Tells the streaming engine which group-bys it has to aggregate as the in-memory engine does.
+pub(super) fn mark_in_memory_groups(top: Node, ir: &mut Arena<IR>, exprs: &Arena<AExpr>) {
+    let nodes: Vec<Node> = ir.iter(top).map(|(node, _)| node).collect();
+    for node in nodes {
+        let IR::GroupBy {
+            input,
+            keys,
+            aggs,
+            options,
+            ..
+        } = ir.get(node)
+        else {
+            continue;
+        };
+        if options.is_rolling() || options.is_dynamic() {
+            continue;
+        }
+        let Some(in_memory) = in_memory_aggregation(*input, keys, aggs, ir, exprs) else {
+            continue;
+        };
+        if let IR::GroupBy { options, .. } = ir.get_mut(node) {
+            Arc::make_mut(options).in_memory = Some(in_memory);
+        }
+    }
+}
+
 /// The engine and flags for an eager operation, or `None` if it reads no deferred DataFrame.
 pub(super) fn engine_for(ldf: &LazyFrame) -> PolarsResult<Option<(Engine, OptFlags)>> {
     if !ldf.opt_state.eager()
@@ -88,8 +114,13 @@ fn engine_for_eager(ldf: &LazyFrame) -> PolarsResult<(Engine, OptFlags)> {
     let plan = ldf.deferred_ir()?;
     let mut nodes = plan.lp_arena.iter(plan.lp_top);
     let can_stream = nodes.all(|(_, node)| can_stream(node, &plan));
+    let picks_rows = |node: &IR| {
+        let mut exprs = node.exprs();
+        exprs.any(|e| has_aexpr(e.node(), &plan.expr_arena, |ae| picked_by(ae).is_some()))
+    };
     let sees_input_order = !can_stream
-        || (plan.lp_arena.iter(plan.lp_top)).any(|(_, node)| !sorts_are_stable(node, &plan));
+        || (plan.lp_arena.iter(plan.lp_top))
+            .any(|(_, node)| !sorts_are_stable(node, &plan) || picks_rows(node));
     let engine = if can_stream {
         Engine::Streaming
     } else {
@@ -189,7 +220,7 @@ fn may_be_flagged_as_sorted(
             {
                 return table.may_be_flagged_as_sorted(name);
             }
-            let Ok(plan) = LazyFrame::from(derived.plan.clone()).deferred_ir() else {
+            let Some(plan) = derived.optimized_plan() else {
                 return true;
             };
             let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
@@ -219,6 +250,261 @@ fn may_be_flagged_as_sorted(
     leaves.peek().is_none()
         || !is_simple(expr.node(), &ir.get(input).schema(ir), exprs)
         || leaves.any(|name| may_be_flagged_as_sorted(input, name, None, ir, exprs, seen))
+}
+
+/// How the in-memory engine would flag a column, or `None` if that is not known.
+fn sorted_flag(
+    node: Node,
+    name: &PlSmallStr,
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+) -> Option<IsSorted> {
+    let in_input = |input: Node, name| sorted_flag(input, name, ir, exprs);
+    let new_column = |input: Node, new: &[ExprIR]| {
+        let new = new.iter().find(|e| e.output_name() == name)?;
+        match exprs.get(new.node()) {
+            AExpr::Column(name) => Some(in_input(input, name)),
+            _ => Some(None),
+        }
+    };
+    let known = match ir.get(node) {
+        IR::Filter { input, .. } | IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
+            in_input(*input, name)
+        },
+        IR::Select { input, expr, .. } => new_column(*input, expr).flatten(),
+        IR::HStack {
+            input, exprs: new, ..
+        } => new_column(*input, new).unwrap_or_else(|| in_input(*input, name)),
+        IR::Sort {
+            input,
+            by_column,
+            sort_options,
+            ..
+        } if matches!(exprs.get(by_column[0].node()), AExpr::Column(by) if by == name) => {
+            let schema = ir.get(*input).schema(ir);
+            Some(match schema.get(name)? {
+                dtype if dtype.is_categorical() || dtype.is_null() => IsSorted::Not,
+                _ if sort_options.descending[0] => IsSorted::Descending,
+                _ => IsSorted::Ascending,
+            })
+        },
+        IR::DataFrameScan { df, .. } => df.column(name).ok().map(|c| c.is_sorted_flag()),
+        IR::Scan { scan_type, .. } => match scan_type.as_ref() {
+            FileScanIR::Anonymous { options, function } => {
+                derived(options, function).and_then(|derived| derived.sorted_flag(name))
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    known.or_else(|| {
+        let seen = &mut Default::default();
+        (!may_be_flagged_as_sorted(node, name, None, ir, exprs, seen)).then_some(IsSorted::Not)
+    })
+}
+
+/// The values that decide which row an expression picks, and whether it picks the largest one. If
+/// several rows have that value, the order of the rows and the flag that the column is sorted
+/// decide.
+fn picked_by(ae: &AExpr) -> Option<(Node, bool)> {
+    use IRFunctionExpr as F;
+    let AExpr::Function {
+        input, function, ..
+    } = ae
+    else {
+        return None;
+    };
+    match function {
+        F::MinBy { .. } => Some((input[1].node(), false)),
+        F::MaxBy { .. } => Some((input[1].node(), true)),
+        F::ArgMin => Some((input[0].node(), false)),
+        F::ArgMax => Some((input[0].node(), true)),
+        _ => None,
+    }
+}
+
+/// Whether the in-memory engine picks other rows than the streaming engine if several have the same
+/// value, because it knows that the values are sorted. Returns `None` if it is not known whether it
+/// does.
+fn is_flagged(input: Node, values: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<bool> {
+    let flag = |name| Some(sorted_flag(input, name, ir, exprs)? != IsSorted::Not);
+    match exprs.get(values) {
+        AExpr::Column(name) => flag(name),
+        // Encoded rows are not flagged.
+        AExpr::Function {
+            function: IRFunctionExpr::RowEncode { .. },
+            ..
+        } => Some(false),
+        // Other expressions can set or keep the flag.
+        _ => {
+            for name in aexpr_to_leaf_names_iter(values, exprs) {
+                flag(name)?;
+            }
+            Some(true)
+        },
+    }
+}
+
+/// Whether the engines have different algorithms for this estimate.
+fn is_estimate(ae: &AExpr) -> bool {
+    match ae {
+        #[cfg(feature = "approx_unique")]
+        AExpr::Function {
+            function: IRFunctionExpr::ApproxNUnique,
+            ..
+        } => true,
+        #[cfg(feature = "approx_quantile")]
+        AExpr::Function {
+            function: IRFunctionExpr::ApproxQuantileSketch { .. },
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+/// Whether the streaming engine computes this from other intermediate results, which are too large
+/// for the dtype in other cases.
+fn overflows_otherwise(ae: &AExpr, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
+    match ae {
+        #[cfg(feature = "log")]
+        AExpr::Function {
+            input,
+            function: IRFunctionExpr::Entropy {
+                normalize: true, ..
+            },
+            ..
+        } => (input[0].dtype(schema, exprs)).map_or(true, |dtype| {
+            dtype.is_float() && *dtype != DataType::Float64
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the engines can give different results for a group, apart from rounding errors.
+fn aggregates_groups_otherwise(ae: &AExpr, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
+    match ae {
+        // Groups of nulls.
+        #[cfg(feature = "bitwise")]
+        AExpr::Function {
+            input,
+            function:
+                IRFunctionExpr::Bitwise(
+                    IRBitwiseFunction::And | IRBitwiseFunction::Or | IRBitwiseFunction::Xor,
+                ),
+            ..
+        } => (input[0].dtype(schema, exprs)).map_or(true, |dtype| dtype.is_bool()),
+        // Infinite and constant values.
+        #[cfg(feature = "cov")]
+        AExpr::Function {
+            function: IRFunctionExpr::Correlation { .. },
+            ..
+        } => true,
+        _ => is_estimate(ae) || overflows_otherwise(ae, schema, exprs),
+    }
+}
+
+/// Tells the streaming engine how the in-memory engine aggregates the groups. Returns `None` if that
+/// depends on something that is not known.
+fn in_memory_aggregation(
+    input: Node,
+    keys: &[ExprIR],
+    aggs: &[ExprIR],
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+) -> Option<InMemoryAggregation> {
+    let schema = ir.get(input).schema(ir);
+    let (mut is_required, mut picks_rows) = (false, false);
+    for (_, ae) in aggs.iter().flat_map(|agg| exprs.iter(agg.node())) {
+        is_required |= aggregates_groups_otherwise(ae, &schema, exprs);
+        let Some((by, is_max)) = picked_by(ae) else {
+            continue;
+        };
+        picks_rows = true;
+        is_required |= is_flagged(input, by, ir, exprs)?;
+        // The rows of sorted groups are next to each other, and then other code looks for the
+        // largest value.
+        let ctx = ToFieldContext::new(exprs, &schema);
+        let dtype = exprs.get(by).to_dtype(&ctx).ok()?.to_physical();
+        if let ([key], true) = (
+            keys,
+            is_max && !dtype.is_primitive_numeric() && !dtype.is_bool(),
+        ) {
+            for name in aexpr_to_leaf_names_iter(key.node(), exprs) {
+                let is_sorted = sorted_flag(input, name, ir, exprs)? != IsSorted::Not;
+                if is_sorted && !matches!(exprs.get(key.node()), AExpr::Column(_)) {
+                    return None;
+                }
+                is_required |= is_sorted;
+            }
+        }
+    }
+    // For other aggregations the flags do not matter, and the optimizer removes the sorts that they
+    // come from.
+    let flagged: &[&[ExprIR]] = if picks_rows { &[keys, aggs] } else { &[] };
+    let names: PlHashSet<&PlSmallStr> = (flagged.iter().copied().flatten())
+        .flat_map(|e| aexpr_to_leaf_names_iter(e.node(), exprs))
+        .collect();
+    let sorted = names
+        .into_iter()
+        .filter_map(|name| match sorted_flag(input, name, ir, exprs)? {
+            IsSorted::Ascending => Some((name.clone(), false)),
+            IsSorted::Descending => Some((name.clone(), true)),
+            IsSorted::Not => None,
+        })
+        .collect();
+    Some(InMemoryAggregation {
+        is_required,
+        max_rows: max_height(input, ir, exprs),
+        sorted,
+    })
+}
+
+/// The largest number of rows that a plan can have, if it is known.
+fn max_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<usize> {
+    if let Some(Some(height)) = deferred_height(node, ir, exprs) {
+        return Some(height);
+    }
+    match ir.get(node) {
+        IR::Filter { input, .. }
+        | IR::Slice { input, .. }
+        | IR::HStack { input, .. }
+        | IR::SimpleProjection { input, .. }
+        | IR::Sort { input, .. }
+        | IR::Distinct { input, .. } => max_height(*input, ir, exprs),
+        IR::GroupBy { input, options, .. } if !options.is_dynamic() => {
+            max_height(*input, ir, exprs)
+        },
+        IR::Union { inputs, .. } => inputs.iter().map(|i| max_height(*i, ir, exprs)).sum(),
+        IR::Scan {
+            sources, scan_type, ..
+        } => match scan_type.as_ref() {
+            FileScanIR::Anonymous { options, function } => {
+                let derived = derived(options, function)?;
+                let plan = (!derived.is_table).then(|| derived.optimized_plan())??;
+                max_height(plan.lp_top, &plan.lp_arena, &plan.expr_arena)
+            },
+            _ if sources.is_pinned() => Some(chunks_of_files(sources, scan_type)?.iter().sum()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the engines give the same result for the aggregations in the expressions of a node that
+/// is not a group-by, apart from rounding errors.
+fn aggregates_the_same(node: &IR, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool {
+    let Some(input) = node.inputs().next() else {
+        return true;
+    };
+    let schema = ir.get(input).schema(ir);
+    let nodes = || node.exprs().flat_map(|e| exprs.iter(e.node()));
+    let has_groups = nodes().any(|(_, ae)| matches!(ae, AExpr::Over { .. }));
+    nodes().all(|(_, ae)| {
+        !is_estimate(ae)
+            && !overflows_otherwise(ae, &schema, exprs)
+            && !(has_groups && aggregates_groups_otherwise(ae, &schema, exprs))
+            && picked_by(ae).is_none_or(|(by, _)| is_flagged(input, by, ir, exprs) == Some(false))
+    })
 }
 
 /// Whether it is known that all sorts of this node keep rows with equal keys in their order.
@@ -1724,6 +2010,22 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
     if nodes.filter(|(_, ae)| has_unordered_values(ae)).count() > 1 {
         return false;
     }
+    let ir = &plan.lp_arena;
+    let is_same = match node {
+        IR::GroupBy {
+            input,
+            keys,
+            aggs,
+            options,
+            ..
+        } if !options.is_rolling() && !options.is_dynamic() => {
+            in_memory_aggregation(*input, keys, aggs, ir, exprs).is_some()
+        },
+        _ => aggregates_the_same(node, ir, exprs),
+    };
+    if !is_same {
+        return false;
+    }
     // The streaming engine broadcasts columns of one row, which is an error in the in-memory engine
     // unless they are scalars.
     let is_broadcast_the_same = |e: &ExprIR| {
@@ -2612,6 +2914,11 @@ fn is_simple_function(
 /// together.
 struct DerivedFrame {
     plan: DslPlan,
+    /// See [`DerivedFrame::optimized_plan`].
+    optimized: OnceLock<Option<IRPlan>>,
+    /// Whether all columns were there from the start, so that `plan` does not tell where they come
+    /// from.
+    is_table: bool,
     schema: SchemaRef,
     contents: Mutex<DerivedColumns>,
 }
@@ -2656,7 +2963,8 @@ fn scan_table(table: CompressedTable) -> PolarsResult<LazyFrame> {
     };
     // All columns are there, so that the plan never runs. It could hold large buffers.
     let plan = DataFrame::empty_with_schema(&schema).lazy().logical_plan;
-    let derived = DerivedFrame::new(plan, schema.clone(), contents);
+    let mut derived = DerivedFrame::new(plan, schema.clone(), contents);
+    derived.is_table = true;
     scan_derived(Arc::new(derived), schema)
 }
 
@@ -2705,7 +3013,11 @@ impl Collected {
                 for start in (0..df.height().max(1)).step_by(CompressedTable::BLOCK_ROWS) {
                     builder.push(df.slice((start, CompressedTable::BLOCK_ROWS)));
                 }
-                builder.finish()
+                let mut table = builder.finish();
+                for column in df.columns() {
+                    table.set_sorted_flag(column.name(), column.is_sorted_flag());
+                }
+                table
             },
             Self::Compressed(table) => table,
         }
@@ -2731,7 +3043,14 @@ fn collect_stored(
     can_stream: bool,
     min_compressed_bytes: usize,
 ) -> PolarsResult<Collected> {
-    let chunks = ldf.chunks()?;
+    let plan = ldf.deferred_ir()?;
+    let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+    let chunks = chunks(plan.lp_top, ir, exprs);
+    let sorted: Vec<(PlSmallStr, IsSorted)> = schema
+        .iter_names()
+        .filter_map(|name| Some((name.clone(), sorted_flag(plan.lp_top, name, ir, exprs)?)))
+        .collect();
+    drop(plan);
     match run_and_store(ldf, schema, can_stream, min_compressed_bytes)? {
         Collected::Compressed(mut table) => {
             // The next operation adds to the memory that is in use now.
@@ -2741,9 +3060,24 @@ fn collect_stored(
                     table.set_chunk_lengths(&name, lengths);
                 }
             }
+            for (name, sorted) in sorted {
+                if table.contains(&name) {
+                    table.set_sorted_flag(&name, sorted);
+                }
+            }
             Ok(Collected::Compressed(table))
         },
-        Collected::Plain(df) => Ok(Collected::Plain(match_all_chunks(df, &chunks)?)),
+        Collected::Plain(df) => {
+            let mut df = match_all_chunks(df, &chunks)?;
+            for (name, sorted) in sorted {
+                if let Some(i) = df.get_column_index(&name) {
+                    // SAFETY: the column keeps its name and length.
+                    let columns = unsafe { df.columns_mut_retain_schema() };
+                    columns[i].set_sorted_flag(sorted);
+                }
+            }
+            Ok(Collected::Plain(df))
+        },
     }
 }
 
@@ -2877,9 +3211,29 @@ impl DerivedFrame {
     fn new(plan: DslPlan, schema: SchemaRef, contents: DerivedColumns) -> Self {
         Self {
             plan,
+            optimized: OnceLock::new(),
+            is_table: false,
             schema,
             contents: Mutex::new(contents),
         }
+    }
+
+    /// The plan, to look up where its columns come from.
+    fn optimized_plan(&self) -> Option<&IRPlan> {
+        let optimize = || LazyFrame::from(self.plan.clone()).deferred_ir().ok();
+        self.optimized.get_or_init(optimize).as_ref()
+    }
+
+    /// See [`sorted_flag`].
+    fn sorted_flag(&self, name: &PlSmallStr) -> Option<IsSorted> {
+        let contents = self.contents.lock().unwrap();
+        let known = (contents.table.as_ref()).and_then(|table| table.sorted_flag(name));
+        drop(contents);
+        if known.is_some() || self.is_table {
+            return known;
+        }
+        let plan = self.optimized_plan()?;
+        sorted_flag(plan.lp_top, name, &plan.lp_arena, &plan.expr_arena)
     }
 
     /// See [`chunks`].
@@ -3005,6 +3359,9 @@ pub(super) fn use_stored_columns(plan: &mut IRPlan) -> PolarsResult<()> {
     let rounds = (plan.lp_arena.iter(plan.lp_top)).any(|(_, node)| match node {
         IR::Select { expr: exprs, .. } | IR::HStack { exprs, .. } => {
             (exprs.iter()).any(|e| has_aexpr(e.node(), &plan.expr_arena, adds_floats))
+        },
+        IR::GroupBy { aggs, options, .. } if options.in_memory.is_some() => {
+            (aggs.iter()).any(|e| has_aexpr(e.node(), &plan.expr_arena, adds_floats))
         },
         _ => false,
     });

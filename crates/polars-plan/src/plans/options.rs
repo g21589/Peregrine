@@ -350,6 +350,23 @@ pub struct GroupbyOptionsIR {
     pub rolling: Option<RollingGroupOptionsIR>,
     /// Take only a slice of the result
     pub slice: Option<Slice>,
+    /// Set if the streaming engine can aggregate the groups as the in-memory engine does.
+    pub in_memory: Option<InMemoryAggregation>,
+}
+
+/// What the streaming engine has to know about a group-by to aggregate it as the in-memory engine
+/// does.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Hash)]
+#[cfg_attr(feature = "ir_serde", derive(Serialize, Deserialize))]
+pub struct InMemoryAggregation {
+    /// Set if the aggregations of the streaming engine can give another result. Otherwise the
+    /// engine takes those that need less memory.
+    pub is_required: bool,
+    /// The input does not have more rows than this, if that is known.
+    pub max_rows: Option<usize>,
+    /// The columns that would be flagged as sorted, and whether they are descending. The flags
+    /// decide which one of several rows with the same value `max_by` or `arg_max` picks.
+    pub sorted: Vec<(PlSmallStr, bool)>,
 }
 
 impl GroupbyOptionsIR {
@@ -384,6 +401,7 @@ impl From<GroupbyOptions> for GroupbyOptionsIR {
             #[cfg(feature = "dynamic_group_by")]
             rolling: opts.rolling.map(Into::into),
             slice: opts.slice,
+            in_memory: None,
         }
     }
 }

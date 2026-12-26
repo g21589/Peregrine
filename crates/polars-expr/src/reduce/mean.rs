@@ -7,12 +7,19 @@ use polars_core::with_match_physical_numeric_polars_type;
 
 use super::*;
 
-pub fn new_mean_reduction(dtype: DataType) -> PolarsResult<Box<dyn GroupedReduction>> {
+pub fn new_mean_reduction(
+    dtype: DataType,
+    is_aggregation_context: bool,
+) -> PolarsResult<Box<dyn GroupedReduction>> {
     // TODO: Move the error checks up and make this function infallible
     use DataType::*;
     use VecGroupedReduction as VGR;
     Ok(match dtype {
         Boolean => Box::new(VGR::new(dtype, BoolMeanReducer)),
+        // Means of whole columns add up the values block by block as the in-memory engine does.
+        Datetime(_, _) | Duration(_) | Time if is_aggregation_context => {
+            Box::new(VGR::new(dtype, TimeMeanReducer))
+        },
         _ if dtype.is_primitive_numeric() || dtype.is_temporal() => {
             with_match_physical_numeric_polars_type!(dtype.to_physical(), |$T| {
                 Box::new(VGR::new(dtype, NumMeanReducer::<$T>(PhantomData)))
@@ -137,6 +144,61 @@ where
     ) -> PolarsResult<Series> {
         assert!(m.is_none());
         Ok(finish_output(v, dtype))
+    }
+}
+
+/// Adds up points in time as integers. As floats, their sums are too large to be exact, and small
+/// groups would get other means than in the in-memory engine if their rows are far apart.
+#[derive(Clone)]
+struct TimeMeanReducer;
+
+impl Reducer for TimeMeanReducer {
+    type Dtype = Int64Type;
+    type Value = (i128, usize);
+    const ORDER_INDEPENDENT: bool = true;
+
+    #[inline(always)]
+    fn init(&self) -> Self::Value {
+        (0, 0)
+    }
+
+    fn cast_series<'a>(&self, s: &'a Series) -> Cow<'a, Series> {
+        s.to_physical_repr()
+    }
+
+    #[inline(always)]
+    fn combine(&self, a: &mut Self::Value, b: &Self::Value) {
+        a.0 += b.0;
+        a.1 += b.1;
+    }
+
+    #[inline(always)]
+    fn reduce_one(&self, a: &mut Self::Value, b: Option<i64>, _seq_id: u64) {
+        a.0 += b.unwrap_or(0) as i128;
+        a.1 += b.is_some() as usize;
+    }
+
+    fn reduce_ca(&self, v: &mut Self::Value, ca: &Int64Chunked, _seq_id: u64) {
+        for arr in ca.downcast_iter() {
+            v.0 += match arr.validity().filter(|_| arr.has_nulls()) {
+                Some(validity) => (arr.values().iter().zip(validity))
+                    .map(|(&x, valid)| if valid { x as i128 } else { 0 })
+                    .sum::<i128>(),
+                None => arr.values().iter().map(|&x| x as i128).sum(),
+            };
+            v.1 += arr.len() - arr.null_count();
+        }
+    }
+
+    fn finish(
+        &self,
+        v: Vec<Self::Value>,
+        m: Option<Bitmap>,
+        dtype: &DataType,
+    ) -> PolarsResult<Series> {
+        assert!(m.is_none());
+        let sums = v.into_iter().map(|(sum, n)| (sum as f64, n)).collect();
+        Ok(finish_output(sums, dtype))
     }
 }
 

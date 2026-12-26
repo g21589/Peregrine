@@ -4,7 +4,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from acceptance import bench, upstream
+from acceptance import bench, group_by, upstream
+from acceptance.group_by_worker import MODES
 from acceptance.queries import QUERIES
 from acceptance.tpch import TPCH_QUERIES
 
@@ -35,6 +36,11 @@ def main() -> int:
     u.add_argument("--out", type=Path, default=Path(".acceptance/upstream"))
     u.add_argument("pytest_args", nargs="*", help="after `--`; default: tests/unit in parallel")
 
+    g = commands.add_parser(
+        "group-by", parents=[common], help="everything that can follow a group_by"
+    )
+    g.add_argument("modes", nargs="*", metavar="MODE", help=f"default: {', '.join(MODES)}")
+
     args = parser.parse_args()
     baseline = bench.Target(args.baseline_python, "polars")
     candidate = bench.Target(args.candidate_python, args.candidate_module)
@@ -44,10 +50,14 @@ def main() -> int:
         if unknown := set(args.queries) - set(known):
             parser.error(f"unknown queries: {', '.join(sorted(unknown))}")
         queries = [known[name] for name in args.queries or known]
+    if args.command == "group-by" and (unknown := set(args.modes) - set(MODES)):
+        parser.error(f"unknown modes: {', '.join(sorted(unknown))}")
     bench.check_targets(baseline, candidate)
     if args.command == "bench":
         data = args.tpch.resolve() if args.tpch else bench.ensure_data(baseline, args.rows, cache)
         ok = bench.run(baseline, candidate, queries, data, args.repeats, args.out)
+    elif args.command == "group-by":
+        ok = group_by.run(baseline, candidate, args.modes or list(MODES))
     else:
         ok = upstream.run(baseline, candidate, cache, args.out, args.pytest_args)
     return 0 if ok else 1
