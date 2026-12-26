@@ -132,6 +132,26 @@ def test_packages_that_know_polars(tmp_path: Path) -> None:
         assert out.equals(df)
 
 
+def test_version() -> None:
+    out = _run(
+        """\
+import importlib.metadata
+import pereg as pl
+assert pl.__version__ == pl.build_info()["version"] == importlib.metadata.version("pereg")
+pl.show_versions()
+import pereg.as_polars
+import polars
+assert polars.__version__ == polars.build_info()["version"] == polars.__polars_version__
+print(polars.__version__)
+"""
+    )
+    assert re.search(rf"^Peregrine: +{re.escape(pl.__version__)}$", out, re.MULTILINE)
+    assert re.search(
+        rf"^Polars: +{re.escape(pl.__polars_version__)}$", out, re.MULTILINE
+    )
+    assert out.endswith(f"\n{pl.__polars_version__}")
+
+
 def test_as_polars() -> None:
     out = _run(
         """\
@@ -191,6 +211,21 @@ print(df.rows())
 """
     )
     assert out == "[(3,)]"
+
+
+def test_as_polars_in_narwhals() -> None:
+    # It refuses old versions of Polars. Altair, Plotly and scikit-learn use it.
+    pytest.importorskip("narwhals")
+    out = _run(
+        """\
+import pereg.as_polars
+import narwhals as nw
+import polars as pl
+df = nw.from_native(pl.DataFrame({"a": [1, None, 3]}))
+print(df.select(nw.col("a").sum()).to_native().rows())
+"""
+    )
+    assert out == "[(4,)]"
 
 
 @pytest.mark.skipif(

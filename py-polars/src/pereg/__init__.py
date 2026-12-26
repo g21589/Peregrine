@@ -63,6 +63,7 @@ from typing import TYPE_CHECKING, Any
 
 from pereg import api, exceptions, plugins, selectors
 from pereg._utils.polars_version import get_polars_version as _get_polars_version
+from pereg._utils.polars_version import get_version as _get_version
 
 # TODO: remove need for importing wrap utils at top level
 from pereg._utils.wrap import wrap_df, wrap_s  # noqa: F401
@@ -292,8 +293,10 @@ from pereg.string_cache import (
     using_string_cache,
 )
 
-__version__: str = _get_polars_version()
-del _get_polars_version
+__version__: str = _get_version()
+# The version of Polars that this is based on. It is `__version__` in `pereg.as_polars`.
+__polars_version__: str = _get_polars_version()
+del _get_version, _get_polars_version
 
 __all__ = [
     # modules

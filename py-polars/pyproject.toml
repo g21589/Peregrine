@@ -8,8 +8,8 @@ description = "A fork of Polars that uses less memory"
 readme = "PYPI.md"
 # Polars is by Ritchie Vink and others, see LICENSE. They do not support this package.
 authors = [{ name = "The contributors of Peregrine and Polars" }]
-# The version of Polars it is based on. Later releases for the same one end in `.post1` and so on.
-version = "2.2.0"
+# The version of Polars that it is based on is `PYPOLARS_VERSION` in `crates/polars-python/src/lib.rs`.
+version = "0.0.1"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 

@@ -29,10 +29,20 @@ fn main() {
         }
     }
 
-    let python_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/pereg");
+    // The version of the package. That of Polars is `PYPOLARS_VERSION` in `polars-python`.
+    let py_polars = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let pyproject = py_polars.join("pyproject.toml");
+    println!("cargo::rerun-if-changed={}", pyproject.display());
+    println!("cargo::rerun-if-changed=build.rs");
+    let pyproject = std::fs::read_to_string(pyproject).unwrap();
+    let version = pyproject
+        .lines()
+        .find_map(|line| line.strip_prefix("version = "))
+        .expect("`pyproject.toml` has no version");
+
     std::fs::write(
-        python_source.join("_build_feature_flags.py"),
-        format!("BUILD_FEATURE_FLAGS = \"{target_feats}\"\n"),
+        py_polars.join("src/pereg/_build_feature_flags.py"),
+        format!("BUILD_FEATURE_FLAGS = \"{target_feats}\"\nVERSION = {version}\n"),
     )
     .unwrap();
 }

@@ -38,6 +38,12 @@ import pereg.as_polars
 import polars as pl  # Peregrine, in this program only.
 ```
 
+## Versions
+
+Peregrine has version numbers of its own. `pl.__polars_version__` is the version of Polars that it is
+based on. The very first release still had the number of Polars, 2.2.0, so pip takes it for the
+newest. `pip install "pereg<2"` replaces it.
+
 ## Platforms
 
 Python 3.10 to 3.15 on Linux (x86-64 and ARM, glibc 2.17 or later) and Windows (x86-64). Processors

@@ -1,6 +1,9 @@
 name: Windows
 
+# Builds and tests the wheel for Windows. Part of CI and of Publish, and can be started by hand.
+
 on:
+  workflow_call:
   workflow_dispatch:
     inputs:
       profile:
@@ -11,6 +14,10 @@ on:
       wheel-run:
         description: Test the wheels of this earlier run (the number in its URL) instead of building.
         type: string
+      bench:
+        description: Run the benchmark too.
+        type: boolean
+        default: true
 
 permissions:
   actions: read
@@ -68,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [deferred, upstream, bench]
+        suite: ${{ fromJSON(inputs.bench && '["deferred", "upstream", "bench"]' || '["deferred", "upstream"]') }}
     steps:
       - name: Enable long paths
         shell: powershell

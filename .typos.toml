@@ -3,6 +3,7 @@ extend-exclude = [
   ".git/",
   "*.csv",
   "*.gz",
+  "docs/compression/*.svg",
   "dists.dss",
   "**/images/*",
   "**/py-polars/src/pereg/_utils/nest_asyncio.py",

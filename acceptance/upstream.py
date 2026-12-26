@@ -24,9 +24,7 @@ KNOWN_DIFFERENCES = {
     "tests.unit.io.database.test_scan_planning::test_sqlglot_older_than_the_minimum_is_refused": (
         "imports `polars_database` alone, which needs Polars or `pereg.as_polars`"
     ),
-    "tests.unit.meta.test_init::test_version": (
-        "the version of the package has the number of the build of Peregrine at the end"
-    ),
+    "tests.unit.meta.test_init::test_version": "Peregrine has a version of its own",
     # The same queries are in Peregrine's copy of this test, which compares their results.
     **{
         "tests.unit.streaming.test_streaming_sort"
