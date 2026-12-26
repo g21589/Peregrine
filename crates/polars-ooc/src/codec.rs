@@ -901,7 +901,8 @@ impl CompressedBinary {
             }
             let (num_rows, num_values) = (codes.len(), dictionary.values.len());
             let max_values = match num_rows <= SAMPLE {
-                true => num_rows / 2,
+                // One value alone can be a very long one, which is stored as it is.
+                true => (num_rows / 2).max(1),
                 false => SAMPLE.max(num_rows / 4),
             };
             if num_values > max_values {
@@ -919,6 +920,10 @@ impl CompressedBinary {
         let is_valid = |i| validity.is_none_or(|v| v.get_bit(i));
         let first = (0..array.len()).find(|i| is_valid(*i))?;
         let len = array.views()[first].length as usize;
+        let mut views = array.views().iter().enumerate();
+        if views.any(|(i, view)| is_valid(i) && view.length as usize != len) {
+            return None;
+        }
         let first = padded_value(array, first);
 
         // The bits in which the values differ, by words that together have all bytes.
@@ -928,12 +933,9 @@ impl CompressedBinary {
             .chain([last])
             .map(|start| (start, 0))
             .collect();
-        for (i, view) in array.views().iter().enumerate() {
+        for i in 0..array.len() {
             if !is_valid(i) {
                 continue;
-            }
-            if view.length as usize != len {
-                return None;
             }
             let value = padded_value(array, i);
             for (start, bits) in &mut differences {
@@ -1410,6 +1412,19 @@ mod tests {
 
         let digits = (0..2000).map(|i| Some(format!("{:030}", i * 1_000_003)));
         roundtrip_binary(digits.collect());
+    }
+
+    #[test]
+    fn single_values() {
+        let long: String = (0..10_000).map(|i| i.to_string()).collect();
+        for value in [None, Some(""), Some("short"), Some(long.as_str())] {
+            let values = [value.map(String::from)];
+            roundtrip_binary(values.to_vec());
+            let array = BinaryViewArray::from_slice(values);
+            // Compressing a long one is slower than anything else that is done with it.
+            let compressed = CompressedBinary::new(&array);
+            assert!(matches!(compressed.values, BinaryValues::Dictionary(..)));
+        }
     }
 
     #[test]

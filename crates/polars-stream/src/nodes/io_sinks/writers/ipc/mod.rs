@@ -26,8 +26,8 @@ mod initialization;
 mod io_writer;
 mod record_batch_encoder;
 
-/// The size of record batches, if the rows are so large that there would be more in the usual number
-/// of rows.
+/// The size of record batches of nested types, if the rows are so large that there would be more in
+/// the usual number of rows.
 const MAX_BATCH_BYTES: NonZeroU64 = NonZeroU64::new(64 << 20).unwrap();
 
 pub struct IpcWriterStarter {
@@ -73,10 +73,13 @@ impl FileWriterStarter for IpcWriterStarter {
         } else {
             let (env_num_rows, env_num_bytes) = ideal_sink_morsel_size_env();
             // Without this, a few rows with long lists would be one batch, which is in memory
-            // several times while it is encoded.
+            // several times while it is encoded. Other types have no such limit, as the size of
+            // strings is that of all their buffers, of which filtered rows need only a part.
+            let is_nested = self.schema.iter_values().any(|dtype| dtype.is_nested());
             let (target_num_bytes, target_num_bytes_min_rows) = match env_num_bytes {
                 Some(num_bytes) => (num_bytes, target_num_bytes_min_rows),
-                None => (MAX_BATCH_BYTES, NonZeroIdxSize::MIN),
+                None if is_nested => (MAX_BATCH_BYTES, NonZeroIdxSize::MIN),
+                None => (NonZeroU64::MAX, target_num_bytes_min_rows),
             };
 
             TargetSinkMorselSize {

@@ -6,6 +6,9 @@ not need this itself.
 
 Peregrine supports Python 3.10, but Polars does not, so the tests use names that came with 3.11.
 This adds them, after importing all modules of Peregrine, which have to work without them.
+
+Polars has one environment variable per option, so a test that sets it replaces what an earlier test
+left behind with `Config`. Peregrine prefers its own variable, which this removes then.
 """
 
 import datetime
@@ -14,6 +17,8 @@ import importlib
 import pkgutil
 import sys
 import typing
+
+import pytest
 
 
 def add_missing_names() -> None:
@@ -46,3 +51,14 @@ if sys.version_info < (3, 11):
     add_missing_names()
 
 importlib.import_module("pereg.as_polars")
+
+_setenv = pytest.MonkeyPatch.setenv
+
+
+def setenv(self: pytest.MonkeyPatch, name: str, value: str, prepend: str | None = None) -> None:
+    if name.startswith("POLARS_"):
+        self.delenv("PEREG_" + name.removeprefix("POLARS_"), raising=False)
+    _setenv(self, name, value, prepend)
+
+
+pytest.MonkeyPatch.setenv = setenv
