@@ -4,9 +4,9 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-import polars as pl
-from polars.exceptions import ArgumentRemovedError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import ArgumentRemovedError
+from peregrine.testing import assert_frame_equal
 
 
 def test_allow_copy_removed() -> None:

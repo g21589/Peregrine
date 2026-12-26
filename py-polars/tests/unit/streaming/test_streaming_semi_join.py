@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.io.plugins import register_io_source
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.io.plugins import register_io_source
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from polars._typing import JoinBuildSide
+    from peregrine._typing import JoinBuildSide
     from tests.conftest import PlMonkeyPatch
 
 BUILD_SIDES: list[JoinBuildSide] = [

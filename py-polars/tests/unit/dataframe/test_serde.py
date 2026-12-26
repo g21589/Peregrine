@@ -10,15 +10,15 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from hypothesis import example, given
 
-import polars as pl
-from polars.exceptions import ComputeError
-from polars.testing import assert_frame_equal
-from polars.testing.parametric import dataframes
+import peregrine as pl
+from peregrine.exceptions import ComputeError
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.parametric import dataframes
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import SerializationFormat
+    from peregrine._typing import SerializationFormat
 
 
 def test_df_serde_roundtrip_binary(df: pl.DataFrame) -> None:

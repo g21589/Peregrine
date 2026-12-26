@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import polars as pl
+import peregrine as pl
 
 
 def test_dtype_of_scalar_literal_collect_dtype_26271() -> None:

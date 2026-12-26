@@ -5,9 +5,9 @@ from datetime import date, datetime
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError, ShapeError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError, InvalidOperationError, ShapeError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 
 def test_date_range() -> None:

@@ -1,6 +1,6 @@
 import numpy as np
 
-import polars as pl
+import peregrine as pl
 
 
 def test_chunks_align_16830() -> None:

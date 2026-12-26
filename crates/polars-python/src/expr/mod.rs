@@ -53,7 +53,7 @@ pub(crate) fn expr_to_py_plexpr(py: Python<'_>, expr: Expr) -> Py<PyAny> {
     fn py_plexpr_cls(py: Python<'_>) -> &'static Py<PyAny> {
         static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
         CLS.get_or_init(py, || {
-            py.import("polars")
+            py.import("peregrine")
                 .unwrap()
                 .getattr("Expr")
                 .unwrap()

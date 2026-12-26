@@ -16,10 +16,10 @@ from uuid import uuid4
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ArgumentRemovedError
-from polars.io.cloud._utils import _is_aws_cloud
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import ArgumentRemovedError
+from peregrine.io.cloud._utils import _is_aws_cloud
+from peregrine.testing import assert_frame_equal
 from tests.unit.io.conftest import format_file_uri
 
 if TYPE_CHECKING:
@@ -122,7 +122,7 @@ def test_storage_options_retry_config(
 import contextlib
 import os
 
-import polars as pl
+import peregrine as pl
 
 os.environ["POLARS_VERBOSE"] = "1"
 os.environ["POLARS_CLOUD_MAX_RETRIES"] = "1"
@@ -196,7 +196,7 @@ def test_huggingface_token_env_var() -> None:
                 sys.executable,
                 "-c",
                 """\
-import polars as pl
+import peregrine as pl
 
 pl.scan_csv("hf://...").collect()
 """,
@@ -468,7 +468,7 @@ def test_cloud_connection_refused_error() -> None:
             sys.executable,
             "-c",
             """\
-import polars as pl
+import peregrine as pl
 
 q = pl.scan_parquet(
     "s3://bucket/x.parquet",
@@ -921,7 +921,7 @@ def test_scan_line_format_in_memory_file_between_streamed_files(
 
     paths = [f"s3://bucket/{k}" for k in keys]
     code = f"""\
-import polars as pl
+import peregrine as pl
 
 lf = pl.scan_{format}(
     {paths!r}, schema={{"a": pl.Int64}}, storage_options={s3.storage_options!r}

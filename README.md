@@ -2,7 +2,8 @@
 
 A fork of [Polars](https://github.com/pola-rs/polars) that aims to use 80% less memory on
 large data, at the same speed, with identical output and without external storage.
-Existing Python Polars code should run on it unchanged.
+Existing Python Polars code should run on it after changing the import. It is a package of its own,
+which does not need Polars and does not affect it.
 
 It is based on Polars 2.2.0. [`acceptance/`](acceptance/README.md) defines what it has to
 achieve.
@@ -88,18 +89,35 @@ is about to do that. Files on Windows network drives are read at once for the sa
 
 ## Using it
 
+Peregrine needs neither Polars nor any other package, and runs on Python 3.10 to 3.15. Change the
+import, and the rest of a program stays as it is:
+
 ```python
 import peregrine as pl
 
 pl.read_parquet("data.parquet").group_by("key").agg(pl.col("value").sum())
 ```
 
-`import polars as pl` works too and gives the same module, so existing code and libraries
-that support Polars need no changes. For that, Peregrine installs its own `polars` package.
-It cannot share an environment with Polars itself, so run `pip uninstall polars` first. After
-that, pip takes Polars for installed, in the version that Peregrine is based on. Packages that
-need it can be installed as usual. The tests of patito, dataframely, polars-ds and great_tables
-give the same results with Peregrine as with Polars.
+The same goes for the modules in it, such as `from peregrine.testing import assert_frame_equal`.
+
+Polars can be installed in the same environment, and a program can use both. They share no files,
+types, options or caches. Data goes from one to the other without a copy, through Arrow:
+`pl.DataFrame(df)` turns a DataFrame of either into one of the other.
+
+- `Config` applies to only one of them. Peregrine reads the `POLARS_*` environment variables too,
+  so that settings such as `POLARS_MAX_THREADS` keep working, but its `Config` writes to
+  `PEREGRINE_*` variables, which take precedence.
+- Packages that look for Polars objects, such as great_tables, do not know those of Peregrine. Give
+  them a DataFrame of Polars, or let the whole program use Peregrine as Polars, without changing
+  it:
+
+  ```python
+  import peregrine.as_polars  # Before anything imports Polars.
+
+  import polars as pl  # Peregrine, in this program only.
+  ```
+
+- A pickled DataFrame of Polars can only be read with Polars.
 
 ## Differences from Polars
 
@@ -133,28 +151,42 @@ give the same results with Peregrine as with Polars.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
 - The GPU engine and Polars Cloud are not available.
 
-## Installing on Windows
+## Installing
 
-The workflow [Windows](https://github.com/g21589/Peregrine/actions/workflows/windows.yml) builds
-wheels for 64-bit Windows and Python 3.11 or later, runs the tests of Polars with them, and keeps
-them as `wheels-windows-x64` with each run. In an environment without Polars:
+The workflows [Linux](https://github.com/g21589/Peregrine/actions/workflows/linux.yml) and
+[Windows](https://github.com/g21589/Peregrine/actions/workflows/windows.yml) build a wheel each for
+x86-64, and for Linux on ARM too, run the tests of Polars with them, and keep them with each run. A
+wheel works with Python 3.10 and all later versions, except builds without the GIL. Those for Linux
+need glibc 2.17 or later, as in every distribution since 2014, but not Alpine:
 
 ```sh
-pip install peregrine_runtime-2.2.0-cp311-abi3-win_amd64.whl peregrine_df-2.2.0-py3-none-any.whl
+pip install peregrine_df-2.2.0.post1-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
+
+Before version 2.2.0.post1, Peregrine consisted of two packages that took the place of Polars. Run
+`pip uninstall peregrine-df peregrine-runtime` first if you have those.
 
 ## Building
 
 Needs Rust and [maturin](https://www.maturin.rs). In a virtual environment:
 
 ```sh
-maturin develop --release -m py-polars/runtime/polars-runtime-32/Cargo.toml
-pip install --no-deps -e py-polars
+cd py-polars
+maturin develop --release
 ```
 
 ## Merging a new Polars release
 
-The branch `upstream` holds plain copies of Polars releases. Commit the tree of the new
-release on top of it, then merge `upstream` into `main` with a merge commit. A squash would
-lose the common ancestor that the next merge needs. Then change the version in
-`py-polars/src/polars-*.dist-info`, also in the name of the directory.
+The branch `upstream` holds copies of Polars releases, with the package renamed. To add one, replace
+the tree of the branch with that of the new release, rename the package, and commit the result:
+
+```sh
+git mv py-polars/src/polars py-polars/src/peregrine
+python -m acceptance.rename py-polars/src py-polars/tests crates  # `acceptance` is on `main`.
+cd py-polars  # With the `pyproject.toml` of `main`, for the settings of Ruff.
+ruff check --select W505 --add-noqa src tests
+ruff check --fix src tests && ruff format src tests
+```
+
+Then merge `upstream` into `main` with a merge commit. A squash would lose the common ancestor that
+the next merge needs. Last, change the version in `py-polars/pyproject.toml`.

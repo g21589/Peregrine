@@ -6,11 +6,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
 
 
 @pytest.mark.parametrize("engine", ["in-memory", "streaming"])
@@ -75,8 +75,8 @@ def test_collect_batches_releases_gil_26031() -> None:
             sys.executable,
             "-c",
             """\
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 def reentrant_add(x: int):
     return next(
@@ -121,10 +121,10 @@ def test_collect_batches_arrow_c_stream_python_dataset_28628() -> None:
             sys.executable,
             "-c",
             """\
-import polars as pl
+import peregrine as pl
 import pyarrow as pa
-from polars._plr import PyLazyFrame
-from polars._utils.wrap import wrap_ldf
+from peregrine._plr import PyLazyFrame
+from peregrine._utils.wrap import wrap_ldf
 
 SCHEMA = pa.schema([pa.field("id", pa.int64())])
 BATCH = pa.record_batch([pa.array(range(1000), type=pa.int64())], schema=SCHEMA)

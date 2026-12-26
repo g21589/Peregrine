@@ -12,7 +12,7 @@ pub mod spill_path;
 
 pub use engine::Engine;
 pub use file_advice::FileAdvice;
-use polars_error::polars_warn;
+use polars_error::{env_var, polars_warn};
 pub use resolve_mode::ResolveMode;
 pub use spill_format::SpillFormat;
 
@@ -421,7 +421,7 @@ impl Config {
 
     /// Reload a specific environment variable.
     pub fn reload_env_var(&self, var: &str) {
-        self.apply_env_var(var, std::env::var(var).ok().as_deref());
+        self.apply_env_var(var, env_var(var).ok().as_deref());
         self.recompute_derived();
     }
 

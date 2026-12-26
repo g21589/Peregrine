@@ -8,10 +8,12 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter, Write};
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
-use std::{env, io};
+use std::io;
 pub mod abort;
+mod env;
 mod sql_location;
 
+pub use env::env_var;
 pub use sql_location::*;
 pub use warning::*;
 
@@ -25,9 +27,9 @@ enum ErrorStrategy {
 }
 
 static ERROR_STRATEGY: LazyLock<ErrorStrategy> = LazyLock::new(|| {
-    if env::var("POLARS_PANIC_ON_ERR").as_deref() == Ok("1") {
+    if std::env::var("POLARS_PANIC_ON_ERR").as_deref() == Ok("1") {
         ErrorStrategy::Panic
-    } else if env::var("POLARS_BACKTRACE_IN_ERR").as_deref() == Ok("1") {
+    } else if std::env::var("POLARS_BACKTRACE_IN_ERR").as_deref() == Ok("1") {
         ErrorStrategy::WithBacktrace
     } else {
         ErrorStrategy::Normal

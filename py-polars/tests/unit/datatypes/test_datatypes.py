@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any, Optional, Union
 
 import pytest
 
-import polars as pl
-from polars import datatypes
-from polars.datatypes import (
+import peregrine as pl
+from peregrine import datatypes
+from peregrine.datatypes import (
     DTYPE_TEMPORAL_UNITS,
     Field,
     Int64,
@@ -18,13 +18,13 @@ from polars.datatypes import (
     Struct,
     parse_into_dtype,
 )
-from polars.datatypes.group import DataTypeGroup
-from polars.testing import assert_frame_equal, assert_schema_equal
+from peregrine.datatypes.group import DataTypeGroup
+from peregrine.testing import assert_frame_equal, assert_schema_equal
 from tests.unit.conftest import DATETIME_DTYPES, NUMERIC_DTYPES
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
-    from polars.datatypes.classes import DataTypeClass
+    from peregrine._typing import PolarsDataType
+    from peregrine.datatypes.classes import DataTypeClass
 
 SIMPLE_DTYPES: list[DataTypeClass] = [
     *[dt.base_type() for dt in NUMERIC_DTYPES],

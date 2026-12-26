@@ -5,9 +5,9 @@ import re
 import pyarrow as pa
 import pytest
 
-import polars as pl
-from polars.exceptions import InvalidOperationError
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import InvalidOperationError
+from peregrine.testing import assert_series_equal
 
 
 def display_shape(shape: tuple[int, ...]) -> str:

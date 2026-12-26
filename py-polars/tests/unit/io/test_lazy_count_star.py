@@ -5,13 +5,13 @@ import subprocess
 import sys
 from typing import TYPE_CHECKING, Any
 
-from polars.exceptions import ComputeError
+from peregrine.exceptions import ComputeError
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import PolarsDataType
-    from polars.lazyframe.frame import LazyFrame
+    from peregrine._typing import PolarsDataType
+    from peregrine.lazyframe.frame import LazyFrame
     from tests.conftest import PlMonkeyPatch
 
 import gzip
@@ -20,8 +20,8 @@ from tempfile import NamedTemporaryFile
 
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 
 # Parameters
@@ -368,7 +368,7 @@ import sys
 
 os.environ["POLARS_IDEAL_MORSEL_SIZE"] = str(1_000_000_000)
 
-import polars as pl
+import peregrine as pl
 
 pl.Config.set_engine_affinity("streaming")
 
@@ -405,7 +405,7 @@ import sys
 
 os.environ["POLARS_IDEAL_MORSEL_SIZE"] = "1"
 
-import polars as pl
+import peregrine as pl
 
 pl.Config.set_engine_affinity("streaming")
 

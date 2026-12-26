@@ -8,14 +8,14 @@ import pyarrow as pa
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import dataframes, series
+import peregrine as pl
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import dataframes, series
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import EngineType, PolarsDataType
+    from peregrine._typing import EngineType, PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 

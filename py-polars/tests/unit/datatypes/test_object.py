@@ -9,12 +9,12 @@ from uuid import uuid4
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError
+from peregrine.testing import assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
 
 
 def test_series_init_instantiated_object() -> None:

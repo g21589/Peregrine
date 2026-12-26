@@ -7,15 +7,15 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 from tests.unit.io.conftest import format_file_uri
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 FOOTER_KEY = b"0123456789012345"

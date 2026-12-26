@@ -8,9 +8,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-import polars as pl
-from polars.exceptions import PolarsError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import PolarsError
+from peregrine.testing import assert_frame_equal
 from tests.unit.io.test_struct_field_pruning import (
     NO_PUSHDOWN,
     assert_engines_equal,
@@ -351,7 +351,7 @@ def _iceberg_table(tmp_path: Path) -> Any:
     return table
 
 
-@pytest.mark.filterwarnings("ignore::polars.exceptions.PerformanceWarning")
+@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PerformanceWarning")
 @pytest.mark.parametrize("reader_override", ["native", "pyiceberg"])
 @pytest.mark.parametrize("query", DATASET_QUERIES)
 def test_struct_field_pruning_scan_iceberg(
@@ -362,7 +362,7 @@ def test_struct_field_pruning_scan_iceberg(
     assert_same_as_without_pushdown(query(lf))
 
 
-@pytest.mark.filterwarnings("ignore::polars.exceptions.PerformanceWarning")
+@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PerformanceWarning")
 def test_struct_field_pruning_scan_iceberg_skips_unselected_leaves(
     tmp_path: Path,
 ) -> None:
@@ -418,7 +418,7 @@ def _set_initial_default(table: Any, catalog: Any, path: list[str], value: Any) 
 
 
 @pytest.mark.write_disk
-@pytest.mark.filterwarnings("ignore::polars.exceptions.PerformanceWarning")
+@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PerformanceWarning")
 def test_struct_field_pruning_iceberg_default_validity_from_pruned_partition_field(
     tmp_path: Path,
 ) -> None:
@@ -478,7 +478,7 @@ def test_struct_field_pruning_iceberg_default_validity_from_pruned_partition_fie
 
 
 @pytest.mark.write_disk
-@pytest.mark.filterwarnings("ignore::polars.exceptions.PerformanceWarning")
+@pytest.mark.filterwarnings("ignore::peregrine.exceptions.PerformanceWarning")
 def test_struct_field_pruning_iceberg_missing_struct_default_is_pruned(
     tmp_path: Path,
 ) -> None:

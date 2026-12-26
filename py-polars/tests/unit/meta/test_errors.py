@@ -10,9 +10,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import polars as pl
-from polars.datatypes.convert import dtype_to_py_type
-from polars.exceptions import (
+import peregrine as pl
+from peregrine.datatypes.convert import dtype_to_py_type
+from peregrine.exceptions import (
     ArgumentRemovedError,
     AttributeRemovedError,
     ColumnNotFoundError,
@@ -24,13 +24,13 @@ from polars.exceptions import (
     ShapeError,
     StructFieldNotFoundError,
 )
-from polars.testing import assert_frame_equal
+from peregrine.testing import assert_frame_equal
 from tests.unit.conftest import TEMPORAL_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import ConcatMethod
+    from peregrine._typing import ConcatMethod
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")  # cut

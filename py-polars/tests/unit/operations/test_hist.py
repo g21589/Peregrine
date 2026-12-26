@@ -3,9 +3,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError
+from peregrine.testing import assert_frame_equal
 
 inf = float("inf")
 

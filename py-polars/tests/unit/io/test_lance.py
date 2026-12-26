@@ -8,9 +8,9 @@ import lancedb
 import pyarrow as pa
 import pytest
 
-import polars as pl
-from polars._typing import EngineType
-from polars.testing.asserts.frame import assert_frame_equal
+import peregrine as pl
+from peregrine._typing import EngineType
+from peregrine.testing.asserts.frame import assert_frame_equal
 
 
 def test_scan_from_lance(tmp_path: Path) -> None:
@@ -241,9 +241,9 @@ def test_scan_lance_multiple_scans_same_dataset(tmp_path: Path) -> None:
 def test_scan_lance_resolver_limit_before_filter(tmp_path: Path) -> None:
     import pyarrow.compute as pc
 
-    from polars.io.cloud._utils import NoPickleOption
-    from polars.io.lance._scan_resolver import LanceScanResolver
-    from polars.lazyframe.resolver import FilterExpr
+    from peregrine.io.cloud._utils import NoPickleOption
+    from peregrine.io.lance._scan_resolver import LanceScanResolver
+    from peregrine.lazyframe.resolver import FilterExpr
 
     ds_path = tmp_path / "dataset.lance"
 

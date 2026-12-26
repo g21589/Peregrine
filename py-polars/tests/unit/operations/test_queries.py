@@ -7,13 +7,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import polars as pl
-from polars._utils.various import parse_version
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine._utils.various import parse_version
+from peregrine.testing import assert_frame_equal
 from tests.unit.conftest import NUMERIC_DTYPES
 
 if TYPE_CHECKING:
-    from polars._typing import TimeUnit
+    from peregrine._typing import TimeUnit
 
 
 def test_sort_by_bools() -> None:

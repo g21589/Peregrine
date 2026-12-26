@@ -11,20 +11,20 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import (
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import (
     ArgumentRemovedError,
     NoDataError,
     ParameterCollisionError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import FLOAT_DTYPES, NUMERIC_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from polars._typing import (
+    from peregrine._typing import (
         ExcelSpreadsheetEngine,
         PolarsDataType,
         SchemaDict,
@@ -1526,7 +1526,7 @@ def test_read_excel_calamine_pyarrow_available(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "polars.io.spreadsheet.functions._PYARROW_AVAILABLE", pyarrow_available
+        "peregrine.io.spreadsheet.functions._PYARROW_AVAILABLE", pyarrow_available
     )
     df = pl.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]})
     xls = BytesIO()

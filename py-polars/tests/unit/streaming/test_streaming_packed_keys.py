@@ -6,13 +6,13 @@ from typing import TYPE_CHECKING
 import pyarrow.parquet as pq
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import JoinStrategy
+    from peregrine._typing import JoinStrategy
     from tests.conftest import PlMonkeyPatch
 
 pytestmark = pytest.mark.xdist_group("streaming")

@@ -4,11 +4,11 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
 
 
 def test_distinct_basic_single_column(df_distinct: pl.DataFrame) -> None:

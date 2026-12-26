@@ -13,14 +13,18 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ChronoFormatWarning, ComputeError, InvalidOperationError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import (
+    ChronoFormatWarning,
+    ComputeError,
+    InvalidOperationError,
+)
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
-    from polars._typing import PolarsTemporalType, TimeUnit
+    from peregrine._typing import PolarsTemporalType, TimeUnit
 
 
 def test_str_strptime() -> None:

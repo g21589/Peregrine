@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-from polars.io.parquet.encryption import (
+import peregrine as pl
+from peregrine.io.parquet.encryption import (
     CryptoFactory,
     DecryptionConfiguration,
     EncryptionConfiguration,
@@ -21,13 +21,13 @@ from polars.io.parquet.encryption import (
     ParquetDecryptionConfig,
     ParquetEncryptionConfig,
 )
-from polars.testing import assert_frame_equal
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 MASTER_KEYS = {
@@ -1089,8 +1089,8 @@ import threading
 
 os.environ["POLARS_MAX_THREADS"] = "1"
 
-import polars as pl
-from polars.io.parquet.encryption import (
+import peregrine as pl
+from peregrine.io.parquet.encryption import (
     CryptoFactory,
     DecryptionConfiguration,
     EncryptionConfiguration,

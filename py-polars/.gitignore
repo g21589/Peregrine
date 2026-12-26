@@ -1,1 +1,3 @@
 build
+# Written by build.rs.
+src/peregrine/_build_feature_flags.py

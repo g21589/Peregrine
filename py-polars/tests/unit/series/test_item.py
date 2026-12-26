@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 
 def test_series_item() -> None:

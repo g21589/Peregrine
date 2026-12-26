@@ -7,14 +7,14 @@ import pytest
 from hypothesis import given
 from hypothesis.strategies import booleans
 
-import polars as pl
-from polars.testing import assert_frame_equal
-from polars.testing.parametric.strategies import column, dataframes
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.parametric.strategies import column, dataframes
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import UniqueKeepStrategy
+    from peregrine._typing import UniqueKeepStrategy
     from tests.conftest import PlMonkeyPatch
 
 

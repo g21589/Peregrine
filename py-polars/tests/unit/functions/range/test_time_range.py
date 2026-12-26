@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError, ShapeError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError, ShapeError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import ClosedInterval
+    from peregrine._typing import ClosedInterval
 
 
 def test_time_range_schema() -> None:

@@ -9,15 +9,15 @@ import pytest
 from hypothesis import given
 from numpy.testing import assert_array_equal, assert_equal
 
-import polars as pl
-from polars.exceptions import InvalidOperationError
-from polars.testing import assert_frame_equal
-from polars.testing.parametric import series
+import peregrine as pl
+from peregrine.exceptions import InvalidOperationError
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.parametric import series
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
-    from polars._typing import IndexOrder, PolarsDataType
+    from peregrine._typing import IndexOrder, PolarsDataType
 
 
 def assert_zero_copy(s: pl.Series, arr: np.ndarray[Any, Any]) -> None:

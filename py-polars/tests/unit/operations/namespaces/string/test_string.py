@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import (
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import (
     AttributeRemovedError,
     ColumnNotFoundError,
     ComputeError,
@@ -18,10 +18,10 @@ from polars.exceptions import (
     PolarsInefficientMapWarning,
     ShapeError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
 
 
 def test_str_slice() -> None:

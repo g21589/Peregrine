@@ -26,7 +26,7 @@ from typing import Any
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 from tests.unit.io.database._scan_corpus import EDGE_SCHEMA, planned_sql
 
 pytest.importorskip("polars_database")
@@ -619,7 +619,7 @@ def test_no_driver_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
 
 def test_probing_imports_no_heavy_modules() -> None:
     code = (
-        "import sys, polars as pl\n"
+        "import sys, peregrine as pl\n"
         "before = set(sys.modules)\n"
         "pl.io.database.show_drivers()\n"
         "new = set(sys.modules) - before\n"

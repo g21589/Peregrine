@@ -9,14 +9,14 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-import polars as pl
-from polars.exceptions import InvalidOperationError
-from polars.testing import assert_frame_equal
-from polars.testing.parametric import series
+import peregrine as pl
+from peregrine.exceptions import InvalidOperationError
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.parametric import series
 
 if TYPE_CHECKING:
-    from polars._typing import IntoExpr, PolarsDataType
-    from polars.datatypes import IntegerType
+    from peregrine._typing import IntoExpr, PolarsDataType
+    from peregrine.datatypes import IntegerType
 
 
 def isnan(value: object) -> bool:

@@ -18,9 +18,9 @@ import pyarrow as pa
 import pytest
 import zstandard
 
-import polars as pl
-from polars._utils.various import normalize_filepath
-from polars.exceptions import (
+import peregrine as pl
+from peregrine._utils.various import normalize_filepath
+from peregrine.exceptions import (
     ArgumentRemovedError,
     ComputeError,
     DuplicateError,
@@ -28,14 +28,14 @@ from polars.exceptions import (
     NoDataError,
     SchemaError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
     from typing import Any
 
-    from polars._typing import CsvQuoteStyle, EngineType, TimeUnit
+    from peregrine._typing import CsvQuoteStyle, EngineType, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 

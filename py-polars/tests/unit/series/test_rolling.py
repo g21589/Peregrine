@@ -3,8 +3,8 @@ from typing import Any
 
 import pytest
 
-import polars as pl
-from polars.testing.asserts.series import assert_series_equal
+import peregrine as pl
+from peregrine.testing.asserts.series import assert_series_equal
 
 
 @pytest.fixture

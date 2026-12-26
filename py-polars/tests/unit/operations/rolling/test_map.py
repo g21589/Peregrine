@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.testing import assert_series_equal
 from tests.unit.conftest import FLOAT_DTYPES, INTEGER_DTYPES
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 
 @pytest.mark.parametrize(

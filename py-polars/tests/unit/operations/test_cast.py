@@ -8,17 +8,17 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-from polars._utils.constants import MS_PER_SECOND, NS_PER_SECOND, US_PER_SECOND
-from polars.exceptions import ComputeError, InvalidOperationError
-from polars.testing import assert_frame_equal
-from polars.testing.asserts.series import assert_series_equal
+import peregrine as pl
+from peregrine._utils.constants import MS_PER_SECOND, NS_PER_SECOND, US_PER_SECOND
+from peregrine.exceptions import ComputeError, InvalidOperationError
+from peregrine.testing import assert_frame_equal
+from peregrine.testing.asserts.series import assert_series_equal
 from tests.unit.conftest import INTEGER_DTYPES, NUMERIC_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import PolarsDataType, PythonDataType
+    from peregrine._typing import PolarsDataType, PythonDataType
 
 
 def test_invalid_string_date() -> None:

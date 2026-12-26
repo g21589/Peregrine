@@ -5,16 +5,16 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-from polars.exceptions import (
+import peregrine as pl
+from peregrine.exceptions import (
     StructFieldNotFoundError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
 
 
 def test_list_eval_dtype_inference() -> None:
@@ -957,7 +957,7 @@ def test_list_eval_columns_optimizations(engine: EngineType) -> None:
 
 
 def test_list_eval_columns_io_plugin_predicate() -> None:
-    from polars.io.plugins import register_io_source
+    from peregrine.io.plugins import register_io_source
 
     df = pl.DataFrame({"l": [[1], [2]], "x": [1, 2]})
 

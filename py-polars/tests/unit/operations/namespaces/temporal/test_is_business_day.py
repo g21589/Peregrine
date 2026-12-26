@@ -4,9 +4,9 @@ from datetime import date, datetime
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError, ShapeError
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError, ShapeError
+from peregrine.testing import assert_series_equal
 
 
 @pytest.mark.parametrize(

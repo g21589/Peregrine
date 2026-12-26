@@ -6,8 +6,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -314,8 +314,8 @@ os.environ["POLARS_MAX_THREADS"] = "1"
 os.environ["POLARS_IDEAL_MORSEL_SIZE"] = ideal_morsel_size
 os.environ["POLARS_FORCE_EMPTY_READER_CAPABILITIES"] = force_empty_capabilities
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 full_expected_physical = [
      9, 10, 11, 12, 13, 14, 15, 16, 17, 18,

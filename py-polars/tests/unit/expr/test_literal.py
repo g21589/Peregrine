@@ -7,11 +7,11 @@ from zoneinfo import ZoneInfo
 import pytest
 from dateutil.tz import tzoffset
 
-import polars as pl
-from polars.testing import assert_frame_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 
 def test_literal_scalar_list_18686() -> None:

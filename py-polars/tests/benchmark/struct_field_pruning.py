@@ -30,7 +30,7 @@ os.environ.setdefault("POLARS_FORCE_ASYNC", "1")
 
 import pyarrow.parquet as pq
 
-import polars as pl
+import peregrine as pl
 
 if TYPE_CHECKING:
     from collections.abc import Callable

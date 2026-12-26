@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.exceptions import (
+import peregrine as pl
+from peregrine.exceptions import (
     ArgumentRemovedError,
     AttributeRemovedError,
     ComputeError,
     InvalidOperationError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

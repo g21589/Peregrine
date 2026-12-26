@@ -8,18 +8,18 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.exceptions import (
+import peregrine as pl
+from peregrine.exceptions import (
     ComputeError,
     InvalidOperationError,
     OutOfBoundsError,
     ShapeError,
 )
-from polars.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import time_func
 
 if TYPE_CHECKING:
-    from polars._typing import EngineType, PolarsDataType
+    from peregrine._typing import EngineType, PolarsDataType
 
 
 def test_list_arr_get() -> None:

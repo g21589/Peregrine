@@ -1522,7 +1522,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for Wrap<CastColumnsPolicy> {
             static DEFAULT: PyOnceLock<Wrap<CastColumnsPolicy>> = PyOnceLock::new();
 
             let out = DEFAULT.get_or_try_init(ob.py(), || {
-                let ob = PyModule::import(ob.py(), "polars.io.scan_options.cast_options")
+                let ob = PyModule::import(ob.py(), "peregrine.io.scan_options.cast_options")
                     .unwrap()
                     .getattr("ScanCastOptions")
                     .unwrap()

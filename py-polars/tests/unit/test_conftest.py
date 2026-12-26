@@ -2,7 +2,7 @@
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 
 @pytest.mark.xfail

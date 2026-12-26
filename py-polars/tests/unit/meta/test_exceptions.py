@@ -1,6 +1,6 @@
 import pytest
 
-from polars.exceptions import (
+from peregrine.exceptions import (
     CategoricalRemappingWarning,
     ComputeError,
     CustomUFuncWarning,

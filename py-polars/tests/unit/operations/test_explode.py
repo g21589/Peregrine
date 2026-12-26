@@ -9,11 +9,11 @@ import pyarrow as pa
 import pytest
 from hypothesis import given
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import ShapeError
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import series
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import ShapeError
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import series
 
 
 def test_explode_multiple() -> None:

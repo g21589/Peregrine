@@ -6,14 +6,14 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError
-from polars.io.database._inference import dtype_from_database_typename
+import peregrine as pl
+from peregrine.exceptions import ComputeError
+from peregrine.io.database._inference import dtype_from_database_typename
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 
 @pytest.mark.parametrize(

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-import polars as pl
-from polars.exceptions import InvalidOperationError
-from polars.meta import get_index_type
+import peregrine as pl
+from peregrine.exceptions import InvalidOperationError
+from peregrine.meta import get_index_type
 from tests.unit.sql import assert_sql_matches
 
 

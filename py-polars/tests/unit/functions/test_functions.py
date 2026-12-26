@@ -5,13 +5,13 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.exceptions import DuplicateError, InvalidOperationError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import DuplicateError, InvalidOperationError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import NUMERIC_DTYPES, TEMPORAL_DTYPES
 
 if TYPE_CHECKING:
-    from polars._typing import (
+    from peregrine._typing import (
         ConcatMethod,
         CorrelationMethod,
         EngineType,

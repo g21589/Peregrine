@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-import polars as pl
-from polars.exceptions import SQLSyntaxError
+import peregrine as pl
+from peregrine.exceptions import SQLSyntaxError
 from tests.unit.sql import assert_sql_matches
 
 

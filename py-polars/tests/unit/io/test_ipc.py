@@ -12,15 +12,15 @@ import pyarrow.ipc
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.interchange.protocol import CompatLevel
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric.strategies import dataframes
+import peregrine as pl
+from peregrine.interchange.protocol import CompatLevel
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric.strategies import dataframes
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import IpcCompression
+    from peregrine._typing import IpcCompression
     from tests.unit.conftest import MemoryUsage
 
 COMPRESSIONS = ["uncompressed", "lz4", "zstd"]

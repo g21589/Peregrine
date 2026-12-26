@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-import polars as pl
-import polars.selectors as cs
-from polars.exceptions import InvalidOperationError
-from polars.testing import assert_frame_equal
+import peregrine as pl
+import peregrine.selectors as cs
+from peregrine.exceptions import InvalidOperationError
+from peregrine.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 

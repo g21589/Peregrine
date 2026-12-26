@@ -10,17 +10,17 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 import pytest
 
-import polars as pl
-from polars.datatypes.group import INTEGER_DTYPES
-from polars.exceptions import ComputeError, InvalidOperationError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.datatypes.group import INTEGER_DTYPES
+from peregrine.exceptions import ComputeError, InvalidOperationError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractContextManager as ContextManager
     from pathlib import Path
 
-    from polars._typing import PolarsDataType, TimeUnit
+    from peregrine._typing import PolarsDataType, TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 

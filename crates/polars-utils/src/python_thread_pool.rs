@@ -35,7 +35,7 @@ impl PyThreadPool {
             static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
             CLS.get_or_init(py, || {
-                py.import("polars._utils.threading")
+                py.import("peregrine._utils.threading")
                     .unwrap()
                     .getattr("PyThreadPool")
                     .unwrap()
@@ -77,7 +77,7 @@ impl PyThreadPool {
         static CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
         CLS.get_or_init(py, || {
-            py.import("polars._utils.threading")
+            py.import("peregrine._utils.threading")
                 .unwrap()
                 .getattr("FnPoolWrap")
                 .unwrap()

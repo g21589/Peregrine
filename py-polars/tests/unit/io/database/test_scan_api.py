@@ -15,12 +15,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
+import peregrine as pl
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
 
 pytest.importorskip("polars_database")
 
@@ -72,7 +72,7 @@ def test_odbc_string_in_any_key_order() -> None:
 
 
 def test_sqlalchemy_uri_with_an_odbc_string_is_a_uri() -> None:
-    from polars.io.database._scan import _connection_kind
+    from peregrine.io.database._scan import _connection_kind
 
     uri = "mssql+pyodbc:///?odbc_connect=DRIVER={ODBC Driver 18};SERVER=h"
     assert _connection_kind(uri) == ("uri", uri)
@@ -89,7 +89,7 @@ def test_async_sqlalchemy_objects_are_refused() -> None:
 def test_missing_plugin_advice(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
 
-    from polars.io.database._scan import _plugin
+    from peregrine.io.database._scan import _plugin
 
     monkeypatch.setitem(sys.modules, "polars_database", None)
     with pytest.raises(ModuleNotFoundError, match="pip install"):
@@ -634,7 +634,7 @@ def test_plan_building_resolves_the_schema_without_the_gil(db: Path, call: str) 
     # The plugin needs the GIL to find the schema: building these plans held it, and
     # waited on the plugin forever. In a subprocess, so that a hang fails the test.
     code = f"""
-import polars as pl
+import peregrine as pl
 lf = pl.scan_database("t", "sqlite:///" + {str(db)!r})
 {call}
 """

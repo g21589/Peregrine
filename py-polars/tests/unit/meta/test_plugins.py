@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError
-from polars.plugins import (
+import peregrine as pl
+from peregrine.exceptions import ComputeError
+from peregrine.plugins import (
     _is_dynamic_lib,
     _resolve_plugin_path,
     _serialize_kwargs,

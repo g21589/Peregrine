@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import polars as pl
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import PolarsDataType
+    from peregrine._typing import PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 KINDS = ["sum", "count", "prod", "min", "max"]

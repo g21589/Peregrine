@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from hypothesis import example, given
 
-import polars as pl
-from polars.testing.asserts.frame import assert_frame_equal
-from polars.testing.parametric import dataframes
+import peregrine as pl
+from peregrine.testing.asserts.frame import assert_frame_equal
+from peregrine.testing.parametric import dataframes
 
 
 @given(

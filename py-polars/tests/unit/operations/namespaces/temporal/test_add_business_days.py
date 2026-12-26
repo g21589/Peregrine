@@ -9,12 +9,12 @@ import numpy as np
 import pytest
 from hypothesis import assume, given
 
-import polars as pl
-from polars.exceptions import ComputeError, InvalidOperationError, ShapeError
-from polars.testing import assert_series_equal
+import peregrine as pl
+from peregrine.exceptions import ComputeError, InvalidOperationError, ShapeError
+from peregrine.testing import assert_series_equal
 
 if TYPE_CHECKING:
-    from polars._typing import Roll, TimeUnit
+    from peregrine._typing import Roll, TimeUnit
 
 from zoneinfo import ZoneInfo
 

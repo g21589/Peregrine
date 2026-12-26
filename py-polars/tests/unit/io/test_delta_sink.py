@@ -12,11 +12,11 @@ import pyarrow as pa
 import pytest
 from deltalake import DeltaTable, write_deltalake
 
-import polars as pl
-from polars._utils.various import parse_version
-from polars._utils.wrap import wrap_ldf
-from polars.exceptions import ComputeError, SchemaError
-from polars.io.delta._sink import (
+import peregrine as pl
+from peregrine._utils.various import parse_version
+from peregrine._utils.wrap import wrap_ldf
+from peregrine.exceptions import ComputeError, SchemaError
+from peregrine.io.delta._sink import (
     _SINK_UUID_PROPERTY,
     DeltaSinkState,
     _format_float,
@@ -26,7 +26,7 @@ from polars.io.delta._sink import (
     _relative_data_path,
     _stats_column_paths,
 )
-from polars.testing import assert_frame_equal
+from peregrine.testing import assert_frame_equal
 
 pytestmark = pytest.mark.write_disk
 
@@ -993,7 +993,7 @@ def test_delta_sink_deltalake_api_missing(
 
 
 def test_delta_sink_no_credential_provider(monkeypatch: pytest.MonkeyPatch) -> None:
-    from polars.io.cloud.credential_provider._builder import (
+    from peregrine.io.cloud.credential_provider._builder import (
         CredentialProviderBuilder,
     )
 

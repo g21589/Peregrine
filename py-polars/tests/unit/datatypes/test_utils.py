@@ -3,9 +3,9 @@ from __future__ import annotations
 import pytest
 from hypothesis import given
 
-import polars as pl
-from polars.datatypes._utils import dtype_to_init_repr
-from polars.testing.parametric import dtypes
+import peregrine as pl
+from peregrine.datatypes._utils import dtype_to_init_repr
+from peregrine.testing.parametric import dtypes
 
 
 @given(dtype=dtypes())

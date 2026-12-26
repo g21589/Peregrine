@@ -15,30 +15,30 @@ from deltalake import DeltaTable, WriterProperties, write_deltalake
 from deltalake.exceptions import DeltaError, DeltaProtocolError, TableNotFoundError
 from deltalake.table import TableMerger
 
-import polars as pl
-from polars._plr import PyLazyFrame
-from polars._utils.wrap import wrap_ldf
-from polars.exceptions import ArgumentRemovedError
-from polars.io.cloud._utils import NoPickleOption
-from polars.io.cloud.credential_provider._builder import (
+import peregrine as pl
+from peregrine._plr import PyLazyFrame
+from peregrine._utils.wrap import wrap_ldf
+from peregrine.exceptions import ArgumentRemovedError
+from peregrine.io.cloud._utils import NoPickleOption
+from peregrine.io.cloud.credential_provider._builder import (
     _init_credential_provider_builder,
 )
-from polars.io.delta._dataset import (
+from peregrine.io.delta._dataset import (
     DeltaDataset,
     _source_sizes,
     _table_root,
 )
-from polars.io.delta._utils import (
+from peregrine.io.delta._utils import (
     _extract_table_statistics_from_delta_add_actions,
     _widen_truncated_timestamp_max,
 )
-from polars.meta import get_index_type
-from polars.testing import assert_frame_equal, assert_frame_not_equal
+from peregrine.meta import get_index_type
+from peregrine.testing import assert_frame_equal, assert_frame_not_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from polars._typing import TimeUnit
+    from peregrine._typing import TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 
@@ -853,7 +853,7 @@ def test_scan_delta_schema_evolution_nested_struct_field_19915(tmp_path: Path) -
 def test_scan_delta_storage_options_from_delta_table(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    import polars.io.delta._dataset
+    import peregrine.io.delta._dataset
 
     storage_options_checked = False
 
@@ -873,7 +873,7 @@ def test_scan_delta_storage_options_from_delta_table(
         return pl.scan_parquet(*a, **kw)
 
     plmonkeypatch.setattr(
-        polars.io.delta._dataset, "scan_parquet", assert_scan_parquet_storage_options
+        peregrine.io.delta._dataset, "scan_parquet", assert_scan_parquet_storage_options
     )
 
     df = pl.DataFrame({"a": ["test"], "properties": [{"property_key": {"item": 1}}]})

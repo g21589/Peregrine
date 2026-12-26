@@ -15,22 +15,22 @@ from typing import TYPE_CHECKING, Any
 import zstandard
 from hypothesis import given
 
-from polars.datatypes.group import FLOAT_DTYPES
+from peregrine.datatypes.group import FLOAT_DTYPES
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from polars._typing import TimeUnit
+    from peregrine._typing import TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 import orjson
 import pyarrow as pa
 import pytest
 
-import polars as pl
-from polars.exceptions import ComputeError
-from polars.testing import assert_frame_equal, assert_series_equal
-from polars.testing.parametric import dataframes
+import peregrine as pl
+from peregrine.exceptions import ComputeError
+from peregrine.testing import assert_frame_equal, assert_series_equal
+from peregrine.testing.parametric import dataframes
 
 
 @pytest.mark.may_fail_cloud  # reason: object

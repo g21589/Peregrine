@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import polars as pl
-from polars.io.plugins import IOSourceScanFunction, register_io_source
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine.io.plugins import IOSourceScanFunction, register_io_source
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from polars._typing import EngineType
+    from peregrine._typing import EngineType
 
 
 def test_io_plugin_predicate_no_serialization_21130() -> None:
@@ -297,8 +297,8 @@ import sys
 
 os.environ["POLARS_MAX_THREADS"] = "1"
 
-import polars as pl
-from polars.io.plugins import register_io_source
+import peregrine as pl
+from peregrine.io.plugins import register_io_source
 
 assert pl.thread_pool_size() == 1
 

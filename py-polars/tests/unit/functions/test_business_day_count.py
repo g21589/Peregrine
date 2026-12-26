@@ -9,10 +9,10 @@ import numpy as np
 import pytest
 from hypothesis import assume, given, reject
 
-import polars as pl
-from polars._utils.various import parse_version
-from polars.exceptions import ComputeError, ShapeError
-from polars.testing import assert_frame_equal, assert_series_equal
+import peregrine as pl
+from peregrine._utils.various import parse_version
+from peregrine.exceptions import ComputeError, ShapeError
+from peregrine.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable

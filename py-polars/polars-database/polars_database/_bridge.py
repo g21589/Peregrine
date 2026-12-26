@@ -3829,7 +3829,6 @@ class _ArrowOdbcSession:
         self, sql: str, batch_size: int | None, bind: bool = True
     ) -> Iterator[DataFrame]:
         import arrow_odbc
-
         import polars as pl
 
         reader = arrow_odbc.read_arrow_batches_from_odbc(
