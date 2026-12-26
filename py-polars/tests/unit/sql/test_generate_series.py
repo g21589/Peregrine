@@ -4,13 +4,13 @@ from datetime import date, datetime
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     InvalidOperationError,
     SQLInterfaceError,
     SQLSyntaxError,
 )
-from peregrine.testing import assert_frame_equal
+from pereg.testing import assert_frame_equal
 
 
 @pytest.mark.parametrize(

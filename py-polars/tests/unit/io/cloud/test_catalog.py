@@ -2,8 +2,8 @@ import re
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ArgumentRemovedError
+import pereg as pl
+from pereg.exceptions import ArgumentRemovedError
 
 
 def test_catalog_require_https() -> None:

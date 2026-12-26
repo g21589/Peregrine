@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 pytestmark = pytest.mark.benchmark()
 

@@ -12,10 +12,10 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-import peregrine as pl
-from peregrine.exceptions import AttributeRemovedError
-from peregrine.testing import assert_frame_equal, assert_series_equal
-from peregrine.testing.parametric.strategies.core import series
+import pereg as pl
+from pereg.exceptions import AttributeRemovedError
+from pereg.testing import assert_frame_equal, assert_series_equal
+from pereg.testing.parametric.strategies.core import series
 
 if TYPE_CHECKING:
     from collections.abc import Callable

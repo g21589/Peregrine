@@ -4,10 +4,10 @@ from typing import TYPE_CHECKING
 
 from hypothesis import given
 
-from peregrine.testing.parametric import dataframes
+from pereg.testing.parametric import dataframes
 
 if TYPE_CHECKING:
-    import peregrine as pl
+    import pereg as pl
 
 
 @given(df=dataframes())

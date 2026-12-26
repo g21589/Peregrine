@@ -8,12 +8,12 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import NUMERIC_DTYPES, TEMPORAL_DTYPES
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 def test_dtype() -> None:

@@ -8,16 +8,12 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
-    AttributeRemovedError,
-    ComputeError,
-    InvalidOperationError,
-)
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.exceptions import AttributeRemovedError, ComputeError, InvalidOperationError
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import ClosedInterval, EngineType, Label, StartBy
+    from pereg._typing import ClosedInterval, EngineType, Label, StartBy
 
 
 @pytest.mark.parametrize(

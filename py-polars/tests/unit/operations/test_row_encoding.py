@@ -7,17 +7,17 @@ import pyarrow as pa
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.testing import assert_frame_equal, assert_series_equal
-from peregrine.testing.parametric import dataframes, series
-from peregrine.testing.parametric.strategies.dtype import dtypes
+import pereg as pl
+import pereg.selectors as cs
+from pereg.testing import assert_frame_equal, assert_series_equal
+from pereg.testing.parametric import dataframes, series
+from pereg.testing.parametric.strategies.dtype import dtypes
 from tests.unit.conftest import FLOAT_DTYPES, INTEGER_DTYPES
 
 if TYPE_CHECKING:
     from typing import Any
 
-    from peregrine._typing import ArrayLike, EngineType, PolarsDataType
+    from pereg._typing import ArrayLike, EngineType, PolarsDataType
 
 FIELD_COMBS = [
     (descending, nulls_last, False)

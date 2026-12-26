@@ -22,8 +22,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.testing import assert_frame_equal
 from tests.unit.io.database._databricks import CHAR_VALUES, ENV, ensure_seeded
 
 if TYPE_CHECKING:

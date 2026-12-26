@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine._dependencies import gevent
-from peregrine.exceptions import ColumnNotFoundError
+import pereg as pl
+from pereg._dependencies import gevent
+from pereg.exceptions import ColumnNotFoundError
 
 if TYPE_CHECKING:
     from collections.abc import Callable

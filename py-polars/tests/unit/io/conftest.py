@@ -41,7 +41,7 @@ def normalize_path_separator_pl(s: Any) -> Any:
 @pytest.fixture
 def reset_iceberg_catalog_resolver() -> Iterator[None]:
     """Restore the default Iceberg catalog resolver after a test that may set one."""
-    from peregrine.io.iceberg._catalog_resolver import set_iceberg_catalog_resolver
+    from pereg.io.iceberg._catalog_resolver import set_iceberg_catalog_resolver
 
     yield
     set_iceberg_catalog_resolver(None)

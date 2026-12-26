@@ -4,15 +4,15 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import SQLSyntaxError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import SQLSyntaxError
+from pereg.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
 
 ENGINES: list[EngineType] = ["in-memory", "streaming"]
 

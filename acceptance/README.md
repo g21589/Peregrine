@@ -32,10 +32,10 @@ python -m venv .venv
 .venv/bin/pip install -r acceptance/requirements.txt
 ```
 
-Memory, speed and output. `peregrine` is the module to import from the candidate interpreter:
+Memory, speed and output. `pereg` is the module to import from the candidate interpreter:
 
 ```sh
-.venv/bin/python -m acceptance bench --candidate-python path/to/python --candidate-module peregrine
+.venv/bin/python -m acceptance bench --candidate-python path/to/python --candidate-module pereg
 ```
 
 The default of 20 million rows needs about 8 GB of free RAM. Use `--rows` for a smaller
@@ -56,7 +56,7 @@ Everything that can follow a `group_by`, on small data with many special cases: 
 infinities, equal values, empty and constant groups, sorted keys and values, and all data types:
 
 ```sh
-.venv/bin/python -m acceptance group-by --candidate-python path/to/python --candidate-module peregrine
+.venv/bin/python -m acceptance group-by --candidate-python path/to/python --candidate-module pereg
 ```
 
 This runs about 8,400 cases for each source of the DataFrame, once with the default settings and
@@ -70,10 +70,10 @@ noticed too.
 The Polars unit tests need its development requirements in both environments. This script creates
 two in the current directory, `baseline` with Polars and `candidate` with Peregrine. The latter does
 not contain Polars, so a test fails if Peregrine imports it. The candidate runs the same tests, in a
-copy that `acceptance/rename.py` changed to import `peregrine`:
+copy that `acceptance/rename.py` changed to import `pereg`:
 
 ```sh
-acceptance/environments.sh 3.13 path/to/peregrine_df.whl
+acceptance/environments.sh 3.13 path/to/pereg.whl
 baseline/bin/python -m acceptance upstream --candidate-python candidate/bin/python
 ```
 

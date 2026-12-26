@@ -17,10 +17,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine import _deferred, _deferred_series
-from peregrine._utils.compat import UTC
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg import _deferred, _deferred_series
+from pereg._utils.compat import UTC
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -105,10 +105,10 @@ def frames(
     path: Path, plmonkeypatch: pytest.MonkeyPatch
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """The same DataFrame in memory, and deferred."""
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
     expected = pl.read_parquet(path)
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
-    plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "0")
+    plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", "0")
     deferred = pl.read_parquet(path)
     assert expected._deferred is None
     assert deferred._deferred is not None
@@ -648,7 +648,7 @@ def test_simple_operations_are_deferred(
 
 
 def test_empty(tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch) -> None:
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "0")
     data().clear().write_parquet(tmp_path / "empty.parquet")
     df = pl.read_parquet(tmp_path / "empty.parquet")
     expected = data().clear()
@@ -669,7 +669,7 @@ def test_empty(tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_special_names(tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch) -> None:
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "0")
     names = ["^a.*$", "*", "a", "", "index", _deferred_series._deferred.ROW_INDEX]
     expected = pl.DataFrame({name: [str(i), "x", "x"] for i, name in enumerate(names)})
     expected.write_parquet(tmp_path / "names.parquet")

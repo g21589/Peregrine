@@ -6,9 +6,9 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal
-from peregrine.testing.parametric import column, dataframes
+import pereg as pl
+from pereg.testing import assert_frame_equal
+from pereg.testing.parametric import column, dataframes
 
 
 @given(

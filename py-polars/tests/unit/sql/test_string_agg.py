@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 from tests.unit.sql import assert_sql_matches
 
 

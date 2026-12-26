@@ -4,9 +4,9 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.datatypes.group import NUMERIC_DTYPES, TEMPORAL_DTYPES
-from peregrine.testing.asserts.frame import assert_frame_equal
+import pereg as pl
+from pereg.datatypes.group import NUMERIC_DTYPES, TEMPORAL_DTYPES
+from pereg.testing.asserts.frame import assert_frame_equal
 
 # Used by test_lazy_collect_schema_matches_computed_schema
 _TEST_COLLECT_SCHEMA_M_DTYPES = sorted(

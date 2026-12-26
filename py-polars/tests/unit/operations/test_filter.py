@@ -9,12 +9,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 def test_simplify_expression_lit_true_4376() -> None:
@@ -432,8 +432,8 @@ def _run_with_exact_memory_usage(code: str) -> None:
 def test_filter_short_run_does_not_keep_input() -> None:
     _run_with_exact_memory_usage(
         """\
-import peregrine as pl
-from peregrine._plr import _estimate_memory_usage
+import pereg as pl
+from pereg._plr import _estimate_memory_usage
 
 n = 1_000_000
 for values in [
@@ -458,8 +458,8 @@ for values in [
 def test_filter_short_run_shares_string_data() -> None:
     _run_with_exact_memory_usage(
         """\
-import peregrine as pl
-from peregrine._plr import _estimate_memory_usage
+import pereg as pl
+from pereg._plr import _estimate_memory_usage
 
 n = 100_000
 s = pl.Series(["x" * 1024]).gather(pl.zeros(n, pl.UInt32, eager=True))

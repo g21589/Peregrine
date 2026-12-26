@@ -3,24 +3,24 @@ requires = ["maturin>=1.15.0"]
 build-backend = "maturin"
 
 [project]
-name = "peregrine-df"
-description = "Polars with lower memory use"
-readme = "README.md"
-authors = [
-  { name = "Ritchie Vink", email = "ritchie46@gmail.com" },
-]
-# The version of Polars it is based on, and a number that goes up with each build for others.
-version = "2.2.0.post1"
+name = "pereg"
+description = "A fork of Polars that uses less memory"
+readme = "PYPI.md"
+# Polars is by Ritchie Vink and others, see LICENSE. They do not support this package.
+authors = [{ name = "The contributors of Peregrine and Polars" }]
+# The version of Polars it is based on. Later releases for the same one end in `.post1` and so on.
+version = "2.2.0"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 
 keywords = ["dataframe", "arrow", "out-of-core"]
 classifiers = [
-  "Development Status :: 5 - Production/Stable",
+  "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Science/Research",
   "License :: OSI Approved :: MIT License",
-  "Operating System :: OS Independent",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
@@ -38,7 +38,8 @@ dependencies = []
 
 [project.urls]
 Repository = "https://github.com/g21589/Peregrine"
-Documentation = "https://docs.pola.rs/api/python/stable/reference/index.html"
+Issues = "https://github.com/g21589/Peregrine/issues"
+"Reference of Polars" = "https://docs.pola.rs/api/python/stable/reference/index.html"
 
 [project.optional-dependencies]
 # NOTE: keep this list in sync with show_versions() and requirements-dev.txt
@@ -46,7 +47,7 @@ Documentation = "https://docs.pola.rs/api/python/stable/reference/index.html"
 # and for other runtimes.
 # Interop
 numpy = ["numpy >= 1.16.0"]
-pandas = ["pandas", "peregrine-df[pyarrow]"]
+pandas = ["pandas", "pereg[pyarrow]"]
 pyarrow = ["pyarrow >= 7.0.0"]
 pydantic = ["pydantic"]
 
@@ -55,17 +56,17 @@ calamine = ["fastexcel >= 0.9"]
 openpyxl = ["openpyxl >= 3.0.0"]
 xlsx2csv = ["xlsx2csv >= 0.8.0"]
 xlsxwriter = ["xlsxwriter"]
-excel = ["peregrine-df[calamine,openpyxl,xlsx2csv,xlsxwriter]"]
+excel = ["pereg[calamine,openpyxl,xlsx2csv,xlsxwriter]"]
 
 # Database
 adbc = ["adbc-driver-manager[dbapi]", "adbc-driver-sqlite[dbapi]"]
 connectorx = ["connectorx >= 0.3.2"]
-sqlalchemy = ["sqlalchemy", "peregrine-df[pandas]"]
+sqlalchemy = ["sqlalchemy", "pereg[pandas]"]
 # `polars-database` is the database scan plugin (`scan_database`), up to (excluding) its next
 # major version. It needs newer ConnectorX and SQLAlchemy than `read_database` does (it checks
 # both when it connects).
 database = [
-  "peregrine-df[adbc,connectorx,sqlalchemy]",
+  "pereg[adbc,connectorx,sqlalchemy]",
   "connectorx >= 0.4.6",
   "sqlalchemy >= 2.0",
   "polars-database >= 0.1.2, < 1.0.0",
@@ -90,21 +91,21 @@ timezone = ["tzdata; platform_system == 'Windows'"]
 
 # All
 all = [
-  "peregrine-df[async,cloudpickle,database,deltalake,excel,fsspec,graph,iceberg,numpy,pandas,plot,pyarrow,pydantic,style,timezone]",
+  "pereg[async,cloudpickle,database,deltalake,excel,fsspec,graph,iceberg,numpy,pandas,plot,pyarrow,pydantic,style,timezone]",
 ]
 
 [tool.maturin]
 manifest-path = "runtime/polars-runtime-32/Cargo.toml"
-module-name = "peregrine._polars_runtime"
+module-name = "pereg._polars_runtime"
 python-source = "src"
-include = [{ path = "src/peregrine/_build_feature_flags.py", format = ["sdist", "wheel"] }]
+include = [{ path = "src/pereg/_build_feature_flags.py", format = ["sdist", "wheel"] }]
 exclude = ["**/__pycache__/**"]
 
 [tool.pyrefly]
-project-includes = ["src/peregrine", "tests"]
+project-includes = ["src/pereg", "tests"]
 search-path = ["./src", ".", "./polars-database"]
 ignore-missing-imports = [
-  "peregrine._polars_runtime",
+  "pereg._polars_runtime",
   "IPython.*",
   "altair.*",
   "clickhouse_connect.*",
@@ -125,18 +126,18 @@ replace-imports-with-any = [
   "torch.*",
 ]
 # Pyrefly equivalent of mypy ignoring `no-any-return`
-# We exclude the peregrine module from warn_return_any, because the PyO3 api does not have Python
+# We exclude the pereg module from warn_return_any, because the PyO3 api does not have Python
 # type annotations. See https://github.com/PyO3/pyo3/issues/1112 for a discussion on adding
-# this capability. We could add a stub file for peregrine._plr (the PyO3 api), but that
+# this capability. We could add a stub file for pereg._plr (the PyO3 api), but that
 # amounts to duplicating almost all type annotations on our api, as the Python api itself is a
 # thin wrapper around the PyO3 api to start with.
 [[tool.pyrefly.sub-config]]
-matches = "src/peregrine/**"
+matches = "src/pereg/**"
 [tool.pyrefly.sub-config.errors]
 bad-return = false
 
 [tool.mypy]
-files = ["src/peregrine", "tests", "polars-database/polars_database"]
+files = ["src/pereg", "tests", "polars-database/polars_database"]
 num_workers = 4
 strict = true
 enable_error_code = [
@@ -174,8 +175,8 @@ module = [
   "moto.server",
   "openpyxl",
   "oracledb",
-    "peregrine._plr",
-  "peregrine._polars_runtime",
+    "pereg._plr",
+  "pereg._polars_runtime",
   "polars_cloud",
   "polars_database",
   "polars_nanook",
@@ -202,10 +203,10 @@ module = [
 follow_imports = "skip"
 
 [[tool.mypy.overrides]]
-module = ["peregrine.*"]
-# We exclude the peregrine module from warn_return_any, because the PyO3 api does not have Python
+module = ["pereg.*"]
+# We exclude the pereg module from warn_return_any, because the PyO3 api does not have Python
 # type annotations. See https://github.com/PyO3/pyo3/issues/1112 for a discussion on adding
-# this capability. We could add a stub file for peregrine._plr (the PyO3 api), but that
+# this capability. We could add a stub file for pereg._plr (the PyO3 api), but that
 # amounts to duplicating almost all type annotations on our api, as the Python api itself is a
 # thin wrapper around the PyO3 api to start with.
 warn_return_any = false
@@ -296,7 +297,7 @@ max-doc-length = 88
 convention = "numpy"
 
 [tool.ruff.lint.flake8-import-conventions.extend-aliases]
-peregrine = "pl"
+pereg = "pl"
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
@@ -359,7 +360,7 @@ filterwarnings = [
 xfail_strict = true
 
 [tool.coverage.run]
-source = ["peregrine"]
+source = ["pereg"]
 branch = true
 
 [tool.coverage.report]

@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-import peregrine._plr as plr
-from peregrine._utils.unstable import issue_unstable_warning
-from peregrine.config import _POLARS_CFG_ENV_VARS
-from peregrine.exceptions import AttributeRemovedError
+import pereg as pl
+import pereg._plr as plr
+from pereg._utils.unstable import issue_unstable_warning
+from pereg.config import _POLARS_CFG_ENV_VARS
+from pereg.exceptions import AttributeRemovedError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -608,8 +608,8 @@ def test_numeric_right_alignment() -> None:
 def test_config_load_save(tmp_path: Path) -> None:
     for file in (
         None,
-        tmp_path / "peregrine.config",
-        str(tmp_path / "peregrine.config"),
+        tmp_path / "pereg.config",
+        str(tmp_path / "pereg.config"),
     ):
         # set some config options...
         pl.Config.set_tbl_cols(12)
@@ -617,7 +617,7 @@ def test_config_load_save(tmp_path: Path) -> None:
         pl.Config.set_fmt_float("full")
         pl.Config.set_float_precision(6)
         pl.Config.set_thousands_separator(",")
-        assert os.environ.get("PEREGRINE_VERBOSE") == "1"
+        assert os.environ.get("PEREG_VERBOSE") == "1"
 
         if file is None:
             cfg = pl.Config.save()
@@ -633,7 +633,7 @@ def test_config_load_save(tmp_path: Path) -> None:
         pl.Config.set_fmt_float("mixed")
         pl.Config.set_float_precision(2)
         pl.Config.set_thousands_separator(None)
-        assert os.environ.get("PEREGRINE_VERBOSE") == "0"
+        assert os.environ.get("PEREG_VERBOSE") == "0"
 
         # ...load back from config file/string...
         assert isinstance(cfg, str)  # pyrefly: ignore[unbound-name]
@@ -653,8 +653,8 @@ def test_config_load_save(tmp_path: Path) -> None:
             pl.Config.load_from_file(file)
 
         # ...and confirm the saved options were set.
-        assert os.environ.get("PEREGRINE_FMT_MAX_COLS") == "12"
-        assert os.environ.get("PEREGRINE_VERBOSE") == "1"
+        assert os.environ.get("PEREG_FMT_MAX_COLS") == "12"
+        assert os.environ.get("PEREG_VERBOSE") == "1"
         assert plr.get_float_fmt() == "full"
         assert plr.get_float_precision() == 6
 
@@ -664,8 +664,8 @@ def test_config_load_save(tmp_path: Path) -> None:
             assert e not in pl.Config.state(if_set=True)
             assert e in pl.Config.state()
 
-        assert os.environ.get("PEREGRINE_FMT_MAX_COLS") is None
-        assert os.environ.get("PEREGRINE_VERBOSE") is None
+        assert os.environ.get("PEREG_FMT_MAX_COLS") is None
+        assert os.environ.get("PEREG_VERBOSE") is None
         assert plr.get_float_fmt() == "mixed"
         assert plr.get_float_precision() is None
 
@@ -693,12 +693,12 @@ def test_config_load_save_context() -> None:
 
     # Load the default config, validate load & context manager behaviour.
     with pl.Config.load(default_state):
-        assert os.environ.get("PEREGRINE_FMT_TABLE_FORMATTING") is None
-        assert os.environ.get("PEREGRINE_VERBOSE") is None
+        assert os.environ.get("PEREG_FMT_TABLE_FORMATTING") is None
+        assert os.environ.get("PEREG_VERBOSE") is None
 
     # Ensure earlier state was restored.
-    assert os.environ["PEREGRINE_FMT_TABLE_FORMATTING"] == "ASCII_MARKDOWN"
-    assert os.environ["PEREGRINE_VERBOSE"]
+    assert os.environ["PEREG_FMT_TABLE_FORMATTING"] == "ASCII_MARKDOWN"
+    assert os.environ["PEREG_VERBOSE"]
 
     # Restore defaults for other tests.
     pl.Config.restore_defaults()
@@ -724,27 +724,27 @@ def test_config_instances() -> None:
     )
 
     # confirm that the options have not been applied yet
-    assert os.environ.get("PEREGRINE_FMT_TABLE_FORMATTING") is None
+    assert os.environ.get("PEREG_FMT_TABLE_FORMATTING") is None
 
     # confirm that the deferred options are applied when the instance context
     # is entered into, and that they can be re-used without leaking state
     @cfg_markdown
     def fn1() -> str | None:
-        return os.environ.get("PEREGRINE_FMT_TABLE_FORMATTING")
+        return os.environ.get("PEREG_FMT_TABLE_FORMATTING")
 
     assert fn1() == "MARKDOWN"
-    assert os.environ.get("PEREGRINE_FMT_TABLE_FORMATTING") is None
+    assert os.environ.get("PEREG_FMT_TABLE_FORMATTING") is None
 
     with cfg_markdown:  # can re-use instance as decorator and context
-        assert os.environ.get("PEREGRINE_FMT_TABLE_FORMATTING") == "MARKDOWN"
-    assert os.environ.get("PEREGRINE_FMT_TABLE_FORMATTING") is None
+        assert os.environ.get("PEREG_FMT_TABLE_FORMATTING") == "MARKDOWN"
+    assert os.environ.get("PEREG_FMT_TABLE_FORMATTING") is None
 
     @cfg_markdown
     def fn2() -> str | None:
-        return os.environ.get("PEREGRINE_FMT_TABLE_FORMATTING")
+        return os.environ.get("PEREG_FMT_TABLE_FORMATTING")
 
     assert fn2() == "MARKDOWN"
-    assert os.environ.get("PEREGRINE_FMT_TABLE_FORMATTING") is None
+    assert os.environ.get("PEREG_FMT_TABLE_FORMATTING") is None
 
     df = pl.DataFrame({f"c{idx}": [idx] * 10 for idx in range(10)})
 
@@ -841,7 +841,7 @@ def test_config_state_env_only() -> None:
 def test_set_streaming_chunk_size() -> None:
     with pl.Config() as cfg:
         cfg.set_streaming_chunk_size(8)
-        assert os.environ.get("PEREGRINE_IDEAL_MORSEL_SIZE") == "8"
+        assert os.environ.get("PEREG_IDEAL_MORSEL_SIZE") == "8"
 
     with pytest.raises(ValueError), pl.Config() as cfg:
         cfg.set_streaming_chunk_size(0)
@@ -1012,12 +1012,10 @@ def test_unset_config_env_vars(
     assert environment_variable in _POLARS_CFG_ENV_VARS
 
     with pl.Config(**{config_setting: value}):
-        assert (
-            os.environ[environment_variable.replace("POLARS", "PEREGRINE")] == expected
-        )
+        assert os.environ[environment_variable.replace("POLARS", "PEREG")] == expected
 
     with pl.Config(**{config_setting: None}):  # type: ignore[arg-type]
-        assert environment_variable.replace("POLARS", "PEREGRINE") not in os.environ
+        assert environment_variable.replace("POLARS", "PEREG") not in os.environ
 
 
 def test_removed_set_auto_structify() -> None:

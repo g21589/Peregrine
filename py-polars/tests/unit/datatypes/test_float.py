@@ -1,8 +1,8 @@
 import pyarrow as pa
 import pytest
 
-import peregrine as pl
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg.testing import assert_series_equal
 
 
 def test_nan_in_group_by_agg() -> None:

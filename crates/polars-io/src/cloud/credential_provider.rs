@@ -704,7 +704,7 @@ mod python_impl {
 
             let opt_initialized_py_object = Python::attach(|py| {
                 let v = py
-                    .import(intern!(py, "peregrine.io.cloud.credential_provider._builder"))?
+                    .import(intern!(py, "pereg.io.cloud.credential_provider._builder"))?
                     .call_method1(
                         intern!(py, "_build_auto_init_credential_provider"),
                         (config_json, clear_cached_credentials),

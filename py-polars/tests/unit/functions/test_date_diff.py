@@ -6,17 +6,17 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ComputeError,
     InvalidOperationError,
     SchemaError,
     ShapeError,
 )
-from peregrine.testing import assert_frame_equal
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import DateDiffUnit, TimeUnit
+    from pereg._typing import DateDiffUnit, TimeUnit
 
 UNITS: list[DateDiffUnit] = [
     "year",

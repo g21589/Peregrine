@@ -4,9 +4,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, OutOfBoundsError, ShapeError
-from peregrine.testing import (
+import pereg as pl
+from pereg.exceptions import ComputeError, OutOfBoundsError, ShapeError
+from pereg.testing import (
     assert_frame_equal,
     assert_frame_not_equal,
     assert_series_equal,

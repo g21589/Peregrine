@@ -8,8 +8,8 @@ from typing import Any, Literal
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
@@ -17,7 +17,7 @@ from peregrine.exceptions import (
     SQLInterfaceError,
     SQLSyntaxError,
 )
-from peregrine.testing import assert_frame_equal
+from pereg.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 
@@ -412,7 +412,7 @@ def test_join_left_multi_nested() -> None:
 
 
 def test_join_misc_13618() -> None:
-    import peregrine as pl
+    import pereg as pl
 
     df = pl.DataFrame(
         {

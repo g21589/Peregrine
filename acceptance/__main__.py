@@ -24,7 +24,7 @@ def main() -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--baseline-python", default=sys.executable)
     common.add_argument("--candidate-python", default=sys.executable)
-    common.add_argument("--candidate-module", default="peregrine")
+    common.add_argument("--candidate-module", default="pereg")
     common.add_argument("--cache", type=Path, default=Path(".acceptance"))
 
     b = commands.add_parser("bench", parents=[common], help="memory, speed and output")

@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.exceptions import InvalidOperationError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg.exceptions import InvalidOperationError
+from pereg.testing import assert_frame_equal
 from tests.unit.sql import assert_sql_matches
 
 

@@ -1,4 +1,4 @@
-import peregrine as pl
+import pereg as pl
 
 
 def test_rolling_var_stability_12905() -> None:

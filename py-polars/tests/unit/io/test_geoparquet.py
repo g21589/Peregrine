@@ -9,12 +9,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
     from tests.conftest import PlMonkeyPatch
 
 POINT_WKB = struct.pack("<bIdd", 1, 1, 1.0, 2.0)

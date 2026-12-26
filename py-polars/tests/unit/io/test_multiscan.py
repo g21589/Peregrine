@@ -12,9 +12,9 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-import peregrine as pl
-from peregrine.meta.index_type import get_index_type
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.meta.index_type import get_index_type
+from pereg.testing import assert_frame_equal
 from tests.unit.io.conftest import normalize_path_separator_pl
 
 if TYPE_CHECKING:

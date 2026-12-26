@@ -22,7 +22,7 @@ MODES = {
     "csv": "read_csv",
     "compressed": "results that are kept compressed",
 }
-DEFER, COMPRESS = "PEREGRINE_DEFER_MIN_MB", "PEREGRINE_COMPRESS_MIN_MB"
+DEFER, COMPRESS = "PEREG_DEFER_MIN_MB", "PEREG_COMPRESS_MIN_MB"
 # Many small parts, so that the results of threads have to be put together.
 SMALL_PARTS = {
     "POLARS_IDEAL_MORSEL_SIZE": "150",

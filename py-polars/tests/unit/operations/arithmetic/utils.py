@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-import peregrine as pl
+import pereg as pl
 
 
 def exec_op_with_series(lhs: pl.Series, rhs: pl.Series, op: Any) -> pl.Series:

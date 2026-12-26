@@ -2,8 +2,8 @@ import io
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError
+import pereg as pl
+from pereg.exceptions import ComputeError
 
 
 @pytest.mark.parametrize(

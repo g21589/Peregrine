@@ -12,18 +12,18 @@ from typing import (
 import pandas as pd
 import pytest
 
-import peregrine as pl
-from peregrine.datatypes._parse import (
+import pereg as pl
+from pereg.datatypes._parse import (
     _parse_forward_ref_into_dtype,
     _parse_generic_into_dtype,
     _parse_union_type_into_dtype,
     parse_into_dtype,
     parse_py_type_into_dtype,
 )
-from peregrine.datatypes.classes import Duration
+from pereg.datatypes.classes import Duration
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 def assert_dtype_equal(left: PolarsDataType, right: PolarsDataType) -> None:

@@ -6,13 +6,13 @@ from functools import reduce
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import (
+import pereg as pl
+from pereg.exceptions import (
     ArgumentRemovedError,
     ComputeError,
     InvalidOperationError,
 )
-from peregrine.testing import assert_frame_equal
+from pereg.testing import assert_frame_equal
 
 
 @pytest.mark.may_fail_cloud  # reason: eager - return_dtype must be set

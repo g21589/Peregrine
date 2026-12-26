@@ -13,15 +13,15 @@ import pytest
 import pytz
 from hypothesis import given
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.datatypes import DTYPE_TEMPORAL_UNITS
-from peregrine.exceptions import (
+import pereg as pl
+import pereg.selectors as cs
+from pereg.datatypes import DTYPE_TEMPORAL_UNITS
+from pereg.exceptions import (
     ComputeError,
     InvalidOperationError,
     PolarsInefficientMapWarning,
 )
-from peregrine.testing import (
+from pereg.testing import (
     assert_frame_equal,
     assert_series_equal,
     assert_series_not_equal,
@@ -29,7 +29,7 @@ from peregrine.testing import (
 from tests.unit.conftest import DATETIME_DTYPES, TEMPORAL_DTYPES
 
 if TYPE_CHECKING:
-    from peregrine._typing import (
+    from pereg._typing import (
         Ambiguous,
         PolarsDataType,
         PolarsTemporalType,

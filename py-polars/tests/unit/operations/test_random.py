@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ShapeError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.exceptions import ShapeError
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 
 def test_shuffle_group_by_reseed() -> None:

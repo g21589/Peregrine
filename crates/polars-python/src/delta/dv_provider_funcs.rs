@@ -34,7 +34,7 @@ pub fn call(callback: &PythonObject, paths: Buffer<PlRefPath>) -> PolarsResult<O
 
     Python::attach(|py| {
         // Wrap to Python
-        let pl = PyModule::import(py, "peregrine")?;
+        let pl = PyModule::import(py, "pereg")?;
         let py_df_wrapped = pl
             .getattr(intern!(py, "DataFrame"))?
             .getattr(intern!(py, "_from_pydf"))?

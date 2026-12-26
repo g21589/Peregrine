@@ -4,8 +4,8 @@ import re
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ArgumentRemovedError
+import pereg as pl
+from pereg.exceptions import ArgumentRemovedError
 
 
 def test_lf_explain_format_tree() -> None:

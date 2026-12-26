@@ -2,8 +2,8 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
+import pereg as pl
+import pereg.selectors as cs
 
 
 @pytest.fixture

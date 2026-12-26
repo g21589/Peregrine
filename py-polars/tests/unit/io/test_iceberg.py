@@ -70,31 +70,31 @@ from pyiceberg.types import (
     UUIDType,
 )
 
-import peregrine as pl
-from peregrine._utils.various import parse_version
-from peregrine.io._expand_paths import _expand_paths
-from peregrine.io.cloud._utils import NoPickleOption
-from peregrine.io.cloud.credential_provider._builder import CredentialProviderBuilder
-from peregrine.io.iceberg._dataset import (
+import pereg as pl
+from pereg._utils.various import parse_version
+from pereg.io._expand_paths import _expand_paths
+from pereg.io.cloud._utils import NoPickleOption
+from pereg.io.cloud.credential_provider._builder import CredentialProviderBuilder
+from pereg.io.iceberg._dataset import (
     IcebergCatalogConfig,
     IcebergScanResolver,
     IcebergScanTableSerializer,
     IcebergTableWrap,
     _NativeIcebergScanData,
 )
-from peregrine.io.iceberg._sink import (
+from pereg.io.iceberg._sink import (
     _SINK_UUID_PROPERTY,
     IcebergSinkState,
     PlIcebergPathProviderConfig,
 )
-from peregrine.io.iceberg._utils import (
+from pereg.io.iceberg._utils import (
     _convert_predicate,
     _new_pyiceberg_scan,
     _normalize_windows_iceberg_file_uri,
     _to_ast,
     try_convert_pyarrow_predicate,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.io.conftest import normalize_path_separator_pl
 from tests.unit.io.test_scan_row_deletion import write_position_deletes  # noqa: F401
 
@@ -111,7 +111,7 @@ if TYPE_CHECKING:
 
     from pyiceberg.table.snapshots import Snapshot
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
     from tests.conftest import PlMonkeyPatch
     from tests.unit.io.test_scan_row_deletion import (
         WritePositionDeletes,
@@ -1125,7 +1125,7 @@ def test_sink_iceberg_overwrite_snapshots(
 def test_sink_iceberg_overwrite_rejected_removes_rewritten_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg._sink import IcebergSinkState
+    from pereg.io.iceberg._sink import IcebergSinkState
 
     tbl, path = _one_file_table(tmp_path)
     rewritten: list[str] = []
@@ -1875,7 +1875,7 @@ def test_sink_iceberg_dynamic_partition_overwrite_unsupported(
 
 
 def test_sink_iceberg_dynamic_partition_overwrite_timestamp_ns() -> None:
-    from peregrine.io.iceberg._sink import _check_dynamic_overwrite_spec
+    from pereg.io.iceberg._sink import _check_dynamic_overwrite_spec
 
     # Nanosecond timestamps require V3 tables, which PyIceberg cannot write yet.
     with pytest.raises(NotImplementedError, match="nanosecond"):
@@ -2192,7 +2192,7 @@ def test_sink_iceberg_sort_order_floats(
 
 def test_sink_iceberg_sort_key_exprs_are_serializable() -> None:
     # Sink-plan serialization happens before sort keys are built; test them directly.
-    from peregrine.io.iceberg._sink import _sort_key_exprs
+    from pereg.io.iceberg._sink import _sort_key_exprs
 
     exprs, _, _ = _sort_key_exprs(
         IcebergSchema(NestedField(1, "value", LongType())),
@@ -2369,7 +2369,7 @@ def test_sink_iceberg_sort_order_stable_ties(tmp_path: Path) -> None:
 )
 @pytest.mark.write_disk
 def test_sink_iceberg_sort_order_timezone(tmp_path: Path, transform: Any) -> None:
-    from peregrine.io.iceberg._sink import _sort_key_exprs
+    from pereg.io.iceberg._sink import _sort_key_exprs
 
     tbl, _ = new_iceberg_table(
         tmp_path,
@@ -2830,7 +2830,7 @@ def test_sink_iceberg_partitioned_bucket_schema_merge(tmp_path: Path) -> None:
 def test_sink_iceberg_bucket_timestamp_ns() -> None:
     from pyiceberg.types import TimestamptzNanoType
 
-    from peregrine.io.iceberg._sink import _bucket_transform_expr
+    from pereg.io.iceberg._sink import _bucket_transform_expr
 
     nanos = [0, 1, 999, 1000, -1, -999, -1000, -1001, 1510871468123456789]
     for iceberg_type, time_zone in [
@@ -5182,7 +5182,7 @@ class _Clock:
 
 def _fixed_clock(plmonkeypatch: PlMonkeyPatch, now: int) -> _Clock:
     """Stop the clock of the credential renewals at `now`."""
-    import peregrine.io.iceberg._credentials as credentials
+    import pereg.io.iceberg._credentials as credentials
 
     clock = _Clock(now)
     plmonkeypatch.setattr(credentials, "_now", clock)
@@ -5279,8 +5279,8 @@ def test_scan_iceberg_vended_credentials_renewal_error(
 def test_scan_iceberg_renews_vended_credentials_by_catalog_name(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg import _catalog_resolver
-    from peregrine.io.iceberg._dataset import IcebergCatalogTableDescriptor
+    from pereg.io.iceberg import _catalog_resolver
+    from pereg.io.iceberg._dataset import IcebergCatalogTableDescriptor
 
     now = int(datetime.now().timestamp())
     _fixed_clock(plmonkeypatch, now)
@@ -5521,8 +5521,8 @@ def test_scan_iceberg_vended_credential_provider_cache_key(tmp_path: Path) -> No
     assert cache_key(tbl) != cache_key(other)
 
     # Keyed on the table, not on the scan's first data file (which pruning changes).
-    from peregrine.io.iceberg._credentials import renewing_credential_provider
-    from peregrine.io.iceberg._plugin import _data_location
+    from pereg.io.iceberg._credentials import renewing_credential_provider
+    from pereg.io.iceberg._plugin import _data_location
 
     _, builder = renewing_credential_provider(
         tbl, {"bearer_token": "t1"}, None, _data_location(tbl)
@@ -5556,7 +5556,7 @@ def test_scan_iceberg_vended_credential_provider_cache_key_expiry(
 def test_iceberg_catalog_table_descriptor_reuses_catalog(tmp_path: Path) -> None:
     from pyiceberg.catalog.noop import NoopCatalog
 
-    from peregrine.io.iceberg._dataset import (
+    from pereg.io.iceberg._dataset import (
         IcebergCatalogConfig,
         IcebergCatalogTableDescriptor,
     )
@@ -5687,7 +5687,7 @@ def test_scan_iceberg_renews_only_provider_credentials(tmp_path: Path) -> None:
 def test_iceberg_per_account_sas_token(
     properties: dict[str, str], location: str, expected: dict[str, str]
 ) -> None:
-    from peregrine.io.iceberg._plugin import _catalog_storage_options, _storage_options
+    from pereg.io.iceberg._plugin import _catalog_storage_options, _storage_options
 
     assert _catalog_storage_options(properties, location) == expected
     # The user's credentials replace it.
@@ -5773,8 +5773,8 @@ def test_sink_iceberg_catalog_storage_options(
 def test_sink_iceberg_renews_vended_credentials(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg._credentials import renewing_credential_provider
-    from peregrine.io.iceberg._plugin import _native_storage_options
+    from pereg.io.iceberg._credentials import renewing_credential_provider
+    from pereg.io.iceberg._plugin import _native_storage_options
 
     now = int(datetime.now().timestamp())
     tbl, catalog = _vended_table(
@@ -5787,7 +5787,7 @@ def test_sink_iceberg_renews_vended_credentials(
     assert provider() == ({"bearer_token": "t1"}, now + 3600 - 60)
 
     # A sink by catalog name carries only the name, as its state does.
-    from peregrine.io.iceberg import _catalog_resolver
+    from pereg.io.iceberg import _catalog_resolver
 
     plmonkeypatch.setattr(catalog, "load_table", lambda identifier: tbl)
     plmonkeypatch.setattr(
@@ -5816,7 +5816,7 @@ def test_sink_iceberg_renews_vended_credentials(
 def test_sink_iceberg_commit_renews_file_io(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
-    import peregrine.io.iceberg._credentials as credentials
+    import pereg.io.iceberg._credentials as credentials
 
     now = int(datetime.now().timestamp())
     clock = _fixed_clock(plmonkeypatch, now)
@@ -7404,8 +7404,8 @@ def test_scan_iceberg_min_max_statistics_filter(
 
 
 def test_import_decimal_from_iceberg_binary_repr_sign_extend_29449() -> None:
-    from peregrine._plr import PySeries
-    from peregrine._utils.wrap import wrap_s
+    from pereg._plr import PySeries
+    from pereg._utils.wrap import wrap_s
 
     # Iceberg stores the unscaled value as a two's-complement big-endian integer
     # using the minimum number of bytes, so the leading bytes must be sign-extended.
@@ -8322,7 +8322,7 @@ def test_scan_iceberg_row_estimate(
 
 
 def test_convert_iceberg_storage_options_dot_filtering() -> None:
-    from peregrine.io.iceberg._dataset import (
+    from pereg.io.iceberg._dataset import (
         _convert_iceberg_to_object_store_storage_options,
     )
 
@@ -8482,8 +8482,8 @@ def test_scan_iceberg_renamed_column_with_pruned_metadata(
     tmp_path: Path, plmonkeypatch: PlMonkeyPatch
 ) -> None:
     # Pruning must preserve renamed columns, which Iceberg maps by field ID.
-    from peregrine._plr import PyLazyFrame
-    from peregrine._utils.wrap import wrap_ldf
+    from pereg._plr import PyLazyFrame
+    from pereg._utils.wrap import wrap_ldf
 
     catalog = SqlCatalog(
         "default",
@@ -8522,7 +8522,7 @@ def test_scan_iceberg_renamed_column_with_pruned_metadata(
 def _count_opens(
     monkeypatch: pytest.MonkeyPatch, tbl: pyiceberg.table.Table, suffix: str = ".avro"
 ) -> list[str]:
-    from peregrine.io.iceberg._cache import CachingFileIO
+    from pereg.io.iceberg._cache import CachingFileIO
 
     assert not isinstance(tbl.io, CachingFileIO)
 
@@ -8543,7 +8543,7 @@ def _count_opens(
 def test_scan_iceberg_metadata_file_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg._cache import CachingFileIO, reset_metadata_file_cache
+    from pereg.io.iceberg._cache import CachingFileIO, reset_metadata_file_cache
 
     reset_metadata_file_cache()
 
@@ -8590,7 +8590,7 @@ def test_scan_iceberg_metadata_file_cache_disabled(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    from peregrine.io.iceberg._cache import reset_metadata_file_cache
+    from pereg.io.iceberg._cache import reset_metadata_file_cache
 
     plmonkeypatch.setenv("POLARS_ICEBERG_METADATA_FILE_CACHE_MB", "0")
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
@@ -8617,7 +8617,7 @@ def test_scan_iceberg_metadata_file_cache_disabled(
 
 
 def test_iceberg_metadata_file_cache_eviction() -> None:
-    from peregrine.io.iceberg._cache import CacheStats, IcebergMetadataFileCache
+    from pereg.io.iceberg._cache import CacheStats, IcebergMetadataFileCache
 
     cache = IcebergMetadataFileCache(max_bytes=10)
     stats = CacheStats()
@@ -8674,7 +8674,7 @@ _UUID = "0b9d4f5e-1c2a-4b3d-8e7f-6a5b4c3d2e1f"
     ],
 )
 def test_iceberg_metadata_file_cacheable(location: str, cacheable: bool) -> None:
-    from peregrine.io.iceberg._cache import _is_cacheable_metadata_file
+    from pereg.io.iceberg._cache import _is_cacheable_metadata_file
 
     assert _is_cacheable_metadata_file(location) is cacheable
 
@@ -8686,7 +8686,7 @@ def test_iceberg_load_static_table(
     from pyiceberg.io.pyarrow import PyArrowFileIO
     from pyiceberg.table import StaticTable
 
-    from peregrine.io.iceberg._cache import load_static_table, reset_metadata_file_cache
+    from pereg.io.iceberg._cache import load_static_table, reset_metadata_file_cache
 
     reset_metadata_file_cache()
 
@@ -8743,7 +8743,7 @@ def test_iceberg_load_static_table(
 def test_iceberg_metadata_file_cache_invalid_size(
     plmonkeypatch: PlMonkeyPatch,
 ) -> None:
-    from peregrine.io.iceberg._cache import (
+    from pereg.io.iceberg._cache import (
         get_metadata_file_cache,
         reset_metadata_file_cache,
     )
@@ -8769,7 +8769,7 @@ def test_iceberg_caching_file_io_scope(tmp_path: Path) -> None:
     from pyiceberg.catalog.rest.auth import NoopAuthManager
     from pyiceberg.io.pyarrow import PyArrowFileIO
 
-    from peregrine.io.iceberg._cache import CachingFileIO, IcebergMetadataFileCache
+    from pereg.io.iceberg._cache import CachingFileIO, IcebergMetadataFileCache
 
     cache = IcebergMetadataFileCache(max_bytes=1024)
 
@@ -8845,7 +8845,7 @@ def test_iceberg_caching_file_io_scope(tmp_path: Path) -> None:
 def test_iceberg_caching_file_io_copy_pickle(tmp_path: Path) -> None:
     from pyiceberg.io.pyarrow import PyArrowFileIO
 
-    from peregrine.io.iceberg._cache import CachingFileIO, IcebergMetadataFileCache
+    from pereg.io.iceberg._cache import CachingFileIO, IcebergMetadataFileCache
 
     manifest = tmp_path / f"{uuid.uuid4()}-m0.avro"
     manifest.write_bytes(b"data")
@@ -8867,7 +8867,7 @@ def test_iceberg_metadata_file_cache_wraps_once() -> None:
 
     from pyiceberg.io.pyarrow import PyArrowFileIO
 
-    from peregrine.io.iceberg._cache import CachingFileIO, with_metadata_file_cache
+    from pereg.io.iceberg._cache import CachingFileIO, with_metadata_file_cache
 
     scan = SimpleNamespace(io=PyArrowFileIO())
     with_metadata_file_cache(scan)
@@ -8882,7 +8882,7 @@ def test_iceberg_metadata_file_cache_wraps_once() -> None:
 def test_scan_iceberg_metadata_file_cache_incremental(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from peregrine.io.iceberg._cache import reset_metadata_file_cache
+    from pereg.io.iceberg._cache import reset_metadata_file_cache
 
     reset_metadata_file_cache()
 
@@ -8920,7 +8920,7 @@ def test_scan_iceberg_reuses_catalog(
 ) -> None:
     from pyiceberg.catalog.sql import SqlCatalog
 
-    import peregrine.io.iceberg._dataset as dataset_module
+    import pereg.io.iceberg._dataset as dataset_module
 
     tbl, catalog = new_iceberg_table(
         tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
@@ -8973,7 +8973,7 @@ def test_scan_iceberg_reuses_catalog(
 
 @pytest.mark.write_disk
 def test_scan_iceberg_catalog_descriptor_without_instance(tmp_path: Path) -> None:
-    from peregrine.io.iceberg._dataset import IcebergCatalogTableDescriptor
+    from pereg.io.iceberg._dataset import IcebergCatalogTableDescriptor
 
     tbl, catalog = new_iceberg_table(
         tmp_path, schema=IcebergSchema(NestedField(1, "a", LongType()))
@@ -9023,7 +9023,7 @@ def test_scan_iceberg_metadata_path_file_cache(
     plmonkeypatch: PlMonkeyPatch,
     capfd: pytest.CaptureFixture[str],
 ) -> None:
-    from peregrine.io.iceberg._cache import reset_metadata_file_cache
+    from pereg.io.iceberg._cache import reset_metadata_file_cache
 
     reset_metadata_file_cache()
     plmonkeypatch.setenv("POLARS_VERBOSE", "1")
@@ -9987,7 +9987,7 @@ def test_scan_iceberg_statistics_without_metrics() -> None:
 
     from pyiceberg.types import LongType
 
-    from peregrine.io.iceberg._utils import (
+    from pereg.io.iceberg._utils import (
         IcebergColumnStatisticsLoader,
         LoadFromBytesImpl,
     )
@@ -11339,7 +11339,7 @@ def _deletion_vector_blob(positions: list[int]) -> bytes:
 
 
 def test_iceberg_native_storage_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    import peregrine.io.iceberg._plugin as plugin
+    import pereg.io.iceberg._plugin as plugin
 
     class Table:
         def __init__(

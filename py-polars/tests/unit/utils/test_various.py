@@ -1,8 +1,8 @@
 import pytest
 
-from peregrine._utils.various import parse_version
-from peregrine._warnings import issue_warning
-from peregrine.exceptions import PerformanceWarning
+from pereg._utils.various import parse_version
+from pereg._warnings import issue_warning
+from pereg.exceptions import PerformanceWarning
 
 
 def test_issue_warning() -> None:

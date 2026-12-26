@@ -8,15 +8,15 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import PolarsInefficientMapWarning
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import PolarsInefficientMapWarning
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from peregrine._typing import EngineType, JoinStrategy, PolarsIntegerType
+    from pereg._typing import EngineType, JoinStrategy, PolarsIntegerType
     from tests.conftest import PlMonkeyPatch
 
 

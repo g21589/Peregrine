@@ -8,7 +8,7 @@ static SERIES: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static DATAFRAME: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 pub fn polars(py: Python<'_>) -> &Py<PyModule> {
-    POLARS.get_or_init(py, || py.import("peregrine").unwrap().unbind())
+    POLARS.get_or_init(py, || py.import("pereg").unwrap().unbind())
 }
 
 pub fn polars_rs(py: Python<'_>) -> &Py<PyAny> {

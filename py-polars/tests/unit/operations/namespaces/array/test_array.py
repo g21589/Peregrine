@@ -7,16 +7,16 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.exceptions import ComputeError, InvalidOperationError, ShapeError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg.exceptions import ComputeError, InvalidOperationError, ShapeError
+from pereg.testing import assert_frame_equal, assert_series_equal
 from tests.unit.conftest import INTEGER_DTYPES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 

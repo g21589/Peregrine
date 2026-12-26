@@ -1,9 +1,9 @@
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine.testing.asserts.frame import assert_frame_equal
-from peregrine.testing.parametric.strategies.core import dataframes
+import pereg as pl
+from pereg.testing.asserts.frame import assert_frame_equal
+from pereg.testing.parametric.strategies.core import dataframes
 
 
 @pytest.mark.parametrize("key1", ["col0", "col1"])

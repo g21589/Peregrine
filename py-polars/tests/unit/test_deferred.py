@@ -14,28 +14,28 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine import _deferred
-from peregrine import selectors as cs
-from peregrine.datatypes.group import (
+import pereg as pl
+from pereg import _deferred
+from pereg import selectors as cs
+from pereg.datatypes.group import (
     FLOAT_DTYPES,
     INTEGER_DTYPES,
     SIGNED_INTEGER_DTYPES,
 )
-from peregrine.exceptions import (
+from pereg.exceptions import (
     ColumnNotFoundError,
     ComputeError,
     InvalidOperationError,
     PolarsError,
     ShapeError,
 )
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from peregrine._typing import (
+    from pereg._typing import (
         ConcatMethod,
         EngineType,
         JoinStrategy,
@@ -49,7 +49,7 @@ IS_LARGE_OPERATION, IS_LARGE = _deferred._is_large_operation, _deferred._is_larg
 
 @pytest.fixture(autouse=True)
 def _defer_all_files(plmonkeypatch: pytest.MonkeyPatch) -> None:
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "0")
     # The expected results come from DataFrames in memory.
     plmonkeypatch.setattr(_deferred, "_is_large_operation", lambda plan: False)
     plmonkeypatch.setattr(_deferred, "_is_large", lambda df: False)
@@ -105,7 +105,7 @@ def test_small_sources_are_read_at_once(
 
     expected = [df, df, df.head(3), df]
     for min_size, deferred in [("0", True), ("1", False), ("inf", False)]:
-        plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", min_size)
+        plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", min_size)
         frames = read()
         assert [is_deferred(frame) for frame in frames] == [deferred] * 4
         for frame, expected_frame in zip(frames, expected, strict=True):
@@ -525,7 +525,7 @@ def test_same_results(
     plmonkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if compress:
-        plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+        plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", "0")
 
     def run(df: pl.DataFrame) -> Any:
         try:
@@ -685,7 +685,7 @@ def test_gathering_many_rows(
     assert_frame_equal(deferred.filter(pl.col("i") > 5)[rows[:2]], df[6:][rows[:2]])
 
     # Results that are not small are kept compressed.
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "1")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "1")
     actual = pl.read_parquet(tmp_path / "data.parquet")[rows]
     assert is_deferred(actual) == (n_rows > 3)
     assert_frame_equal(actual, df[rows])
@@ -1272,7 +1272,7 @@ def test_distinct_rows_of_many(tmp_path: Path, n_keys: int) -> None:
 def test_kept_results_have_the_types_that_were_computed(
     path: Path, df: pl.DataFrame, n_rows: int, plmonkeypatch: pytest.MonkeyPatch
 ) -> None:
-    plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+    plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", "0")
 
     def compute(df: pl.DataFrame) -> pl.DataFrame:
         # Polars plans a column of integers, but computes floats.
@@ -1544,7 +1544,7 @@ def test_files_with_different_columns(
     actual_concat = outcome(lambda: pl.concat(dfs))
     actual_relaxed = outcome(lambda: pl.concat(dfs, how="diagonal_relaxed"))
 
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
     assert_same(actual, outcome(lambda: pl.read_parquet(paths)))
     dfs = [pl.read_parquet(path) for path in paths]
     assert_same(actual_concat, outcome(lambda: pl.concat(dfs)))
@@ -1606,7 +1606,7 @@ def test_missing_files(paths: list[Path], plmonkeypatch: pytest.MonkeyPatch) -> 
         empty / "x.parquet",
     ]
     actual = [outcome(lambda source=s: pl.read_parquet(source)) for s in sources]
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
     expected = [outcome(lambda source=s: pl.read_parquet(source)) for s in sources]
     assert actual == expected
 
@@ -1704,7 +1704,7 @@ def test_small_files_are_deferred_once_there_are_many(
     size = 300 * (3 * 8 + 16)
     plmonkeypatch.setattr(_deferred, "MIN_SMALL_SIZE", size // 2)
     plmonkeypatch.setattr(_deferred, "_small_files_size", 0)
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", str(1.5 * size / 1024 / 1024))
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", str(1.5 * size / 1024 / 1024))
     actual = [is_deferred(pl.read_parquet(paths[0])) for _ in range(4)]
     assert actual == [False, False, True, True]
     # This one is too small.
@@ -1722,7 +1722,7 @@ def test_lazy_plans_of_results(
     plmonkeypatch: pytest.MonkeyPatch,
 ) -> None:
     if compress:
-        plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+        plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", "0")
     result = pl.read_parquet(path).filter(pl.col("a") > 10)
     lf = result.lazy()
     assert is_deferred(result)
@@ -1835,7 +1835,7 @@ def test_same_results_in_memory(
     plmonkeypatch.setattr(_deferred, "_is_large_operation", IS_LARGE_OPERATION)
     plmonkeypatch.setattr(_deferred, "_is_large", IS_LARGE)
     if compress:
-        plmonkeypatch.setenv("PEREGRINE_COMPRESS_MIN_MB", "0")
+        plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", "0")
     for other, expected_result in zip(others, expected, strict=True):
         assert_same(outcome(lambda: operation(other)), expected_result)  # noqa: B023
 
@@ -1868,11 +1868,11 @@ def test_same_results_for_ipc(
     df.write_ipc(path, compression=compression, record_batch_size=130)
     actual = pl.read_ipc(path)
     assert is_deferred(actual)
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
     expected = pl.read_ipc(path)
     assert not is_deferred(expected)
     expected_result = outcome(lambda: operation(expected))
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "0")
     for _ in range(2):
         assert_same(outcome(lambda: operation(actual)), expected_result)
     assert actual.n_chunks("all") == expected.n_chunks("all")
@@ -1903,7 +1903,7 @@ def test_contents_have_the_same_chunks(
     actual = read(tmp_path)
     assert is_deferred(actual)
     actual._df  # Reads everything.
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
     expected = read(tmp_path)
     assert not is_deferred(expected)
     assert actual.n_chunks("all") == expected.n_chunks("all")
@@ -1963,7 +1963,7 @@ def test_text_files(
     if isinstance(actual, pl.DataFrame):
         assert is_deferred(actual)
         first = [actual.head(3), actual.max(), actual.height]
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
     expected = outcome(lambda: read(path))
     if isinstance(expected, pl.DataFrame):
         assert not is_deferred(expected)
@@ -1991,7 +1991,7 @@ def cells(tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
     ).write_parquet(tmp_path / "cells.parquet", row_group_size=700)
     deferred = pl.read_parquet(tmp_path / "cells.parquet")
     assert is_deferred(deferred)
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
     return pl.read_parquet(tmp_path / "cells.parquet"), deferred
 
 
@@ -2132,7 +2132,7 @@ def test_pivot(
     df, deferred = cells
     expected = outcome(lambda: pivot(df))
     computed.clear()
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "0")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "0")
     actual = outcome(lambda: pivot(deferred))
     if isinstance(expected, tuple):
         # Several cells are not valid, and any of them can raise the error.
@@ -2208,7 +2208,7 @@ def test_ipc_files(
     actual = outcome(lambda: read(path))
     if isinstance(actual, pl.DataFrame):
         assert is_deferred(actual)
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", "inf")
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
     expected = outcome(lambda: read(path))
     if isinstance(expected, pl.DataFrame):
         assert not is_deferred(expected)
@@ -2221,7 +2221,7 @@ def test_small_text_files(tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch) -> 
     path.write_text(TEXT)
     n_bytes = pl.read_csv(path).estimated_size()
     plmonkeypatch.setattr(_deferred, "MIN_SMALL_SIZE", n_bytes // 4)
-    plmonkeypatch.setenv("PEREGRINE_DEFER_MIN_MB", str(1.5 * n_bytes / 1024 / 1024))
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", str(1.5 * n_bytes / 1024 / 1024))
     actual = [is_deferred(pl.read_csv(path)) for _ in range(4)]
     assert actual == [False, False, True, True]
     plmonkeypatch.setattr(_deferred, "MIN_SMALL_SIZE", 2 * len(TEXT))
@@ -2323,7 +2323,7 @@ GROUP_BY_AGGREGATIONS: list[Callable[[], Any]] = [
     "variables",
     [
         {},
-        {"PEREGRINE_COMPRESS_MIN_MB": "0"},
+        {"PEREG_COMPRESS_MIN_MB": "0"},
         # The two ways to aggregate groups, in many small parts.
         {"POLARS_IDEAL_MORSEL_SIZE": "150", "POLARS_GROUP_BY_SAMPLE_ROWS": "0"},
         {

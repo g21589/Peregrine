@@ -1,4 +1,4 @@
-import peregrine as pl
+import pereg as pl
 
 
 def test_constructor_non_strict_schema_17956() -> None:

@@ -11,15 +11,15 @@ import pyarrow as pa
 import pyarrow.ipc
 import pytest
 
-import peregrine as pl
-from peregrine.interchange.protocol import CompatLevel
-from peregrine.testing.asserts.frame import assert_frame_equal
+import pereg as pl
+from pereg.interchange.protocol import CompatLevel
+from pereg.testing.asserts.frame import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from peregrine._typing import IpcCompression
+    from pereg._typing import IpcCompression
     from tests.conftest import PlMonkeyPatch
 
 COMPRESSIONS = ["uncompressed", "lz4", "zstd"]
@@ -690,7 +690,7 @@ import resource
 import sys
 import tempfile
 
-import peregrine as pl
+import pereg as pl
 
 (_, n_chunks) = sys.argv
 

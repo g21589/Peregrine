@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine._plr import _parquet_metadata_pruned_json
+import pereg as pl
+from pereg._plr import _parquet_metadata_pruned_json
 
 if TYPE_CHECKING:
     from pathlib import Path

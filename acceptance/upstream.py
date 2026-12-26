@@ -1,7 +1,7 @@
 """Run the unit tests of the pinned Polars release against the baseline and a candidate.
 
 The baseline run shows which tests can pass in this environment. The candidate must
-pass every one of them, in a copy that imports `peregrine` instead of `polars`.
+pass every one of them, in a copy that imports `pereg` instead of `polars`.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ REPOSITORY = "https://github.com/pola-rs/polars"
 # Tests that cannot pass on Peregrine, with the reason.
 KNOWN_DIFFERENCES = {
     "tests.unit.io.database.test_scan_planning::test_sqlglot_older_than_the_minimum_is_refused": (
-        "imports `polars_database` alone, which needs Polars or `peregrine.as_polars`"
+        "imports `polars_database` alone, which needs Polars or `pereg.as_polars`"
     ),
     "tests.unit.meta.test_init::test_version": (
         "the version of the package has the number of the build of Peregrine at the end"
@@ -59,7 +59,7 @@ def fetch_tests(cache: Path) -> Path:
 
 def renamed_tests(checkout: Path) -> Path:
     """Copy the tests for Peregrine, which has another module name."""
-    renamed = checkout.with_name(f"{checkout.name}-peregrine")
+    renamed = checkout.with_name(f"{checkout.name}-pereg")
     if renamed.exists():
         shutil.rmtree(renamed)  # The rules may have changed since.
     caches = shutil.ignore_patterns("__pycache__")
@@ -94,7 +94,7 @@ def run_tests(target: Target, checkout: Path, xml: Path, args: list[str]) -> dic
     cmd += ["-q", f"--junitxml={xml}", *args]
     env = dict(os.environ)
     if target.module != "polars":
-        cmd += ["-p", "acceptance.peregrine_plugin"]
+        cmd += ["-p", "acceptance.pereg_plugin"]
         env["PYTHONPATH"] = str(ROOT)
     with log.open("w") as file:
         subprocess.run(cmd, cwd=checkout, env=env, stdout=file, stderr=subprocess.STDOUT)

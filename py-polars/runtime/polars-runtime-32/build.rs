@@ -29,7 +29,7 @@ fn main() {
         }
     }
 
-    let python_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/peregrine");
+    let python_source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/pereg");
     std::fs::write(
         python_source.join("_build_feature_flags.py"),
         format!("BUILD_FEATURE_FLAGS = \"{target_feats}\"\n"),

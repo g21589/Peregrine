@@ -5,8 +5,8 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import SchemaError
+import pereg as pl
+from pereg.exceptions import SchemaError
 
 
 @pytest.mark.parametrize(

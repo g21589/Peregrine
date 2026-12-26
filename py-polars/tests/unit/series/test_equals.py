@@ -4,9 +4,9 @@ from datetime import datetime
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ArgumentRemovedError
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg.exceptions import ArgumentRemovedError
+from pereg.testing import assert_series_equal
 
 
 def test_equals() -> None:

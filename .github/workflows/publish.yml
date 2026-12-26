@@ -1,0 +1,127 @@
+name: Publish
+
+# Uploads wheels that the workflows Linux and Windows built and tested to PyPI, as they are.
+# PyPI trusts this workflow, by its file name and its environment, so there is no token.
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux-run:
+        description: The run of Linux with the wheels (the number in its URL).
+        type: string
+        required: true
+      windows-run:
+        description: The run of Windows with the wheel.
+        type: string
+        required: true
+      upload:
+        description: Upload to PyPI. Otherwise, this only checks the wheels.
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency: publish
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: The runs belong to this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          check() { # name, run
+            read -r name conclusion sha < <(
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$2" --jq '"\(.name) \(.conclusion) \(.head_sha)"'
+            )
+            echo "$name: $conclusion, $sha"
+            [[ $name == "$1" && $conclusion == success ]]
+            # A merge commit is newer than the runs of its pull request, but has the same files.
+            git fetch --quiet --depth 1 origin "$sha"
+            git diff --exit-code --stat "$sha" HEAD
+          }
+          check Linux ${{ inputs.linux-run }}
+          check Windows ${{ inputs.windows-run }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ inputs.linux-run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ inputs.windows-run }}
+          github-token: ${{ github.token }}
+      - name: The wheels are complete and can be released
+        id: check
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("py-polars/pyproject.toml", "rb"))["project"]["version"])')
+          echo "version=$version" >> $GITHUB_OUTPUT
+          ls -l dist
+          for platform in manylinux2014_x86_64.manylinux_2_17_x86_64 manylinux2014_aarch64.manylinux_2_17_aarch64 win_amd64; do
+            test -f "dist/pereg-$version-cp310-abi3-$platform.whl"
+          done
+          test "$(ls dist | wc -l)" = 3
+          python -m pip install --quiet twine
+          python -m twine check --strict dist/*
+          (cd dist && sha256sum *) | tee -a $GITHUB_STEP_SUMMARY
+          code=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/pereg/$version/json")
+          [[ $code == 404 ]] || { echo "PyPI has version $version already ($code)."; exit 1; }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/
+
+  before:
+    needs: collect
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install.yml
+    with:
+      version: ${{ needs.collect.outputs.version }}
+      source: release
+
+  upload:
+    needs: [collect, before]
+    if: inputs.upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/pereg/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  after:
+    needs: [collect, upload]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/install.yml
+    with:
+      version: ${{ needs.collect.outputs.version }}
+      source: pypi

@@ -8,12 +8,12 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import given
 
-import peregrine as pl
-from peregrine._utils.convert import parse_as_duration_string
-from peregrine.testing import assert_series_equal
+import pereg as pl
+from pereg._utils.convert import parse_as_duration_string
+from pereg.testing import assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import RoundMode, TimeUnit
+    from pereg._typing import RoundMode, TimeUnit
 
 
 @pytest.mark.parametrize("time_zone", [None, "Asia/Kathmandu"])

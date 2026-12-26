@@ -11,19 +11,19 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine._utils.construction.dataframe import (
+import pereg as pl
+from pereg._utils.construction.dataframe import (
     _resolved_sequence_handlers,
     _sequence_of_dataclasses_to_pydf,
     _sequence_to_pydf_dispatcher,
 )
-from peregrine.exceptions import DataOrientationWarning, InvalidOperationError
-from peregrine.testing import assert_frame_equal
+from pereg.exceptions import DataOrientationWarning, InvalidOperationError
+from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from peregrine._typing import SchemaDict
+    from pereg._typing import SchemaDict
 
 
 def test_df_mixed_dtypes_string() -> None:
@@ -312,7 +312,7 @@ import dataclasses
 import sys
 import threading
 
-import peregrine as pl
+import pereg as pl
 sys.setswitchinterval(1e-6)
 
 THREADS = 8

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import DuplicateError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import DuplicateError
+from pereg.testing import assert_frame_equal
 
 
 @pytest.mark.parametrize(

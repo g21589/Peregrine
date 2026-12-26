@@ -5,8 +5,8 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import InvalidOperationError, SchemaError, SQLInterfaceError
+import pereg as pl
+from pereg.exceptions import InvalidOperationError, SchemaError, SQLInterfaceError
 from tests.unit.sql import assert_sql_matches
 
 

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -124,7 +124,7 @@ def test_cancel_on_downstream_error(driver: str) -> None:
 @pytest.mark.parametrize("driver", DRIVERS)
 def test_cancel_on_keyboard_interrupt(driver: str) -> None:
     code = (
-        "import peregrine as pl, sys\n"
+        "import pereg as pl, sys\n"
         f"pl.scan_database('big', {_uri()!r}, driver={driver!r}, batch_size=10_000)"
         ".select(pl.col('x').sum()).collect()\n"
     )
@@ -158,7 +158,7 @@ def test_cancel_on_keyboard_interrupt(driver: str) -> None:
 
 def _sink_rss(driver: str, n_rows: int, out: Path) -> dict[str, Any]:
     code = (
-        "import json, re, time, peregrine as pl\n"
+        "import json, re, time, pereg as pl\n"
         "t = time.monotonic()\n"
         f"pl.scan_database('big', {_uri()!r}, driver={driver!r})"
         f".filter(pl.col('id') <= {n_rows}).sink_parquet({str(out)!r})\n"
@@ -264,7 +264,7 @@ def test_python_drivers_stream(driver: str) -> None:
         " driver='sqlalchemy'",
     }[driver]
     code = (
-        "import re, peregrine as pl\n"
+        "import re, pereg as pl\n"
         f"lf = pl.scan_database('big', {source}, partition_on=None)\n"
         "out = lf.filter(pl.col('id') <= 5_000_000, pl.col('g') >= 0).head(10).collect()\n"
         "hwm = re.search(r'VmHWM:\\s+(\\d+)', open('/proc/self/status').read())\n"

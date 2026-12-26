@@ -6,13 +6,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import InvalidOperationError
-from peregrine.testing import assert_frame_equal
-from peregrine.testing.asserts.series import assert_series_equal
+import pereg as pl
+from pereg.exceptions import InvalidOperationError
+from pereg.testing import assert_frame_equal
+from pereg.testing.asserts.series import assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,7 @@
 from datetime import date
 
-import peregrine as pl
-from peregrine.testing.asserts.frame import assert_frame_equal
+import pereg as pl
+from pereg.testing.asserts.frame import assert_frame_equal
 
 
 def test_series_describe_int() -> None:

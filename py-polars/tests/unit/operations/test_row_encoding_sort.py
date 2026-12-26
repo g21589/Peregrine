@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import pytest
 from hypothesis import example, given
 
-import peregrine as pl
-from peregrine.testing import assert_frame_equal, assert_series_equal
-from peregrine.testing.parametric import column, dataframes, series
+import pereg as pl
+from pereg.testing import assert_frame_equal, assert_series_equal
+from pereg.testing.parametric import column, dataframes, series
 
 if TYPE_CHECKING:
-    from peregrine._typing import ArrayLike, PolarsDataType
+    from pereg._typing import ArrayLike, PolarsDataType
 
 Element = (
     None

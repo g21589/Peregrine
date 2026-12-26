@@ -8,13 +8,13 @@ import numpy as np
 import pytest
 from hypothesis import assume, given
 
-import peregrine as pl
-from peregrine.exceptions import InvalidOperationError
-from peregrine.testing import assert_frame_equal, assert_series_equal
-from peregrine.testing.parametric import column, dataframes
+import pereg as pl
+from pereg.exceptions import InvalidOperationError
+from pereg.testing import assert_frame_equal, assert_series_equal
+from pereg.testing.parametric import column, dataframes
 
 if TYPE_CHECKING:
-    from peregrine._typing import PolarsDataType
+    from pereg._typing import PolarsDataType
 
 
 @pytest.mark.parametrize(

@@ -4,13 +4,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import peregrine as pl
+import pereg as pl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from peregrine._typing import JoinStrategy
+    from pereg._typing import JoinStrategy
 
 
 @pytest.fixture

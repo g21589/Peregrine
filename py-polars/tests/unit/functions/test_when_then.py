@@ -7,14 +7,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine.exceptions import InvalidOperationError, ShapeError
-from peregrine.meta import get_index_type
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg.exceptions import InvalidOperationError, ShapeError
+from pereg.meta import get_index_type
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
 
 
 def test_when_then() -> None:
@@ -694,7 +694,7 @@ def test_chained_when_no_subclass_17142() -> None:
     when = pl.when(True).then(1).when(True)
 
     assert not isinstance(when, pl.Expr)
-    assert "<peregrine.expr.whenthen.ChainedWhen object at" in str(when)
+    assert "<pereg.expr.whenthen.ChainedWhen object at" in str(when)
 
 
 def test_when_then_chunked_structs_18673() -> None:

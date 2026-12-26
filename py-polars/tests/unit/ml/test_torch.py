@@ -5,10 +5,10 @@ from typing import Any
 
 import pytest
 
-import peregrine as pl
-import peregrine.selectors as cs
-from peregrine._dependencies import _lazy_import
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+import pereg.selectors as cs
+from pereg._dependencies import _lazy_import
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 # don't import torch until an actual test is triggered (the decorator already
 # ensures the tests aren't run locally; this avoids premature local import)

@@ -8,16 +8,16 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import ComputeError, InvalidOperationError
-from peregrine.io.plugins import register_io_source
-from peregrine.testing import assert_frame_equal
-from peregrine.testing.asserts.series import assert_series_equal
+import pereg as pl
+from pereg.exceptions import ComputeError, InvalidOperationError
+from pereg.io.plugins import register_io_source
+from pereg.testing import assert_frame_equal
+from pereg.testing.asserts.series import assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from peregrine._typing import EngineType, JoinStrategy
+    from pereg._typing import EngineType, JoinStrategy
     from tests.conftest import PlMonkeyPatch
 
 

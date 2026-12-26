@@ -7,12 +7,12 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import InvalidOperationError, ShapeError
-from peregrine.testing import assert_frame_equal, assert_series_equal
+import pereg as pl
+from pereg.exceptions import InvalidOperationError, ShapeError
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
-    from peregrine._typing import EngineType, TimeUnit, WindowMappingStrategy
+    from pereg._typing import EngineType, TimeUnit, WindowMappingStrategy
 
 
 def test_over_args() -> None:

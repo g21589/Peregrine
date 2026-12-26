@@ -14,16 +14,16 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import pytest
 
-import peregrine as pl
-from peregrine._utils.udfs import (
+import pereg as pl
+from pereg._utils.udfs import (
     _BYTECODE_PARSER_CACHE_,
     _INSTRUCTIONS_CACHE_,
     _NUMPY_FUNCTIONS,
     BytecodeParser,
 )
-from peregrine._utils.various import in_terminal_that_supports_colour
-from peregrine.exceptions import PolarsInefficientMapWarning
-from peregrine.testing import assert_frame_equal, assert_series_equal
+from pereg._utils.various import in_terminal_that_supports_colour
+from pereg.exceptions import PolarsInefficientMapWarning
+from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -409,9 +409,9 @@ def test_parse_invalid_function(func: str) -> None:
     TEST_CASES,
 )
 @pytest.mark.filterwarnings(
-    "ignore:.*:peregrine.exceptions.MapWithoutReturnDtypeWarning",
+    "ignore:.*:pereg.exceptions.MapWithoutReturnDtypeWarning",
     "ignore:invalid value encountered:RuntimeWarning",
-    "ignore:.*without specifying `return_dtype`:peregrine.exceptions.MapWithoutReturnDtypeWarning",
+    "ignore:.*without specifying `return_dtype`:pereg.exceptions.MapWithoutReturnDtypeWarning",
 )
 @pytest.mark.may_fail_cloud  # reason: eager - return_dtype must be set
 def test_parse_apply_functions(
@@ -466,9 +466,9 @@ def test_parse_apply_functions(
 
 
 @pytest.mark.filterwarnings(
-    "ignore:.*:peregrine.exceptions.MapWithoutReturnDtypeWarning",
+    "ignore:.*:pereg.exceptions.MapWithoutReturnDtypeWarning",
     "ignore:invalid value encountered:RuntimeWarning",
-    "ignore:.*without specifying `return_dtype`:peregrine.exceptions.MapWithoutReturnDtypeWarning",
+    "ignore:.*without specifying `return_dtype`:pereg.exceptions.MapWithoutReturnDtypeWarning",
 )
 def test_parse_apply_raw_functions() -> None:
     lf = pl.LazyFrame({"a": [1.1, 2.0, 3.4]})
@@ -600,7 +600,7 @@ def test_parse_apply_miscellaneous() -> None:
     ],
 )
 @pytest.mark.filterwarnings(
-    "ignore:.*without specifying `return_dtype`:peregrine.exceptions.MapWithoutReturnDtypeWarning"
+    "ignore:.*without specifying `return_dtype`:pereg.exceptions.MapWithoutReturnDtypeWarning"
 )
 def test_parse_apply_series(
     name: str, data: list[Any], func: Callable[[Any], Any], expr_repr: str
@@ -707,9 +707,7 @@ def test_list_column_note_omitted_for_regex_contains() -> None:
     assert "List column" not in message
 
 
-@pytest.mark.filterwarnings(
-    "ignore:.*:peregrine.exceptions.PolarsInefficientMapWarning"
-)
+@pytest.mark.filterwarnings("ignore:.*:pereg.exceptions.PolarsInefficientMapWarning")
 @pytest.mark.parametrize("negated", [False, True])
 def test_string_containment_suggestion_output_name(negated: bool) -> None:
     func = (lambda x: x not in "abc") if negated else (lambda x: x in "abc")
@@ -797,9 +795,7 @@ def test_containment_suggestion_rechecks_captured_values() -> None:
     assert parser.to_expression("text") == 'pl.col("text").is_in(MY_STRING)'
 
 
-@pytest.mark.filterwarnings(
-    "ignore:.*:peregrine.exceptions.PolarsInefficientMapWarning"
-)
+@pytest.mark.filterwarnings("ignore:.*:pereg.exceptions.PolarsInefficientMapWarning")
 @pytest.mark.parametrize(
     ("make_values", "data", "supported"),
     [
@@ -901,7 +897,7 @@ def disassembled(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         calls.append(x)
         return dis.get_instructions(x)
 
-    monkeypatch.setattr("peregrine._utils.udfs.get_instructions", get_instructions)
+    monkeypatch.setattr("pereg._utils.udfs.get_instructions", get_instructions)
     _INSTRUCTIONS_CACHE_.clear()
     return calls
 

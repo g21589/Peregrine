@@ -1,4 +1,4 @@
-import peregrine as pl
+import pereg as pl
 
 
 def test_integer_float_functions() -> None:

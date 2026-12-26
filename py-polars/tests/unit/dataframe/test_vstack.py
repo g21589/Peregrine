@@ -1,8 +1,8 @@
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import SchemaError, ShapeError
-from peregrine.testing import assert_frame_equal
+import pereg as pl
+from pereg.exceptions import SchemaError, ShapeError
+from pereg.testing import assert_frame_equal
 
 
 @pytest.fixture

@@ -52,7 +52,7 @@ pub static POLARS_TEMP_DIR_BASE_PATH: LazyLock<Box<Path>> = LazyLock::new(|| {
                 });
 
             if let Ok(v) = id {
-                std::env::temp_dir().join(format!("peregrine-{v}/"))
+                std::env::temp_dir().join(format!("pereg-{v}/"))
             } else {
                 return Err(std::io::Error::other(
                     "could not load $USER or $HOME environment variables",
@@ -62,9 +62,9 @@ pub static POLARS_TEMP_DIR_BASE_PATH: LazyLock<Box<Path>> = LazyLock::new(|| {
             // Setting permissions on Windows is not as easy compared to Unix, but fortunately
             // the default temporary directory location is underneath the user profile, so we
             // shouldn't need to do anything.
-            std::env::temp_dir().join("peregrine/")
+            std::env::temp_dir().join("pereg/")
         } else {
-            std::env::temp_dir().join("peregrine/")
+            std::env::temp_dir().join("pereg/")
         }
         .into_boxed_path();
 

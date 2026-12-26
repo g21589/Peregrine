@@ -8,14 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import peregrine as pl
-from peregrine.exceptions import SQLInterfaceError
-from peregrine.lazyframe.resolver import LazyFrameResolver
+import pereg as pl
+from pereg.exceptions import SQLInterfaceError
+from pereg.lazyframe.resolver import LazyFrameResolver
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from peregrine._typing import EngineType
+    from pereg._typing import EngineType
     from tests.conftest import PlMonkeyPatch
 
 
@@ -670,7 +670,7 @@ def test_recursive_background_single_thread() -> None:
             sys.executable,
             "-c",
             """\
-import peregrine as pl
+import pereg as pl
 
 def inner(s):
     d = pl.DataFrame({"a": [1, 2]})
