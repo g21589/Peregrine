@@ -140,8 +140,8 @@ a buffer, where Peregrine cannot leave the data in a file, a process holds 1,302
 ## Compared with Polars, operation by operation
 
 Peak memory and run time of every operation in the public API that works on data, with Polars 2.2.0
-and `pereg` 2.2.0. Each is one line of code, measured on its own together with reading the table that
-it uses:
+and `pereg` 2.2.0, which has the same engine as 0.0.1. Each is one line of code, measured on its own
+together with reading the table that it uses:
 
 ```python
 df = pl.read_parquet("fact.parquet")
@@ -1383,6 +1383,8 @@ types, options or caches. Data goes from one to the other without a copy, throug
   row in a `LazyFrame` of Polars, and all rows in a `DataFrame`. Peregrine always counts all rows.
 - `df.select(pl.int_ranges(0, 3))`, and other functions that make lists of constants only, give one
   row. Polars repeats it for each part of a DataFrame that was read in several parts.
+- `pl.__version__` is the version of Peregrine. Programs that compare it with a version of Polars
+  should use `pl.__polars_version__`, or `pereg.as_polars`.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.
 - The GPU engine and Polars Cloud are not available.
 
@@ -1393,13 +1395,23 @@ kind need AVX2, as those since about 2015 have. A wheel works with Python 3.10 a
 versions, except builds without the GIL. Those for Linux need glibc 2.17 or later, as in every
 distribution since 2014, but not Alpine.
 
-The workflows [Linux](https://github.com/g21589/Peregrine/actions/workflows/linux.yml) and
-[Windows](https://github.com/g21589/Peregrine/actions/workflows/windows.yml) build the wheels, run
-the tests of Polars with them, and keep them with each run. To release them, start
-[Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) with the numbers of a
-run of each. It installs them on every version of Python, uploads the same files to PyPI, and
-installs them again from there. PyPI does not take a version twice, so change it in
-`py-polars/pyproject.toml` before building.
+Peregrine has version numbers of its own, starting with 0.0.1. `pl.__version__` is that of Peregrine,
+and `pl.__polars_version__` that of the Polars it is based on. With `pereg.as_polars`,
+`polars.__version__` is the latter, as many packages refuse old versions of Polars. The very first
+release still had the number of Polars, 2.2.0. It is older than 0.0.1, but pip takes it for newer:
+`pip install 'pereg<2'` replaces it.
+
+[CI](https://github.com/g21589/Peregrine/actions/workflows/ci.yml) checks every pull request. If it
+changes the package, this builds the wheels, runs the tests of Polars with them, and keeps them with
+the run. To release a version:
+
+1. Change it in `py-polars/pyproject.toml`, in a pull request. PyPI does not take a version twice.
+2. Tag the commit on `main` with it: `git tag 0.0.2 && git push origin 0.0.2`.
+
+[Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) then builds and tests
+the wheels, installs them on every version of Python, uploads them to PyPI, installs them again from
+there, and adds them to a [release on GitHub](https://github.com/g21589/Peregrine/releases). Start it
+by hand on a branch to try all of this without a release.
 
 Until December 2026 the package was called `peregrine-df`, and `peregrine` in programs. Run
 `pip uninstall peregrine-df peregrine-runtime` if you have it.
@@ -1427,4 +1439,5 @@ ruff check --fix src tests && ruff format src tests
 ```
 
 Then merge `upstream` into `main` with a merge commit. A squash would lose the common ancestor that
-the next merge needs. Last, change the version in `py-polars/pyproject.toml`.
+the next merge needs. Last, change `POLARS_VERSION` in `acceptance/__init__.py` and the versions of
+Polars that the workflows and `acceptance/` install.

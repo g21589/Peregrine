@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pereg._utils.polars_version import get_polars_version
+from pereg._utils.polars_version import get_version
 
 __build__: dict[str, Any]
 try:
@@ -10,7 +10,7 @@ try:
 except ImportError:
     __build__ = {}
 
-__build__["version"] = get_polars_version() or "<missing>"
+__build__["version"] = get_version() or "<missing>"
 
 
 def build_info() -> dict[str, Any]:

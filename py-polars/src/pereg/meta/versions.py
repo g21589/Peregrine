@@ -5,19 +5,24 @@ import sys
 from typing import Any
 
 from pereg._cpu_check import get_runtime_repr
-from pereg._utils.polars_version import get_polars_build_commit, get_polars_version
+from pereg._utils.polars_version import (
+    get_polars_build_commit,
+    get_polars_version,
+    get_version,
+)
 from pereg.meta.index_type import get_index_type
 
 
 def show_versions() -> None:
     """
-    Print out the version of Polars and its optional dependencies.
+    Print out the versions of Peregrine, Polars and the optional dependencies.
 
     Examples
     --------
     >>> pl.show_versions()  # doctest: +SKIP
     --------Version info---------
-    Polars:               0.20.22
+    Peregrine:            0.0.1
+    Polars:               2.2.0
     Build:                a1b2c3d4e5f
     Index type:           UInt32
     Platform:             macOS-14.4.1-arm64-arm-64bit
@@ -55,6 +60,7 @@ def show_versions() -> None:
 
     deps = _get_dependency_list()
     core_properties = (
+        "Peregrine",
         "Polars",
         "Build",
         "Index type",
@@ -65,6 +71,7 @@ def show_versions() -> None:
     keylen = max(len(x) for x in [*core_properties, "Azure CLI", *deps]) + 1
 
     print("--------Version info---------")
+    print(f"{'Peregrine:':{keylen}s} {get_version()}")
     print(f"{'Polars:':{keylen}s} {get_polars_version()}")
     print(f"{'Build:':{keylen}s} {get_polars_build_commit()}")
     print(f"{'Index type:':{keylen}s} {get_index_type()}")

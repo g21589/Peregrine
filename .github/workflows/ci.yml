@@ -1,0 +1,118 @@
+name: CI
+
+# Checks every pull request, and `main` after each merge. Changes to the package itself are built
+# and tested on Linux and Windows too, which takes about 40 minutes.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      package: ${{ steps.files.outputs.package }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Does this change the package?
+        id: files
+        run: |
+          # The first parent is `main`, for the merge commit of a pull request too.
+          git diff --name-only HEAD^1 HEAD | tee files
+          package='^(crates|py-polars|pyo3-polars|\.cargo)/|^(Cargo|rust-toolchain)\.'
+          tests='^acceptance/(bench|environments|pereg_plugin|rename|upstream)\.|^\.github/workflows/(ci|linux|windows)\.'
+          if grep -v '\.md$' files | grep -qE "$package|$tests"; then
+            echo package=true >> $GITHUB_OUTPUT
+          fi
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: pip install $(grep -E '^(ruff|typos)==' py-polars/requirements-lint.txt)
+      - run: ruff check --no-fix py-polars/src py-polars/tests acceptance
+      - if: always()
+        run: ruff format --check py-polars/src py-polars/tests
+      - if: always()
+        run: ruff format --check --line-length 100 acceptance
+      - if: always()
+        run: typos
+      - if: always()
+        run: rustup component add rustfmt && cargo fmt --all --check
+
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: pip install -r acceptance/requirements.txt
+      - run: python -m pytest acceptance/tests
+
+  rust:
+    name: rust (${{ matrix.crate }})
+    needs: changes
+    if: needs.changes.outputs.package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: polars-ooc
+          - crate: polars-stream
+            features: parquet # Without it, the tests of the file sources are left out.
+          - crate: polars-plan
+            features: is_between,parquet,strings,regex
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      CARGO_PROFILE_DEV_DEBUG: 'false'
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test -p ${{ matrix.crate }} --lib --features "${{ matrix.features }}"
+
+  linux:
+    needs: changes
+    if: needs.changes.outputs.package
+    uses: ./.github/workflows/linux.yml
+
+  windows:
+    needs: changes
+    if: needs.changes.outputs.package
+    uses: ./.github/workflows/windows.yml
+
+  # One result for all of them.
+  passed:
+    needs: [changes, lint, harness, rust, linux, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          [[ ! $RESULTS =~ failure|cancelled ]]

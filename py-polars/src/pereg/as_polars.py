@@ -8,6 +8,9 @@ Importing this module makes `polars` another name for `pereg`, in this process o
 
 This also covers other packages that work with Polars objects, if they are imported later.
 An installed Polars is not changed, and all other programs keep using it.
+
+Many packages refuse old versions of Polars, so `__version__` becomes the version of Polars that
+Peregrine is based on.
 """  # noqa: W505
 
 from __future__ import annotations
@@ -61,4 +64,5 @@ if not any(isinstance(finder, _PolarsAlias) for finder in sys.meta_path):
     sys.meta_path.insert(0, _PolarsAlias())
     # Some packages only look for Polars objects after an import of Polars.
     sys.modules["polars"] = pl
+    pl.__version__ = pl.build_info()["version"] = pl.__polars_version__
     PolarsObject.__module__ = "polars"

@@ -805,8 +805,8 @@ impl Display for DataFrame {
             if env_var(FMT_TABLE_CELL_ALIGNMENT).is_ok()
                 | env_var(FMT_TABLE_CELL_NUMERIC_ALIGNMENT).is_ok()
             {
-                let str_preset = env_var(FMT_TABLE_CELL_ALIGNMENT)
-                    .unwrap_or_else(|_| "DEFAULT".to_string());
+                let str_preset =
+                    env_var(FMT_TABLE_CELL_ALIGNMENT).unwrap_or_else(|_| "DEFAULT".to_string());
                 let num_preset = env_var(FMT_TABLE_CELL_NUMERIC_ALIGNMENT)
                     .unwrap_or_else(|_| str_preset.to_string());
                 for (column_index, column) in table.column_iter_mut().enumerate() {

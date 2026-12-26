@@ -5,6 +5,7 @@ import re
 import pytest
 
 import pereg as pl
+from pereg._utils.polars_version import get_version
 from pereg.exceptions import AttributeRemovedError
 
 
@@ -32,19 +33,7 @@ def test_import_all() -> None:
 
 
 def test_version() -> None:
-    # This has already gone wrong once (#23940), preventing future problems.
-    lhs = (
-        pl.__version__.replace("-alpha.", "a")
-        .replace("-beta.", "b")
-        .replace("-rc.", "rc")
-    )
-    # The number of the build of Peregrine follows the version of Polars.
-    rhs = importlib.metadata.version("pereg").partition(".post")[0]
-
-    assert lhs == rhs, (
-        f"`static PYPOLARS_VERSION` ({lhs}) at `crates/polars-python/src/lib.rs` "
-        f"does not match importlib package metadata version ({rhs})"
-    )
+    assert get_version() == importlib.metadata.version("pereg")
 
 
 @pytest.mark.parametrize(
