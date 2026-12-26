@@ -30,7 +30,8 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 - `pl.concat` and `vstack` join such DataFrames without reading them, and `.lazy()` continues
   from them.
 - Columns of a file that are read time and again stay in memory too, so many operations on
-  the same DataFrame do not become slow. All that is kept is compressed, unless it is small.
+  the same DataFrame do not become slow. All that is kept is
+  [compressed](#how-the-data-is-compressed), unless it is small.
 - An operation that has to run at once, as it can fail or needs whole columns, keeps its result
   compressed too. If it only adds columns, just these are computed, large ones one at a time.
 - A DataFrame that does not come from a file, such as `pl.DataFrame(dict)` or `from_pandas()`, is
@@ -86,6 +87,52 @@ is about to do that. Files on Windows network drives are read at once for the sa
 | `POLARS_PARTITIONED_GROUP_BY_MIN_BYTES` | Aggregations that need all values of a group split their rows into parts from this size on. Default 32 MB. |
 | `POLARS_GROUP_BY_SAMPLE_ROWS` | Estimate the number of groups from this many rows. Default 131072; 0 splits rows into parts only for aggregations that need all values of a group. |
 | `POLARS_OOC_MEMORY_BUDGET_MB` | Compress intermediate data when the process uses more memory than this. If not set, when a query uses 500 MB on top of what was in use before it, or 300 MB if it only groups rows. |
+
+## How the data is compressed
+
+Everything that Peregrine keeps compressed stays in memory, and every value comes back the same to
+the last bit. The format is made for speed, and so that any value can be read without the others. It
+is implemented in [`codec.rs`](crates/polars-ooc/src/codec.rs).
+
+A stored table is cut into blocks of 98,304 rows. Every column of a block is compressed by itself,
+on all threads, in the format that fits its values. Numbers are divided into packs of 1,024, so an
+outlier only makes its own pack larger:
+
+![A table is cut into blocks of 98,304 rows, each column by itself. A block has 96 packs of 1,024 values, each with a header of 32 bytes and 6 or 7 bits per value. This makes 163 MB of 1,307 MB.](docs/compression/overview.svg)
+
+**Numbers** become small integers: the distance from the smallest value of the pack, or from a line
+if the values ascend or descend. All values of a pack get as many bits as the largest distance
+needs. Floats with many digits, such as the results of a division, hardly get smaller.
+
+![Three ways to pack numbers: as distances from the smallest value, 8 bytes become 1.78; as distances from a line, 8 bytes become 0.81; decimals as integers, 8 bytes become 3.03.](docs/compression/numbers.svg)
+
+**Strings** get the first of three formats that fits. A dictionary is used if at most about a
+quarter of the values are different. [FSST](https://github.com/cwida/fsst) is used if it saves an
+eighth or more, and otherwise the text is stored as it is. The numbers in these formats, and the
+places where the texts start, are packed like any other numbers.
+
+![Three ways to pack strings: a dictionary, 16 bytes become 0.41; a template and a number, 31 bytes become 4.78; symbols for frequent pieces of text, 41.61 bytes become 10.20.](docs/compression/strings.svg)
+
+| Other types | |
+|---|---|
+| `Date`, `Datetime`, `Duration`, `Time`, `Categorical`, `Enum` | The integers that they consist of, packed as numbers. |
+| `Decimal`, `Int128`, `UInt128` | The upper and the lower 64 bits, each packed as numbers. If a pack has values on both sides of zero, only the upper ones get smaller. |
+| `Boolean` | One bit per value, as in Polars. |
+| `List`, `Array`, `Struct` | Arrow IPC with Zstandard. Sorts hold them as they are, as they read single rows. |
+| Nulls | One bit per value, only in columns that have nulls. |
+
+**Reading** a number takes its row number, the header of its pack and eight bytes. A string takes a
+number and its text. This is what keeps the memory of a sort low, which needs the rows in another
+order. Other operations unpack a block per thread at a time, only the columns that they use, and
+drop it when they are done with it.
+
+![To read row 5,001, Peregrine finds pack 4 and value 905 in it, reads the header of the pack, and then 8 bytes that contain the 14 bits of the value. A sort packs the rows, unpacks and sorts only the key, and then reads the rows that are needed next.](docs/compression/reading.svg)
+
+The sizes were measured with the tables `lineitem` and `customer` of TPC-H at scale 1: the total
+with all rows of `lineitem`, all others with the first 98,304 rows of a column. Polars takes 16
+bytes for a string, and the text itself if it is longer than 12 bytes. After reading `lineitem` from
+a buffer, where Peregrine cannot leave the data in a file, a process holds 1,302 MB with Polars and
+198 MB with Peregrine.
 
 ## Using it
 
