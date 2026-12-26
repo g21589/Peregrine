@@ -39,6 +39,8 @@ const STATE_BYTES: f64 = 72.0;
 /// to combine them before the end.
 const MAX_HOT_GROUPS: f64 = (1 << 16) as f64;
 
+const MAX_FEW_STATES: usize = 3;
+
 /// Counts distinct hashes by the bits that they set. Unlike a `CardinalitySketch`, this can tell
 /// apart if few or none of the rows of a sample have the same key.
 struct HashCounter {
@@ -164,9 +166,15 @@ impl Params {
         let groups = groups.min(max_rows);
         let rows_bytes = max_rows * (num_bytes / num_rows);
         let states_bytes = groups * self.num_states as f64 * STATE_BYTES;
+        // With few states, the streaming group-by is faster if half of the groups fit.
+        let max_groups = if self.is_order_sensitive || self.num_states > MAX_FEW_STATES {
+            MAX_HOT_GROUPS
+        } else {
+            2.0 * MAX_HOT_GROUPS
+        };
         let port = if rows_bytes <= SMALL_INPUT_BYTES
             || rows_bytes <= states_bytes
-            || ((is_random || self.is_order_sensitive) && groups > MAX_HOT_GROUPS)
+            || ((is_random || self.is_order_sensitive) && groups > max_groups)
         {
             PARTITIONED
         } else {
