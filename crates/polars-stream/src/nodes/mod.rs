@@ -44,6 +44,7 @@ pub mod rle_id;
 pub mod rolling_fixed_window;
 #[cfg(feature = "dynamic_group_by")]
 pub mod rolling_group_by;
+pub mod rows_per_group;
 pub mod scalar_window;
 pub mod select;
 pub mod shift;

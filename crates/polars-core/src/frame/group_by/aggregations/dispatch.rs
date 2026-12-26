@@ -1,5 +1,5 @@
 use polars_arrow::bitmap::bitmask::BitMask;
-use polars_compute::unique::{AmortizedUnique, amortized_unique_from_dtype};
+use polars_compute::unique::{AmortizedUnique, DistinctCounter, amortized_unique_from_dtype};
 
 use super::*;
 use crate::prelude::row_encode::encode_rows_unordered;
@@ -10,6 +10,9 @@ use crate::prelude::row_encode::encode_rows_unordered;
 // out of the amortized hashset bounds its capacity, which avoids the
 // O(capacity) `.clear()` storm of polars#27655.
 const N_UNIQUE_SORT_FALLBACK_THRESHOLD: usize = 16384;
+
+/// `DistinctCounter` is faster for groups larger than this, if it supports the type.
+const N_UNIQUE_COUNTER_THRESHOLD: usize = 64;
 
 /// Whether the nulls of `s`, if any, are all at its start or all at its end.
 pub(crate) fn nulls_at_one_end(s: &Series) -> bool {
@@ -320,12 +323,13 @@ impl Series {
         let values = values.as_ref();
         let state = amortized_unique_from_dtype(values.dtype());
 
-        struct CloneWrapper(Box<dyn AmortizedUnique>);
-        impl Clone for CloneWrapper {
+        struct State(Box<dyn AmortizedUnique>, DistinctCounter);
+        impl Clone for State {
             fn clone(&self) -> Self {
-                Self(self.0.new_empty())
+                Self(self.0.new_empty(), DistinctCounter::default())
             }
         }
+        let state = State(state, DistinctCounter::default());
 
         // SAFETY for the `.unwrap()` on `Series::n_unique()` below: we've
         // already filtered out dtypes that can fail (objects panic above;
@@ -336,9 +340,13 @@ impl Series {
                 GroupsType::Idx(idx) => idx
                     .all()
                     .into_par_iter()
-                    .map_with(CloneWrapper(state), |state, idxs| unsafe {
+                    .map_with(state, |state, idxs| unsafe {
                         let idxs = idxs.as_slice();
-                        if idxs.len() > N_UNIQUE_SORT_FALLBACK_THRESHOLD {
+                        if idxs.len() > N_UNIQUE_COUNTER_THRESHOLD
+                            && let Some(count) = state.1.count(values, idxs.iter().copied())
+                        {
+                            count
+                        } else if idxs.len() > N_UNIQUE_SORT_FALLBACK_THRESHOLD {
                             col.take_slice_unchecked(idxs).n_unique().unwrap() as IdxSize
                         } else {
                             state.0.n_unique_idx(values, idxs)
@@ -351,9 +359,15 @@ impl Series {
                     monotonic: _,
                 } => groups
                     .into_par_iter()
-                    .map_with(CloneWrapper(state), |state, &[start, len]| {
+                    .map_with(state, |state, &[start, len]| {
                         let len_us = len as usize;
-                        if len_us > N_UNIQUE_SORT_FALLBACK_THRESHOLD {
+                        let rows = (0..len_us).map(|i| start + i as IdxSize);
+                        if len_us > N_UNIQUE_COUNTER_THRESHOLD
+                            // SAFETY: the groups are in-bounds.
+                            && let Some(count) = unsafe { state.1.count(values, rows) }
+                        {
+                            count
+                        } else if len_us > N_UNIQUE_SORT_FALLBACK_THRESHOLD {
                             col.slice((start as usize, len_us)).n_unique().unwrap() as IdxSize
                         } else {
                             state.0.n_unique_slice(values, start, len)

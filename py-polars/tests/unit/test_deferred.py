@@ -2310,6 +2310,19 @@ GROUP_BY_AGGREGATIONS: list[Callable[[], Any]] = [
     lambda: [(pl.col("f16") * 5000 + 1).entropy().alias("large")],
     lambda: [(pl.col("few") * 1e38 + 1).cast(pl.Float32).entropy().alias("large")],
     lambda: [cs.exclude("g", "many").null_count(), pl.col("value").entropy()],
+    # Only some of the first or last rows are needed.
+    lambda: [pl.all().head(2)],
+    lambda: [pl.all().tail(3)],
+    lambda: [pl.col("row", "text").slice(1, 2), pl.col("value").slice(-3, 2)],
+    lambda: [pl.first("row", "text"), pl.col("nan").tail(1), pl.col("null").head(0)],
+    lambda: [pl.col("row").head(2).sum() + pl.last("row"), pl.lit(1).alias("one")],
+    lambda: [pl.col("row").head(2), pl.len()],
+    lambda: [pl.col("row").head(2), pl.last("text", ignore_nulls=True)],
+    lambda: [pl.col("row").head(pl.len() // 2), pl.col("value").slice(2)],
+    # Lists of all values, and the numbers of distinct ones.
+    lambda: [pl.all()],
+    lambda: [pl.all().n_unique()],
+    lambda: [pl.struct("row", "text").alias("struct"), pl.col("bool").implode()],
     # The rows of a group do not matter.
     list,
     lambda: [pl.len()],
@@ -2369,6 +2382,9 @@ def test_group_by_aggregations(
 
 
 ORDERED_GROUP_BYS: list[Callable[[pl.DataFrame, str], Any]] = [
+    lambda df, key: df.group_by(key).head(2),
+    lambda df, key: df.group_by(key).tail(2),
+    lambda df, key: df.group_by(key, maintain_order=True).tail(1),
     lambda df, key: df.group_by(key).agg(pl.len(), pl.first("row")),
     lambda df, key: df.group_by(key).agg("row"),
     lambda df, key: df.group_by(key).agg(pl.col("value").median()),

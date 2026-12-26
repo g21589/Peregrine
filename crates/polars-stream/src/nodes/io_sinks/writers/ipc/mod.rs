@@ -26,6 +26,10 @@ mod initialization;
 mod io_writer;
 mod record_batch_encoder;
 
+/// The size of record batches, if the rows are so large that there would be more in the usual number
+/// of rows.
+const MAX_BATCH_BYTES: NonZeroU64 = NonZeroU64::new(64 << 20).unwrap();
+
 pub struct IpcWriterStarter {
     pub options: Arc<IpcWriterOptions>,
     pub schema: SchemaRef,
@@ -68,11 +72,17 @@ impl FileWriterStarter for IpcWriterStarter {
             }
         } else {
             let (env_num_rows, env_num_bytes) = ideal_sink_morsel_size_env();
+            // Without this, a few rows with long lists would be one batch, which is in memory
+            // several times while it is encoded.
+            let (target_num_bytes, target_num_bytes_min_rows) = match env_num_bytes {
+                Some(num_bytes) => (num_bytes, target_num_bytes_min_rows),
+                None => (MAX_BATCH_BYTES, NonZeroIdxSize::MIN),
+            };
 
             TargetSinkMorselSize {
                 target_num_rows: env_num_rows
                     .unwrap_or(const { NonZeroIdxSize::new(122_880).unwrap() }),
-                target_num_bytes: env_num_bytes.unwrap_or(NonZeroU64::MAX),
+                target_num_bytes,
                 target_num_bytes_min_rows,
                 target_num_rows_mode: SplitMode::Approximate,
             }

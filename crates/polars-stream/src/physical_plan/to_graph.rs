@@ -619,6 +619,7 @@ fn to_graph_rec<'a>(
             input,
             keys,
             num_states,
+            unique_columns,
             is_order_sensitive,
             max_rows,
         } => {
@@ -626,6 +627,7 @@ fn to_graph_rec<'a>(
                 keys: keys.clone(),
                 input_schema: input.output_schema(ctx.phys_sm).clone(),
                 num_states: *num_states,
+                unique_columns: unique_columns.clone(),
                 is_order_sensitive: *is_order_sensitive,
                 max_rows: *max_rows,
             };
@@ -641,6 +643,7 @@ fn to_graph_rec<'a>(
             keys,
             aggs,
             in_memory,
+            rows_per_group,
             format_str: _,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
@@ -661,6 +664,7 @@ fn to_graph_rec<'a>(
                     input_schema,
                     output_schema,
                     ctx.num_pipelines,
+                    *rows_per_group,
                 ),
                 [(input_key, input.port)],
             )

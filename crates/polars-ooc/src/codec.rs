@@ -7,6 +7,7 @@
 //! Strings that repeat are packed as numbers in a dictionary, and all others are compressed with
 //! FSST.
 
+use std::hash::BuildHasher;
 use std::mem::MaybeUninit;
 
 use fsst::{Compressor, Decompressor, Symbol};
@@ -16,7 +17,8 @@ use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::types::NativeType;
 use polars_buffer::Buffer;
 use polars_parquet::parquet::encoding::bitpacked::{Unpackable, encode};
-use polars_utils::aliases::{InitHashMaps, PlHashMap};
+use polars_utils::aliases::PlRandomState;
+use polars_utils::hashing::folded_multiply;
 use polars_utils::mem::prefetch::prefetch_l1;
 
 const BLOCK_BITS: usize = 10;
@@ -148,6 +150,14 @@ impl Ints {
             );
         }
         self.blocks.push(block);
+    }
+
+    fn from_values(mut values: Vec<u64>) -> Self {
+        let mut out = Self::new(values.len());
+        for block in values.chunks_mut(BLOCK) {
+            out.push(block, NOT_DECIMAL);
+        }
+        out.finish()
     }
 
     fn finish(mut self) -> Self {
@@ -487,13 +497,7 @@ enum BinaryValues {
     /// Positions of the values in a dictionary.
     Dictionary(Ints, BinaryViewArray),
     /// Values that are the same except for some digits, which are stored as a number.
-    Numbers {
-        /// One of the values.
-        template: Box<[u8]>,
-        /// Where the digits are.
-        digits: Box<[u32]>,
-        numbers: Ints,
-    },
+    Numbers(Template, Ints),
     /// The offset of every value and of the end, in bytes that are compressed if there are
     /// symbols.
     Bytes(Ints, Vec<u8>, Option<Box<Symbols>>),
@@ -504,9 +508,7 @@ impl BinaryValues {
     #[inline(always)]
     fn ints(&self) -> &Ints {
         match self {
-            Self::Dictionary(ints, _)
-            | Self::Numbers { numbers: ints, .. }
-            | Self::Bytes(ints, _, _) => ints,
+            Self::Dictionary(ints, _) | Self::Numbers(_, ints) | Self::Bytes(ints, _, _) => ints,
         }
     }
 }
@@ -514,6 +516,331 @@ impl BinaryValues {
 struct Symbols {
     symbols: [Symbol; 255],
     lengths: [u8; 255],
+}
+
+impl Symbols {
+    /// Adds the value to `out`.
+    #[inline(always)]
+    fn decompress(&self, value: &[u8], out: &mut ViewBuilder) {
+        let decompressor = Decompressor::new(&self.symbols, &self.lengths);
+        // It writes whole words.
+        let max_len = decompressor.max_decompression_capacity(value) + WORD;
+        out.push_with(max_len, |bytes| decompressor.decompress_into(value, bytes));
+    }
+}
+
+/// The bytes that are read and written at once.
+const WORD: usize = size_of::<u64>();
+
+/// The same byte in a whole word.
+const fn repeat(byte: u8) -> u64 {
+    u64::from_ne_bytes([byte; WORD])
+}
+
+/// Digits that follow each other, at most [`WORD`], and the word of the value that has them.
+struct Digits {
+    /// Where the word starts.
+    start: usize,
+    /// The word is shifted by this many bits, so that the digits are at its end.
+    shift: u32,
+    /// The places of the digits after the shift.
+    mask: u64,
+    /// 10 to the power of the number of digits.
+    limit: u64,
+}
+
+impl Digits {
+    /// The number that a word of a value has here, if there are digits.
+    #[inline(always)]
+    fn parse(&self, word: u64) -> Option<u64> {
+        let digits = ((word << self.shift) ^ repeat(b'0')) & self.mask;
+        // Every byte is at most 9.
+        if (digits | digits.wrapping_add(repeat(0x7F - 9))) & repeat(0x80) != 0 {
+            return None;
+        }
+        // Adds up neighbors: digits, then pairs, then groups of four.
+        let pairs = (digits.wrapping_mul(1 + (10 << 8)) >> 8) & 0x00FF_00FF_00FF_00FF;
+        let fours = (pairs.wrapping_mul(1 + (100 << 16)) >> 16) & 0x0000_FFFF_0000_FFFF;
+        Some(fours.wrapping_mul(1 + (10_000 << 32)) >> 32)
+    }
+
+    /// The word that has this number here and is zero elsewhere.
+    #[inline(always)]
+    fn format(&self, number: u64) -> u64 {
+        debug_assert!(number < self.limit);
+        // Divides into groups of four digits, then pairs, then digits. The first is the lowest.
+        let fours = (number / 10_000) | ((number % 10_000) << 32);
+        let hundreds = ((fours * 10_486) >> 20) & repeat_u32(0x7F);
+        let pairs = hundreds | ((fours - hundreds * 100) << 16);
+        let tens = ((pairs * 103) >> 10) & repeat_u16(0xF);
+        let digits = tens | ((pairs - tens * 10) << 8);
+        ((digits | repeat(b'0')) & self.mask) >> self.shift
+    }
+}
+
+const fn repeat_u16(value: u16) -> u64 {
+    value as u64 * 0x0001_0001_0001_0001
+}
+
+const fn repeat_u32(value: u32) -> u64 {
+    value as u64 * 0x0000_0001_0000_0001
+}
+
+/// What values that differ only in digits have in common.
+struct Template {
+    /// One of the values, with zeros in place of the digits.
+    bytes: Box<[u8]>,
+    /// These bytes, if the values are stored in their views.
+    block: u128,
+    digits: Box<[Digits]>,
+}
+
+impl Template {
+    /// Fails if there are no or too many digits.
+    fn new(value: &[u8], is_digit: &[bool]) -> Option<Self> {
+        let mut digits = Vec::new();
+        let mut end = 0;
+        while let Some(i) = is_digit[end..].iter().position(|v| *v) {
+            let first = end + i;
+            let len = is_digit[first..]
+                .iter()
+                .take(WORD)
+                .take_while(|v| **v)
+                .count();
+            end = first + len;
+            let start = first.min(value.len().saturating_sub(WORD));
+            digits.push(Digits {
+                start,
+                shift: 8 * (start + WORD - end) as u32,
+                mask: u64::MAX << (8 * (WORD - len)),
+                limit: 10u64.pow(len as u32),
+            });
+        }
+        let num_digits = is_digit.iter().filter(|v| **v).count();
+        if num_digits == 0 || num_digits > MAX_DIGITS {
+            return None;
+        }
+        let bytes: Box<[u8]> = (value.iter().zip(is_digit))
+            .map(|(byte, is_digit)| if *is_digit { 0 } else { *byte })
+            .collect();
+        let mut block = [0; 16];
+        if bytes.len() <= View::MAX_INLINE_SIZE as usize {
+            block[..bytes.len()].copy_from_slice(&bytes);
+        }
+        Some(Self {
+            bytes,
+            block: u128::from_le_bytes(block),
+            digits: digits.into(),
+        })
+    }
+
+    /// The number of a value of the same length, if it has only digits in the places of digits.
+    /// The value must be from [`padded_value`].
+    #[inline(always)]
+    fn parse(&self, value: &[u8]) -> Option<u64> {
+        let (first, others) = self.digits.split_first().unwrap();
+        let mut number = first.parse(read_word(value, first.start))?;
+        for digits in others {
+            number = number * digits.limit + digits.parse(read_word(value, digits.start))?;
+        }
+        Some(number)
+    }
+
+    /// Calls `write` with the starts of words that have the digits of this number and are zero
+    /// elsewhere.
+    #[inline(always)]
+    fn format(&self, mut number: u64, mut write: impl FnMut(usize, u64)) {
+        let (first, others) = self.digits.split_first().unwrap();
+        for digits in others.iter().rev() {
+            write(digits.start, digits.format(number % digits.limit));
+            number /= digits.limit;
+        }
+        write(first.start, first.format(number));
+    }
+
+    /// Whether the values are stored in their views.
+    fn is_inline(&self) -> bool {
+        self.bytes.len() <= View::MAX_INLINE_SIZE as usize
+    }
+
+    /// For values that are stored in their views.
+    #[inline(always)]
+    fn inline_view(&self, number: u64) -> View {
+        let mut block = self.block;
+        self.format(number, |start, word| {
+            block |= (word as u128) << (8 * start as u32)
+        });
+        View::new_inline_from_block(block.to_le_bytes(), self.bytes.len())
+    }
+
+    /// Writes the digits of this number to a value that is a copy of `self.bytes`.
+    #[inline(always)]
+    fn write_digits(&self, number: u64, value: &mut [u8]) {
+        self.format(number, |start, word| {
+            let bytes = &mut value[start..start + WORD];
+            let word = word | read_word(bytes, 0);
+            bytes.copy_from_slice(&word.to_le_bytes());
+        });
+    }
+
+    /// All values together must fit in a buffer.
+    fn decompress(&self, numbers: &Ints) -> ViewBuilder {
+        let mut out = ViewBuilder::new(numbers.len);
+        let len = self.bytes.len();
+        if self.is_inline() {
+            numbers.for_each(|numbers, _| {
+                let views = numbers.iter().map(|number| self.inline_view(*number));
+                out.views.extend(views);
+            });
+        } else {
+            let mut bytes = Vec::with_capacity(numbers.len * len);
+            bytes.extend_from_slice(&self.bytes);
+            while bytes.len() < numbers.len * len {
+                let missing = numbers.len * len - bytes.len();
+                bytes.extend_from_within(..missing.min(bytes.len()));
+            }
+            let mut values = bytes.chunks_exact_mut(len);
+            let mut offset = 0;
+            numbers.for_each(|numbers, _| {
+                out.views.extend(numbers.iter().map(|number| {
+                    let value = values.next().unwrap();
+                    self.write_digits(*number, value);
+                    let view = View::new_from_bytes(value, 0, offset as u32);
+                    offset += len;
+                    view
+                }));
+            });
+            out.buffers.push(bytes.into());
+        }
+        out.total_len = numbers.len * len;
+        out
+    }
+}
+
+#[inline(always)]
+fn read_word(bytes: &[u8], start: usize) -> u64 {
+    u64::from_le_bytes(bytes[start..start + WORD].try_into().unwrap())
+}
+
+/// The bytes of a value that is not null. Values that are in their views are followed by zeros, so
+/// that all have at least a word.
+#[inline(always)]
+fn padded_value(array: &BinaryViewArray, i: usize) -> &[u8] {
+    let view = &array.views()[i];
+    if view.is_inline() {
+        const LEN: usize = View::MAX_INLINE_SIZE as usize;
+        const { assert!(LEN >= WORD) };
+        // SAFETY: the bytes of the value follow its length.
+        unsafe {
+            let bytes = std::ptr::from_ref(view).cast::<u8>().add(size_of::<u32>());
+            std::slice::from_raw_parts(bytes, LEN)
+        }
+    } else {
+        // SAFETY: indexing the views checked the bounds.
+        unsafe { array.value_unchecked(i) }
+    }
+}
+
+/// Finds the numbers of different values.
+struct DictionaryBuilder<'a> {
+    array: &'a BinaryViewArray,
+    /// The views of the values.
+    values: Vec<View>,
+    /// The numbers of the values from the one on where their hash points to, or [`NO_VALUE`]. At
+    /// least half of them are free.
+    slots: Vec<u32>,
+    random_state: PlRandomState,
+}
+
+const NO_VALUE: u32 = u32::MAX;
+
+impl<'a> DictionaryBuilder<'a> {
+    fn new(array: &'a BinaryViewArray) -> Self {
+        Self {
+            array,
+            values: Vec::new(),
+            slots: vec![NO_VALUE; 4 * SAMPLE],
+            random_state: PlRandomState::default(),
+        }
+    }
+
+    /// # Safety
+    /// The view must be from the array.
+    #[inline(always)]
+    unsafe fn first_slot(&self, view: &View) -> usize {
+        let hash = if view.is_inline() {
+            // The view has the whole value.
+            let bits = view.as_u128();
+            folded_multiply(
+                bits as u64 ^ 0x9E37_79B9_7F4A_7C15,
+                (bits >> 64) as u64 ^ 0xC2B2_AE3D_27D4_EB4F,
+            )
+        } else {
+            let value = unsafe { view.get_slice_unchecked(self.array.data_buffers()) };
+            self.random_state.hash_one(value)
+        };
+        hash as usize & (self.slots.len() - 1)
+    }
+
+    /// The number of a value.
+    ///
+    /// # Safety
+    /// The view must be from the array.
+    #[inline(always)]
+    unsafe fn insert(&mut self, view: View) -> u32 {
+        let mut slot = unsafe { self.first_slot(&view) };
+        loop {
+            let number = self.slots[slot];
+            if number == NO_VALUE {
+                return unsafe { self.push(slot, view) };
+            }
+            let other = &self.values[number as usize];
+            let is_equal = if view.is_inline() {
+                view.as_u128() == other.as_u128()
+            } else {
+                (view.length, view.prefix) == (other.length, other.prefix) && {
+                    let buffers = self.array.data_buffers();
+                    unsafe {
+                        view.get_slice_unchecked(buffers) == other.get_slice_unchecked(buffers)
+                    }
+                }
+            };
+            if is_equal {
+                return number;
+            }
+            slot = (slot + 1) & (self.slots.len() - 1);
+        }
+    }
+
+    /// # Safety
+    /// The view must be from the array.
+    #[cold]
+    unsafe fn push(&mut self, slot: usize, view: View) -> u32 {
+        let number = self.values.len() as u32;
+        self.values.push(view);
+        self.slots[slot] = number;
+        if self.slots.len() < 2 * self.values.len() {
+            self.slots = vec![NO_VALUE; 2 * self.slots.len()];
+            for (number, view) in self.values.iter().enumerate() {
+                let mut slot = unsafe { self.first_slot(view) };
+                while self.slots[slot] != NO_VALUE {
+                    slot = (slot + 1) & (self.slots.len() - 1);
+                }
+                self.slots[slot] = number as u32;
+            }
+        }
+        number
+    }
+
+    fn finish(self) -> BinaryViewArray {
+        let buffers = self.array.data_buffers();
+        // SAFETY: the views are from this array.
+        let values = self.values.iter();
+        let values: Vec<_> = values
+            .map(|view| unsafe { view.get_slice_unchecked(buffers) })
+            .collect();
+        BinaryViewArray::from_slice_values(values)
+    }
 }
 
 /// The rows that tell whether values repeat.
@@ -548,84 +875,96 @@ impl CompressedBinary {
     }
 
     fn to_dictionary(array: &BinaryViewArray) -> Option<BinaryValues> {
-        // Short values are found by their view, which is faster.
-        let mut short: PlHashMap<u128, u32> = PlHashMap::new();
-        let mut long: PlHashMap<&[u8], u32> = PlHashMap::new();
-        let mut dictionary = Vec::new();
+        let validity = array.validity().filter(|v| v.unset_bits() > 0);
+        let mut dictionary = DictionaryBuilder::new(array);
         let mut codes = Vec::with_capacity(array.len());
-        for (i, value) in values_iter(array).enumerate() {
-            if i == SAMPLE && dictionary.len() > SAMPLE / 2 || dictionary.len() > SAMPLE.max(i / 4)
-            {
+        for views in array.views().chunks(SAMPLE) {
+            match validity {
+                None => {
+                    // SAFETY: the views are from the array.
+                    codes.extend(
+                        views
+                            .iter()
+                            .map(|v| unsafe { dictionary.insert(*v) } as u64),
+                    );
+                },
+                Some(validity) => {
+                    let start = codes.len();
+                    codes.extend(views.iter().enumerate().map(|(i, view)| {
+                        let is_valid = validity.get_bit(start + i);
+                        // Nulls are empty.
+                        let view = if is_valid { *view } else { View::default() };
+                        // SAFETY: the view is from the array, or empty.
+                        unsafe { dictionary.insert(view) as u64 }
+                    }));
+                },
+            }
+            let (num_rows, num_values) = (codes.len(), dictionary.values.len());
+            let max_values = match num_rows <= SAMPLE {
+                true => num_rows / 2,
+                false => SAMPLE.max(num_rows / 4),
+            };
+            if num_values > max_values {
                 return None;
             }
-            let next = dictionary.len() as u32;
-            let code = if value.len() <= View::MAX_INLINE_SIZE as usize {
-                let key = View::new_inline(value).as_u128();
-                *short.entry(key).or_insert(next)
-            } else {
-                *long.entry(value).or_insert(next)
-            };
-            if code == next {
-                dictionary.push(value);
-            }
-            codes.push(code);
         }
         Some(BinaryValues::Dictionary(
-            Ints::compress(&codes, None),
-            BinaryViewArray::from_slice_values(dictionary),
+            Ints::from_values(codes),
+            dictionary.finish(),
         ))
     }
 
     fn to_numbers(array: &BinaryViewArray) -> Option<BinaryValues> {
-        let template = array.iter().flatten().next()?;
-        // The bits in which the values differ.
-        let mut differences = vec![0u8; template.len()];
-        for (i, value) in array.iter().enumerate() {
-            let Some(value) = value else {
+        let validity = array.validity().filter(|v| v.unset_bits() > 0);
+        let is_valid = |i| validity.is_none_or(|v| v.get_bit(i));
+        let first = (0..array.len()).find(|i| is_valid(*i))?;
+        let len = array.views()[first].length as usize;
+        let first = padded_value(array, first);
+
+        // The bits in which the values differ, by words that together have all bytes.
+        let last = len.saturating_sub(WORD);
+        let mut differences: Vec<(usize, u64)> = (0..last)
+            .step_by(WORD)
+            .chain([last])
+            .map(|start| (start, 0))
+            .collect();
+        for (i, view) in array.views().iter().enumerate() {
+            if !is_valid(i) {
                 continue;
-            };
-            if value.len() != template.len() {
+            }
+            if view.length as usize != len {
                 return None;
             }
-            for ((bits, a), b) in differences.iter_mut().zip(template).zip(value) {
-                *bits |= a ^ b;
+            let value = padded_value(array, i);
+            for (start, bits) in &mut differences {
+                *bits |= read_word(first, *start) ^ read_word(value, *start);
             }
             // All digits have the same upper half.
-            if i % SAMPLE == 0 && differences.iter().any(|bits| *bits > 0xF) {
+            if i % SAMPLE == 0 && differences.iter().any(|(_, bits)| bits & repeat(0xF0) != 0) {
                 return None;
             }
         }
-        let digits: Vec<u32> = (0..template.len() as u32)
-            .filter(|i| differences[*i as usize] != 0)
-            .collect();
-        if digits.len() > MAX_DIGITS {
-            return None;
+        let mut is_digit = vec![false; len];
+        for (start, bits) in differences {
+            for (i, bits) in bits.to_le_bytes().into_iter().enumerate() {
+                if bits != 0 {
+                    is_digit[start + i] = true;
+                }
+            }
         }
 
+        let template = Template::new(&first[..len], &is_digit)?;
         let mut numbers = Vec::with_capacity(array.len());
         for i in 0..array.len() {
-            if array.is_null(i) {
-                numbers.push(0);
-                continue;
-            }
-            let value = array.value(i);
-            let mut number = 0u64;
-            let mut is_number = true;
-            for position in &digits {
-                let digit = value[*position as usize].wrapping_sub(b'0');
-                is_number &= digit <= 9;
-                number = number.wrapping_mul(10).wrapping_add(digit as u64);
-            }
-            if !is_number {
-                return None;
-            }
-            numbers.push(number);
+            numbers.push(match is_valid(i) {
+                true => template.parse(padded_value(array, i))?,
+                false => 0,
+            });
         }
-        Some(BinaryValues::Numbers {
-            template: template.into(),
-            digits: digits.into(),
-            numbers: Ints::compress(&numbers, array.validity()),
-        })
+        Some(BinaryValues::Numbers(
+            template,
+            Ints::compress(&numbers, validity),
+        ))
     }
 
     fn to_bytes(array: &BinaryViewArray) -> BinaryValues {
@@ -675,11 +1014,49 @@ impl CompressedBinary {
     }
 
     pub fn decompress(&self) -> BinaryViewArray {
-        let rows: Vec<RowRef> = (0..self.len as u32)
-            .map(|row| RowRef { chunk: 0, row })
-            .collect();
-        // SAFETY: these are all rows.
-        unsafe { Self::take(&[self], &rows) }
+        let out = match &self.values {
+            BinaryValues::Dictionary(codes, dictionary) => {
+                let mut out = ViewBuilder::new(self.len);
+                out.push_buffers(dictionary.data_buffers());
+                let values = dictionary.views();
+                codes.for_each(|codes, _| {
+                    out.views.extend(codes.iter().map(|code| {
+                        let view = values[*code as usize];
+                        out.total_len += view.length as usize;
+                        view
+                    }));
+                });
+                out
+            },
+            BinaryValues::Numbers(template, numbers) => {
+                if self.len * template.bytes.len() > MAX_BUFFER_LEN {
+                    // This is the way that can use several buffers.
+                    let rows = (0..self.len as u32).map(|row| RowRef { chunk: 0, row });
+                    // SAFETY: these are all rows.
+                    return unsafe { Self::take(&[self], &rows.collect::<Vec<_>>()) };
+                }
+                template.decompress(numbers)
+            },
+            BinaryValues::Bytes(offsets, bytes, symbols) => {
+                let mut out = ViewBuilder::new(self.len);
+                let mut start = 0;
+                // The first offset is where the first value starts.
+                let mut is_first = true;
+                offsets.for_each(|offsets, _| {
+                    for end in &offsets[is_first as usize..] {
+                        let value = &bytes[start..*end as usize];
+                        start = *end as usize;
+                        match symbols {
+                            None => out.push_value(value),
+                            Some(symbols) => symbols.decompress(value, &mut out),
+                        }
+                    }
+                    is_first = false;
+                });
+                out
+            },
+        };
+        out.finish(self.validity.clone())
     }
 
     /// Reads rows from chunks.
@@ -704,20 +1081,18 @@ impl CompressedBinary {
                     }
                     out.push_view(view);
                 },
-                BinaryValues::Numbers {
-                    template,
-                    digits,
-                    numbers,
-                } => {
-                    let (mut number, _) = unsafe { numbers.get_unchecked(i) };
-                    out.push_with(template.len(), |bytes| {
-                        bytes.write_copy_of_slice(template);
-                        for position in digits.iter().rev() {
-                            bytes[*position as usize].write(b'0' + (number % 10) as u8);
-                            number /= 10;
-                        }
-                        template.len()
-                    });
+                BinaryValues::Numbers(template, numbers) => {
+                    let (number, _) = unsafe { numbers.get_unchecked(i) };
+                    if template.is_inline() {
+                        out.push_view(template.inline_view(number));
+                    } else {
+                        let len = template.bytes.len();
+                        out.push_with(len, |bytes| {
+                            let value = bytes.write_copy_of_slice(&template.bytes);
+                            template.write_digits(number, value);
+                            len
+                        });
+                    }
                 },
                 BinaryValues::Bytes(offsets, bytes, symbols) => {
                     let value = unsafe {
@@ -726,18 +1101,8 @@ impl CompressedBinary {
                         bytes.get_unchecked(start as usize..end as usize)
                     };
                     match symbols {
-                        None => out.push_with(value.len(), |bytes| {
-                            bytes[..value.len()].write_copy_of_slice(value);
-                            value.len()
-                        }),
-                        Some(symbols) => {
-                            let decompressor =
-                                Decompressor::new(&symbols.symbols, &symbols.lengths);
-                            let max_len = decompressor.max_decompression_capacity(value) + 8;
-                            out.push_with(max_len, |bytes| {
-                                decompressor.decompress_into(value, bytes)
-                            });
-                        },
+                        None => out.push_value(value),
+                        Some(symbols) => symbols.decompress(value, &mut out),
                     }
                 },
             }
@@ -750,7 +1115,7 @@ impl CompressedBinary {
             BinaryValues::Dictionary(codes, dictionary) => {
                 codes.size() + dictionary.len() * size_of::<View>() + dictionary.total_buffer_len()
             },
-            BinaryValues::Numbers { numbers, .. } => numbers.size(),
+            BinaryValues::Numbers(_, numbers) => numbers.size(),
             BinaryValues::Bytes(offsets, bytes, symbols) => {
                 offsets.size() + bytes.len() + symbols.as_ref().map_or(0, |_| size_of::<Symbols>())
             },
@@ -794,6 +1159,14 @@ impl ViewBuilder {
     fn push_view(&mut self, view: View) {
         self.total_len += view.length as usize;
         self.views.push(view);
+    }
+
+    #[inline(always)]
+    fn push_value(&mut self, value: &[u8]) {
+        self.push_with(value.len(), |bytes| {
+            bytes.write_copy_of_slice(value);
+            value.len()
+        });
     }
 
     /// Adds a value of at most `max_len` bytes that `write` writes, returning its length.
@@ -1007,7 +1380,7 @@ mod tests {
             let value = |i: usize| format!("{prefix}{:09}", i * 7919);
             let values = |f: &dyn Fn(usize) -> Option<String>| (0..3000).map(f).collect::<Vec<_>>();
             let is_number = |compressed: CompressedBinary| {
-                matches!(compressed.values, BinaryValues::Numbers { .. })
+                matches!(compressed.values, BinaryValues::Numbers(..))
             };
             assert!(is_number(roundtrip_binary(values(&|i| Some(value(i)))).1));
             let with_nulls = values(&|i| (i % 7 > 0).then(|| value(i)));
@@ -1032,10 +1405,36 @@ mod tests {
             ))
         };
         let (size, compressed) = roundtrip_binary((80_000..100_000).map(time).collect());
-        assert!(matches!(compressed.values, BinaryValues::Numbers { .. }));
+        assert!(matches!(compressed.values, BinaryValues::Numbers(..)));
         assert!(compressed.size() < size / 10);
 
         let digits = (0..2000).map(|i| Some(format!("{:030}", i * 1_000_003)));
         roundtrip_binary(digits.collect());
+    }
+
+    #[test]
+    fn numbers_in_any_place() {
+        for len in [5, 8, 12, 13, 17, 30] {
+            for first in 0..len - 3 {
+                for num_digits in [4, 7, 9, MAX_DIGITS + 1] {
+                    let last = len.min(first + num_digits) - 1;
+                    let value = |i: usize| {
+                        let mut number = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        let mut value = vec![b'x'; len];
+                        for digit in value[first..=last].iter_mut().rev() {
+                            *digit = b'0' + (number % 10) as u8;
+                            number /= 10;
+                        }
+                        if first % 2 == 1 {
+                            // Two numbers.
+                            value[first + 2] = b':';
+                        }
+                        String::from_utf8(value).unwrap()
+                    };
+                    let values = (0..1500).map(|i| (i % 11 != 3).then(|| value(i)));
+                    roundtrip_binary(values.collect());
+                }
+            }
+        }
     }
 }

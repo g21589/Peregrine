@@ -66,8 +66,13 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   group-bys and window functions already from 300 MB on.
 - Aggregations that need all values of a group, such as a median, split the rows into parts by
   key, hold the parts compressed, and aggregate a few of them at a time. All other aggregations do
-  so too if there are so many groups that their intermediate results would take more memory than
-  the rows. Peregrine estimates the number of groups from the first rows.
+  so too if there are so many groups, or for `n_unique` so many different values in them, that their
+  intermediate results would take more memory than the rows. Peregrine estimates these numbers from
+  the first rows.
+- If only the first or last rows of each group are needed, as for `head()` and `tail()` after
+  `group_by`, all others are dropped while the rows arrive.
+- `write_ipc` starts a new record batch after 64 MB, so that a few rows with long lists, such as
+  those of `df.group_by("key").all()`, are not encoded all at once.
 - Window functions that give one value per group, such as `mean().over()`, aggregate the rows
   as they arrive and keep only the columns of the result, and with many groups those of the keys.
   Others, such as `cum_sum().over()`, drop the columns they read once these are divided by group.
@@ -97,8 +102,9 @@ Everything that Peregrine keeps compressed stays in memory, and every value come
 the last bit. The format is made for speed, and so that any value can be read without the others. It
 is implemented in [`codec.rs`](crates/polars-ooc/src/codec.rs).
 
-A stored table is cut into blocks of 98,304 rows. Every column of a block is compressed by itself,
-on all threads, in the format that fits its values. Numbers are divided into packs of 1,024, so an
+A stored table is cut into blocks of 98,304 rows, or fewer if they have lists and take more than
+16 MB. Every column of a block is compressed by itself, on all threads, in the format that fits its
+values. Numbers are divided into packs of 1,024, so an
 outlier only makes its own pack larger:
 
 ![A table is cut into blocks of 98,304 rows, each column by itself. A block has 96 packs of 1,024 values, each with a header of 32 bytes and 6 or 7 bits per value. This makes 163 MB of 1,307 MB.](docs/compression/overview.svg)
@@ -121,7 +127,10 @@ places where the texts start, are packed like any other numbers.
 | `Date`, `Datetime`, `Duration`, `Time`, `Categorical`, `Enum` | The integers that they consist of, packed as numbers. |
 | `Decimal`, `Int128`, `UInt128` | The upper and the lower 64 bits, each packed as numbers. If a pack has values on both sides of zero, only the upper ones get smaller. |
 | `Boolean` | One bit per value, as in Polars. |
-| `List`, `Array`, `Struct` | Arrow IPC with Zstandard. Sorts hold them as they are, as they read single rows. |
+| `List` | Where the lists start, packed as numbers, and the values of all lists as a column of their type. |
+| `Struct` | Each field as a column of its type. |
+| `Array`, and what contains it | Arrow IPC with Zstandard. |
+| All nested types in sorts | As they are, because sorts read single rows. |
 | Nulls | One bit per value, only in columns that have nulls. |
 
 **Reading** a number takes its row number, the header of its pack and eight bytes. A string takes a

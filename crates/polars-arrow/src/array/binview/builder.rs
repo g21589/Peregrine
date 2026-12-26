@@ -240,6 +240,32 @@ impl<V: ViewType + ?Sized> BinaryViewArrayGenericBuilder<V> {
         self.total_bytes_len += total_bytes_len;
     }
 
+    /// Adds values and copies their bytes, unless they are in the views. As above, the views are
+    /// copied first.
+    unsafe fn extend_views_copied_ignore_validity(
+        &mut self,
+        views: impl IntoIterator<Item = View>,
+        buffers: &[Buffer<u8>],
+    ) {
+        let start = self.views.len();
+        self.views.extend(views);
+        for i in start..self.views.len() {
+            let mut view = *self.views.get_unchecked(i);
+            let len = view.length as usize;
+            self.total_bytes_len += len;
+            if view.is_inline() {
+                continue;
+            }
+            self.reserve_active_buffer(len);
+            self.total_buffer_len += len;
+            let bytes = view.get_external_slice_unchecked(buffers);
+            view.buffer_idx = self.active_buffer_idx;
+            view.offset = self.active_buffer.len() as u32; // Ensured no overflow by reserve_active_buffer.
+            extend_from_long_slice(&mut self.active_buffer, bytes);
+            *self.views.get_unchecked_mut(i) = view;
+        }
+    }
+
     unsafe fn extend_views_each_repeated_dedup_ignore_validity(
         &mut self,
         views: impl IntoIterator<Item = View>,
@@ -260,6 +286,39 @@ impl<V: ViewType + ?Sized> BinaryViewArrayGenericBuilder<V> {
             }
         }
     }
+}
+
+/// Adds the bytes of a value that is not in its view, for most values without a call to memcpy.
+///
+/// # Safety
+/// There must be capacity for the bytes, and more of them than fit in a view.
+#[inline(always)]
+unsafe fn extend_from_long_slice(out: &mut Vec<u8>, bytes: &[u8]) {
+    debug_assert!(bytes.len() > View::MAX_INLINE_SIZE as usize);
+    debug_assert!(out.capacity() - out.len() >= bytes.len());
+    let len = bytes.len();
+    let src = bytes.as_ptr();
+    let dst = out.as_mut_ptr().add(out.len());
+
+    // Two chunks that overlap.
+    macro_rules! copy {
+        ($chunk:ty) => {{
+            let at = len - size_of::<$chunk>();
+            let first = src.cast::<$chunk>().read_unaligned();
+            let last = src.add(at).cast::<$chunk>().read_unaligned();
+            dst.cast::<$chunk>().write_unaligned(first);
+            dst.add(at).cast::<$chunk>().write_unaligned(last);
+        }};
+    }
+    const { assert!(View::MAX_INLINE_SIZE as usize >= size_of::<u64>()) };
+    if len <= 16 {
+        copy!(u64)
+    } else if len <= 32 {
+        copy!(u128)
+    } else {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    }
+    out.set_len(out.len() + len);
 }
 
 impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<V> {
@@ -328,18 +387,19 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
         unsafe {
             match share {
                 ShareStrategy::Never => {
+                    let views = &other.views()[start..start + length];
+                    let buffers = other.data_buffers();
                     if let Some(v) = other.validity() {
-                        for i in start..start + length {
-                            if v.get_bit_unchecked(i) {
-                                self.push_value_ignore_validity(other.value_unchecked(i));
+                        let views = views.iter().enumerate().map(|(i, view)| {
+                            if v.get_bit_unchecked(start + i) {
+                                *view
                             } else {
-                                self.views.push(View::default())
+                                View::default()
                             }
-                        }
+                        });
+                        self.extend_views_copied_ignore_validity(views, buffers);
                     } else {
-                        for i in start..start + length {
-                            self.push_value_ignore_validity(other.value_unchecked(i));
-                        }
+                        self.extend_views_copied_ignore_validity(views.iter().copied(), buffers);
                     }
                 },
                 ShareStrategy::Always => {
@@ -420,20 +480,20 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
         unsafe {
             match share {
                 ShareStrategy::Never => {
+                    let views = other.views().as_slice();
+                    let buffers = other.data_buffers();
                     if let Some(v) = other.validity() {
-                        for idx in idxs {
+                        let views = idxs.iter().map(|idx| {
                             if v.get_bit_unchecked(*idx as usize) {
-                                self.push_value_ignore_validity(
-                                    other.value_unchecked(*idx as usize),
-                                );
+                                *views.get_unchecked(*idx as usize)
                             } else {
-                                self.views.push(View::default())
+                                View::default()
                             }
-                        }
+                        });
+                        self.extend_views_copied_ignore_validity(views, buffers);
                     } else {
-                        for idx in idxs {
-                            self.push_value_ignore_validity(other.value_unchecked(*idx as usize));
-                        }
+                        let views = idxs.iter().map(|idx| *views.get_unchecked(*idx as usize));
+                        self.extend_views_copied_ignore_validity(views, buffers);
                     }
                 },
                 ShareStrategy::Always => {
@@ -493,5 +553,38 @@ impl<V: ViewType + ?Sized> StaticArrayBuilder for BinaryViewArrayGenericBuilder<
 
         self.validity
             .opt_gather_extend_from_opt_validity(other.validity(), idxs, other.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::array::BinaryViewArray;
+
+    #[test]
+    fn copies_values_of_all_lengths() {
+        // The values under nulls are not empty.
+        let values: Vec<Vec<u8>> = (0..300)
+            .map(|i| (0..i % 75).map(|b| (b * i) as u8).collect())
+            .collect();
+        let array = BinaryViewArray::from_slice_values(&values);
+        let validity: Bitmap = (0..300).map(|i| i % 7 != 3).collect();
+        for array in [array.clone(), array.with_validity(Some(validity))] {
+            let idxs: Vec<IdxSize> = (0..900).map(|i| i * 7 % 300).collect();
+            let mut builder = BinaryViewArrayGenericBuilder::new(array.dtype().clone());
+            builder.subslice_extend(&array, 40, 200, ShareStrategy::Never);
+            // SAFETY: the indices are in-bounds.
+            unsafe { builder.gather_extend(&array, &idxs, ShareStrategy::Never) };
+            let result: BinaryViewArray = builder.freeze();
+            assert_eq!(result.len(), 1100);
+            let rows = (40..240).chain(idxs.iter().map(|i| *i as usize));
+            for (i, row) in rows.enumerate() {
+                assert_eq!(result.get(i), array.get(row));
+            }
+            assert_eq!(
+                result.total_bytes_len(),
+                result.views().iter().map(|view| view.length as usize).sum()
+            );
+        }
     }
 }

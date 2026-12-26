@@ -4,7 +4,8 @@
 //! few groups. With millions of groups the states take more memory than the rows themselves, the
 //! more so if they depend on the order of the rows. Then [`super::partitioned_group_by`] needs less
 //! memory and time. It also adds up floats in the same order as the in-memory engine, so that even
-//! the last digits are the same.
+//! the last digits are the same. The same goes for the sets of `n_unique`, if they hold most of the
+//! values.
 //!
 //! The node sends all rows to one of its two outputs, one per kind of group-by.
 
@@ -32,6 +33,17 @@ const SMALL_INPUT_BYTES: f64 = (64 << 20) as f64;
 /// The memory that one state of one group takes in the hot tables, the pre-aggregates and the
 /// tables of the partitions together.
 const STATE_BYTES: f64 = 72.0;
+
+/// The memory that a distinct value of a group takes in the sets of the streaming group-by, to
+/// count them.
+const VALUE_BYTES: f64 = 24.0;
+
+/// From this share of the size of the rows on, these sets take more time and memory than
+/// partitioning the rows and counting the values of one partition after the other.
+const MIN_SETS_SHARE: f64 = 0.25;
+
+/// With fewer groups than this, most partitions are empty and the others are large.
+const MIN_COUNTED_GROUPS: f64 = 32.0;
 
 /// The hot tables of the streaming group-by do not hold more groups than about this. With more, and
 /// rows in random order, most rows make a group leave the table, and the states that this leaves
@@ -81,6 +93,8 @@ pub struct Params {
     pub input_schema: SchemaRef,
     /// The number of states that the streaming group-by keeps per group.
     pub num_states: usize,
+    /// The columns whose distinct values it also keeps per group.
+    pub unique_columns: Vec<PlSmallStr>,
     pub is_order_sensitive: bool,
     /// The input does not have more rows, if that is known.
     pub max_rows: Option<usize>,
@@ -133,29 +147,15 @@ impl Params {
         if is_complete {
             return Ok(PARTITIONED);
         }
-        let key_schema = self.input_schema.try_project(self.keys.iter())?;
-        let key_encoder = KeyEncoder::new(Arc::new(key_schema), true, &[]);
-        let random_state = PlRandomState::default();
-        let fold = |num_rows: usize| {
-            let ((counter, num_bytes), _) = fold_sample(
-                &sample.morsels,
-                num_rows,
-                || (HashCounter::new(), 0),
-                |(mut counter, num_bytes), df| {
-                    let keys = df.select(self.keys.iter().cloned())?;
-                    let keys = key_encoder.hash_keys(&keys, random_state.clone(), true);
-                    keys.for_each_hash(|_, hash| counter.insert(hash.unwrap_or(0)));
-                    Ok((counter, num_bytes + df.estimated_size(false)))
-                },
-                |(mut counter, num_bytes), (other, other_bytes)| {
-                    counter.combine(&other);
-                    (counter, num_bytes + other_bytes)
-                },
-            )?;
-            PolarsResult::Ok((counter.estimate(), num_bytes as f64))
-        };
-        let (distinct, num_bytes) = fold(sample.num_rows)?;
-        let (distinct_in_half, _) = fold(sample.num_rows.div_ceil(2))?;
+        let (num_bytes, _) = fold_sample(
+            &sample.morsels,
+            sample.num_rows,
+            || 0,
+            |bytes, df| Ok(bytes + df.estimated_size(false)),
+            |a, b| a + b,
+        )?;
+        let num_bytes = num_bytes as f64;
+        let [distinct, distinct_in_half] = count_distinct(sample, &self.keys, &self.input_schema)?;
 
         let num_rows = sample.num_rows as f64;
         let max_rows = self.max_rows.map(|n| n as f64);
@@ -172,8 +172,22 @@ impl Params {
         } else {
             2.0 * MAX_HOT_GROUPS
         };
+        // The sets of distinct values.
+        let mut set_bytes = 0.0;
+        for column in &self.unique_columns {
+            let mut columns = self.keys.clone();
+            if !columns.contains(column) {
+                columns.push(column.clone());
+                let [distinct, in_half] = count_distinct(sample, &columns, &self.input_schema)?;
+                let (values, _) = estimate_groups(distinct, in_half, num_rows, Some(max_rows));
+                set_bytes += values * VALUE_BYTES;
+            }
+        }
+        let has_large_sets =
+            groups >= MIN_COUNTED_GROUPS && set_bytes >= MIN_SETS_SHARE * rows_bytes;
         let port = if rows_bytes <= SMALL_INPUT_BYTES
             || rows_bytes <= states_bytes
+            || has_large_sets
             || ((is_random || self.is_order_sensitive) && groups > max_groups)
         {
             PARTITIONED
@@ -183,12 +197,43 @@ impl Params {
         if polars_config::config().verbose() {
             eprintln!(
                 "group-by: about {groups:.0} groups ({distinct_in_half:.0} and {distinct:.0} in {num_rows} rows), \
-                 up to {rows_bytes:.0} bytes of rows, {states_bytes:.0} bytes of states: {}",
+                 up to {rows_bytes:.0} bytes of rows, {states_bytes:.0} bytes of states, \
+                 {set_bytes:.0} bytes of distinct values: {}",
                 ["streaming", "partitioned"][port]
             );
         }
         Ok(port)
     }
+}
+
+/// The number of distinct rows of these columns in the sample, and in its first half.
+fn count_distinct(
+    sample: &Sample,
+    columns: &[PlSmallStr],
+    input_schema: &SchemaRef,
+) -> PolarsResult<[f64; 2]> {
+    let key_schema = input_schema.try_project(columns.iter())?;
+    let key_encoder = KeyEncoder::new(Arc::new(key_schema), true, &[]);
+    let random_state = PlRandomState::default();
+    let count = |num_rows: usize| {
+        let (counter, _) = fold_sample(
+            &sample.morsels,
+            num_rows,
+            HashCounter::new,
+            |mut counter, df| {
+                let keys = df.select(columns.iter().cloned())?;
+                let keys = key_encoder.hash_keys(&keys, random_state.clone(), true);
+                keys.for_each_hash(|_, hash| counter.insert(hash.unwrap_or(0)));
+                Ok(counter)
+            },
+            |mut counter, other| {
+                counter.combine(&other);
+                counter
+            },
+        )?;
+        PolarsResult::Ok(counter.estimate())
+    };
+    Ok([count(sample.num_rows)?, count(sample.num_rows.div_ceil(2))?])
 }
 
 /// The number of groups of an input that starts with `num_rows` rows, which have `distinct` groups,
