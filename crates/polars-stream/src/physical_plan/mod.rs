@@ -32,7 +32,7 @@ use polars_plan::dsl::{
 };
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
-use polars_plan::plans::options::{JoinTypeOptionsIR, RuntimeFilter};
+use polars_plan::plans::options::{InMemoryAggregation, JoinTypeOptionsIR, RuntimeFilter};
 use polars_plan::plans::{
     AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR, IRAggExpr, IRFunctionExpr,
 };
@@ -81,6 +81,11 @@ pub fn adds_floats(expr: &AExpr) -> bool {
         #[cfg(feature = "moment")]
         AExpr::Function {
             function: IRFunctionExpr::Skew(_) | IRFunctionExpr::Kurtosis(..),
+            ..
+        } => true,
+        #[cfg(feature = "log")]
+        AExpr::Function {
+            function: IRFunctionExpr::Entropy { .. },
             ..
         } => true,
         _ => false,
@@ -307,6 +312,16 @@ pub enum PhysNodeKind {
         format_str: Option<String>,
     },
 
+    /// Sends its input to the first output, for a streaming group-by, or to the second one, for a
+    /// `PartitionedGroupBy`.
+    GroupByChoice {
+        input: PhysStream,
+        keys: Vec<PlSmallStr>,
+        num_states: usize,
+        is_order_sensitive: bool,
+        max_rows: Option<usize>,
+    },
+
     /// Partitions the rows by key and aggregates one partition at a time with the in-memory
     /// engine. The groups are returned in any order.
     PartitionedGroupBy {
@@ -314,6 +329,7 @@ pub enum PhysNodeKind {
         /// The names of the key columns in the input and in the output.
         keys: Vec<(PlSmallStr, PlSmallStr)>,
         aggs: Vec<ExprIR>,
+        in_memory: Option<InMemoryAggregation>,
         /// As in `InMemoryMap`.
         format_str: Option<String>,
     },
@@ -763,6 +779,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::RollingFixedWindowFunction { input, .. }
             | PhysNodeKind::Sort { input, .. }
             | PhysNodeKind::Multiplexer { input }
+            | PhysNodeKind::GroupByChoice { input, .. }
             | PhysNodeKind::GatherEvery { input, .. }
             | PhysNodeKind::ForwardFill { input, .. }
             | PhysNodeKind::BackwardFill { input, .. }

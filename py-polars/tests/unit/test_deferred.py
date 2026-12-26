@@ -2240,3 +2240,185 @@ def test_wrapping_cast_of_sorted_column() -> None:
         pl.Series([1.5, 2.5, float("nan")]).sort().cast(pl.Int8, wrap_numerical=True)
     )
     assert floats.sort().to_list() == [0, 1, 2]
+
+
+@pytest.fixture
+def groups() -> pl.DataFrame:
+    n = 4000
+    rng = np.random.default_rng(5)
+    row = pl.int_range(n)
+    # Few different values, so that most of them are found in several rows of a group.
+    few = pl.Series(rng.integers(0, 5, n))
+    value = pl.Series(rng.normal(size=n))
+    return pl.select(
+        g=pl.Series(rng.integers(0, 30, n)),
+        many=pl.Series(rng.integers(0, 3000, n)),
+        row=row,
+        few=few,
+        null=pl.when(few != 1).then(few),
+        f16=(few / 2).cast(pl.Float16),
+        nan=pl.when(few != 2).then(value).otherwise(pl.lit(math.nan)),
+        value=value,
+        constant=pl.when(row % 7 != 0).then(1.5),
+        # All values of the group 3 are missing.
+        bool=pl.when(pl.Series(rng.integers(0, 30, n)) != 3).then(few > 0),
+        text=few.cast(pl.String),
+        category=few.cast(pl.String).cast(pl.Categorical),
+        time=pl.lit(datetime(2024, 1, 1))
+        + pl.duration(microseconds=few * 10**15 + row),
+        duration=pl.duration(milliseconds=few * 10**11 + row),
+    )
+
+
+GROUP_BY_AGGREGATIONS: list[Callable[[], Any]] = [
+    # Which of several rows with the same value is picked.
+    lambda: [
+        getattr(pl.col("row"), f"{f}_by")(by).alias(f"{f} {by}")
+        for f in ["min", "max"]
+        for by in ["few", "null", "f16", "bool", "text", "category", "time", "nan"]
+    ],
+    lambda: [cs.exclude("g", "many", "category").arg_min()],
+    lambda: [cs.exclude("g", "many", "category").arg_max()],
+    lambda: [pl.col("row").sort_by("few").last()],
+    lambda: [pl.col("row").sort_by("text", descending=True).first()],
+    lambda: [pl.col("row").top_k_by("few", 3), pl.col("few").arg_sort().last()],
+    lambda: [pl.all().first().name.suffix("_first"), pl.all().last()],
+    lambda: [
+        pl.all().first(ignore_nulls=True),
+        pl.col("few").mode(maintain_order=True).first().alias("mode"),
+    ],
+    # Estimates and combinations of bits.
+    lambda: [pl.col("row", "text", "value").approx_n_unique()],
+    lambda: [pl.col("value").approx_quantile(0.3)],
+    lambda: [pl.col("bool", "few", "null").bitwise_and()],
+    lambda: [pl.col("bool", "few", "null").bitwise_or()],
+    lambda: [pl.col("bool", "few", "null").bitwise_xor()],
+    # Special values.
+    lambda: [
+        f("value", by).alias(f"{f.__name__} {by}")
+        for f in [pl.corr, pl.cov]
+        for by in ["constant", "nan", "null", "value"]
+    ],
+    lambda: [cs.numeric().exclude("g", "many").skew()],
+    lambda: [cs.numeric().exclude("g", "many").kurtosis(bias=False)],
+    lambda: [cs.numeric().exclude("g", "many").std(ddof=3)],
+    lambda: [cs.numeric().exclude("g", "many").quantile(0.3, "linear")],
+    lambda: [cs.numeric().exclude("g", "many").median(), pl.len()],
+    lambda: [cs.numeric().exclude("g", "many").n_unique()],
+    lambda: [cs.numeric().exclude("g", "many").sum()],
+    # The sums do not fit.
+    lambda: [(pl.col("f16") * 5000 + 1).entropy().alias("large")],
+    lambda: [(pl.col("few") * 1e38 + 1).cast(pl.Float32).entropy().alias("large")],
+    lambda: [cs.exclude("g", "many").null_count(), pl.col("value").entropy()],
+    # The rows of a group do not matter.
+    list,
+    lambda: [pl.len()],
+    lambda: [pl.lit(pl.Series("one", [1]))],
+]
+
+
+@pytest.mark.parametrize("sorted_by", [None, "few", "f16", "text", "g", "-few"])
+@pytest.mark.parametrize("key", ["g", "many"])
+@pytest.mark.parametrize(
+    "variables",
+    [
+        {},
+        {"PEREGRINE_COMPRESS_MIN_MB": "0"},
+        # The two ways to aggregate groups, in many small parts.
+        {"POLARS_IDEAL_MORSEL_SIZE": "150", "POLARS_GROUP_BY_SAMPLE_ROWS": "0"},
+        {
+            "POLARS_IDEAL_MORSEL_SIZE": "150",
+            "POLARS_PARTITIONED_GROUP_BY_MIN_BYTES": "0",
+        },
+    ],
+    ids=["plain", "compressed", "streaming", "partitioned"],
+)
+def test_group_by_aggregations(
+    tmp_path: Path,
+    groups: pl.DataFrame,
+    sorted_by: str | None,
+    key: str,
+    variables: dict[str, str],
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "groups.parquet"
+    groups.write_parquet(path, row_group_size=700)
+
+    def compute(df: pl.DataFrame) -> list[Any]:
+        if sorted_by is not None:
+            by, descending = sorted_by.strip("-"), sorted_by.startswith("-")
+            df = df.sort(by, descending=descending, maintain_order=True)
+        return [
+            outcome(lambda: df.group_by(key).agg(aggregation()).sort(key))  # noqa: B023
+            for aggregation in GROUP_BY_AGGREGATIONS
+        ]
+
+    expected = compute(groups)
+    for name, value in variables.items():
+        plmonkeypatch.setenv(name, value)
+    deferred = pl.read_parquet(path)
+    assert is_deferred(deferred)
+    for i, (a, e) in enumerate(zip(compute(deferred), expected, strict=True)):
+        if isinstance(e, tuple):
+            assert a == e, i
+            continue
+        # The order in which floats are added can differ.
+        assert_frame_equal(a, e, rel_tol=1e-9, abs_tol=1e-11)
+        exact = cs.exclude(cs.float())
+        assert a.select(exact).equals(e.select(exact)), i
+
+
+@pytest.mark.parametrize("sample_rows", ["0", "1000"])
+def test_group_by_mean_of_times(
+    tmp_path: Path,
+    groups: pl.DataFrame,
+    sample_rows: str,
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "150")
+    plmonkeypatch.setenv("POLARS_GROUP_BY_SAMPLE_ROWS", sample_rows)
+    path = tmp_path / "groups.parquet"
+    groups.write_parquet(path, row_group_size=700)
+    means = pl.col("time", "duration").mean().to_physical()
+    actual = pl.read_parquet(path).group_by("g").agg(means).sort("g")
+    for column in ("time", "duration"):
+        for g, mean in actual.select("g", column).iter_rows():
+            values = groups.filter(pl.col("g") == g)[column].to_physical().to_list()
+            # Polars computes them with floats, which leaves an error of a microsecond.
+            assert abs(mean - sum(values) / len(values)) <= 2
+
+
+@pytest.mark.parametrize("n_groups", [10, 500_000])
+def test_group_by_of_many_rows(tmp_path: Path, n_groups: int) -> None:
+    # More than the sample, so the number of groups decides how they are aggregated.
+    n = 1_200_000
+    rng = np.random.default_rng(6)
+    columns = {f"x{i}": pl.Series(rng.normal(size=n)) for i in range(7)}
+    row = np.arange(n)
+    g = rng.integers(0, n_groups, n)
+    df = pl.DataFrame({"g": g, "row": row, "few": row * 7 % 5, **columns})
+    path = tmp_path / "data.parquet"
+    df.write_parquet(path)
+    deferred = pl.read_parquet(path)
+    assert is_deferred(deferred)
+    aggregations = [
+        pl.all().first().name.suffix("_first"),
+        pl.all().last(),
+        pl.col("row").min_by("few").alias("min_by"),
+        cs.float().sum().name.suffix("_sum"),
+        cs.float().std().name.suffix("_std"),
+        pl.len(),
+    ]
+    actual, expected = (
+        frame.group_by("g").agg(aggregations).sort("g") for frame in (deferred, df)
+    )
+    assert_frame_equal(actual, expected, rel_tol=1e-9, abs_tol=1e-9)
+    exact = cs.exclude(cs.float() & cs.contains("_"))
+    assert actual.select(exact).equals(expected.select(exact))
+    # The keys can also be computed.
+    keys = [(pl.col("g") // 2).alias("k"), pl.col("g") % 2]
+    actual, expected = (
+        frame.group_by(keys).agg(aggregations).sort("k", "g")
+        for frame in (deferred, df)
+    )
+    assert_frame_equal(actual, expected, rel_tol=1e-9, abs_tol=1e-9)

@@ -87,7 +87,7 @@ async fn select_key_columns(
 /// stream ends or it has `limit` rows. When its stream ends, the other side is
 /// limited to `LOPSIDED_SAMPLE_FACTOR` times its rows: if this input is done,
 /// sampling ends there, and otherwise it continues in the next phase.
-async fn sample_sink(
+pub(super) async fn sample_sink(
     mut recv: PortReceiver,
     morsels: &mut Vec<Morsel>,
     len: &mut usize,
@@ -112,7 +112,7 @@ async fn sample_sink(
 
 /// Folds over the first `sample_limit` rows of the sampled morsels in
 /// parallel, returning the reduced value and the number of rows folded.
-fn fold_sample<T: Send>(
+pub(super) fn fold_sample<T: Send>(
     morsels: &[Morsel],
     sample_limit: usize,
     init: impl Fn() -> T + Sync + Send,
@@ -187,7 +187,7 @@ async fn send_frames(
 }
 
 // TODO: improve, generalize this, and move it away from here.
-struct BufferedStream {
+pub(super) struct BufferedStream {
     morsels: ArrayQueue<(SpillFrame, MorselSeq)>,
     post_buffer_offset: MorselSeq,
     _spill_ctx: Option<MostRecentSpillContext>,

@@ -1,5 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::marker::PhantomData;
 
 use num_traits::Bounded;
@@ -7,6 +8,7 @@ use polars_core::chunked_array::arg_min_max::{
     arg_max_binary, arg_max_binary_offset, arg_max_bool, arg_max_numeric, arg_min_binary,
     arg_min_binary_offset, arg_min_bool, arg_min_numeric,
 };
+use polars_core::series::IsSorted;
 use polars_core::with_match_physical_integer_polars_type;
 use polars_plan::plans::MinMaxByOrder;
 use polars_utils::arg_min_max::ArgMinMax;
@@ -17,6 +19,8 @@ use super::*;
 use crate::expressions::first_nan;
 use crate::reduce::first_last::new_last_reduction;
 
+/// If several rows of a group have the smallest key, the first one is picked as in the in-memory
+/// engine. The sequence numbers give the order of the rows.
 pub fn new_min_by_reduction(
     dtype: DataType,
     by_dtype: DataType,
@@ -28,7 +32,13 @@ pub fn new_min_by_reduction(
     let null_keys = NullKeys::new(order, false);
     let payload = new_last_reduction(dtype.clone());
     Ok(match &by_dtype {
-        Boolean => Box::new(SPGR::new(by_dtype, BooleanMinSelector, payload, null_keys)),
+        Boolean => Box::new(SPGR::new(
+            by_dtype,
+            BooleanMinSelector,
+            payload,
+            null_keys,
+            false,
+        )),
         #[cfg(all(feature = "dtype-f16", feature = "propagate_nans"))]
         #[cfg(feature = "dtype-f16")]
         Float16 => Box::new(SPGR::new(
@@ -36,30 +46,40 @@ pub fn new_min_by_reduction(
             MinSelector::<Float16Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         Float32 => Box::new(SPGR::new(
             by_dtype,
             MinSelector::<Float32Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         Float64 => Box::new(SPGR::new(
             by_dtype,
             MinSelector::<Float64Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         Null => Box::new(NullGroupedReduction::new(Scalar::null(dtype))),
-        String | Binary => Box::new(SPGR::new(by_dtype, BinaryMinSelector, payload, null_keys)),
+        String | Binary => Box::new(SPGR::new(
+            by_dtype,
+            BinaryMinSelector,
+            payload,
+            null_keys,
+            false,
+        )),
         BinaryOffset => Box::new(SPGR::new(
             by_dtype,
             BinaryOffsetMinSelector,
             payload,
             null_keys,
+            false,
         )),
         _ if by_dtype.is_integer() || by_dtype.is_temporal() || by_dtype.is_enum() => {
             with_match_physical_integer_polars_type!(by_dtype.to_physical(), |$T| {
-                Box::new(SPGR::new(by_dtype, MinSelector::<$T>(PhantomData), payload, null_keys))
+                Box::new(SPGR::new(by_dtype, MinSelector::<$T>(PhantomData), payload, null_keys, false))
             })
         },
         #[cfg(feature = "dtype-decimal")]
@@ -68,11 +88,12 @@ pub fn new_min_by_reduction(
             MinSelector::<Int128Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         #[cfg(feature = "dtype-categorical")]
         Categorical(cats, map) => with_match_categorical_physical_type!(cats.physical(), |$C| {
             let map = map.clone();
-            Box::new(SPGR::new(by_dtype, CatMinSelector::<$C>(map, PhantomData), payload, null_keys))
+            Box::new(SPGR::new(by_dtype, CatMinSelector::<$C>(map, PhantomData), payload, null_keys, false))
         }),
         _ => {
             polars_bail!(InvalidOperation: "`min_by` operation not supported for by dtype `{by_dtype}`")
@@ -80,18 +101,34 @@ pub fn new_min_by_reduction(
     })
 }
 
+/// If several rows of a group have the largest key, the row is picked that the in-memory engine
+/// picks: the first one, or for some dtypes the last one. Set `is_aggregation_context` if the rows
+/// are divided into groups. The sequence numbers give the order of the rows.
 pub fn new_max_by_reduction(
     dtype: DataType,
     by_dtype: DataType,
     order: MinMaxByOrder,
+    is_aggregation_context: bool,
 ) -> PolarsResult<Box<dyn GroupedReduction>> {
     // TODO: Move the error checks up and make this function infallible
     use DataType::*;
     use SelectPayloadGroupedReduction as SPGR;
     let null_keys = NullKeys::new(order, true);
+    let picks_last = match &by_dtype {
+        #[cfg(feature = "dtype-categorical")]
+        Categorical(..) => true,
+        String | Binary | BinaryOffset => !is_aggregation_context,
+        _ => false,
+    };
     let payload = new_last_reduction(dtype.clone());
     Ok(match &by_dtype {
-        Boolean => Box::new(SPGR::new(by_dtype, BooleanMaxSelector, payload, null_keys)),
+        Boolean => Box::new(SPGR::new(
+            by_dtype,
+            BooleanMaxSelector,
+            payload,
+            null_keys,
+            false,
+        )),
         #[cfg(all(feature = "dtype-f16", feature = "propagate_nans"))]
         #[cfg(feature = "dtype-f16")]
         Float16 => Box::new(SPGR::new(
@@ -99,42 +136,54 @@ pub fn new_max_by_reduction(
             MaxSelector::<Float16Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         Float32 if null_keys != NullKeys::Skip => Box::new(SPGR::new(
             by_dtype,
             NanMaxSelector::<Float32Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         Float64 if null_keys != NullKeys::Skip => Box::new(SPGR::new(
             by_dtype,
             NanMaxSelector::<Float64Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         Float32 => Box::new(SPGR::new(
             by_dtype,
             MaxSelector::<Float32Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         Float64 => Box::new(SPGR::new(
             by_dtype,
             MaxSelector::<Float64Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         Null => Box::new(NullGroupedReduction::new(Scalar::null(dtype))),
-        String | Binary => Box::new(SPGR::new(by_dtype, BinaryMaxSelector, payload, null_keys)),
+        String | Binary => Box::new(SPGR::new(
+            by_dtype,
+            BinaryMaxSelector,
+            payload,
+            null_keys,
+            picks_last,
+        )),
         BinaryOffset => Box::new(SPGR::new(
             by_dtype,
             BinaryOffsetMaxSelector,
             payload,
             null_keys,
+            picks_last,
         )),
         _ if by_dtype.is_integer() || by_dtype.is_temporal() || by_dtype.is_enum() => {
             with_match_physical_integer_polars_type!(by_dtype.to_physical(), |$T| {
-                Box::new(SPGR::new(by_dtype, MaxSelector::<$T>(PhantomData), payload, null_keys))
+                Box::new(SPGR::new(by_dtype, MaxSelector::<$T>(PhantomData), payload, null_keys, false))
             })
         },
         #[cfg(feature = "dtype-decimal")]
@@ -143,11 +192,12 @@ pub fn new_max_by_reduction(
             MaxSelector::<Int128Type>(PhantomData),
             payload,
             null_keys,
+            false,
         )),
         #[cfg(feature = "dtype-categorical")]
         Categorical(cats, map) => with_match_categorical_physical_type!(cats.physical(), |$C| {
             let map = map.clone();
-            Box::new(SPGR::new(by_dtype, CatMaxSelector::<$C>(map, PhantomData), payload, null_keys))
+            Box::new(SPGR::new(by_dtype, CatMaxSelector::<$C>(map, PhantomData), payload, null_keys, picks_last))
         }),
         _ => {
             polars_bail!(InvalidOperation: "`max_by` operation not supported for by dtype `{by_dtype}`")
@@ -165,15 +215,30 @@ trait SelectReducer: Clone + Send + Sync + 'static {
         Cow::Borrowed(s)
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize>;
+    /// The position of the best key, the first or the last one if there are several.
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, picks_last: bool) -> Option<usize>;
 
+    /// Compares `b` with the current pick `a` and replaces it if `b` is better, which is `Less`.
     fn select_one(
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool;
+    ) -> Ordering;
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool;
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering;
+}
+
+/// Replaces `a` if `b` is better.
+#[inline(always)]
+fn select_numeric<T: Copy>(a: &mut T, b: T, is_better: impl Fn(&T, &T) -> bool) -> Ordering {
+    if is_better(&b, a) {
+        *a = b;
+        Ordering::Less
+    } else if is_better(a, &b) {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
 }
 
 struct MinSelector<T>(PhantomData<T>);
@@ -206,7 +271,7 @@ where
         s.to_physical_repr()
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         arg_min_numeric(ca)
     }
 
@@ -214,15 +279,11 @@ where
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
-        let better = b.nan_max_lt(a);
-        if better {
-            *a = b;
-        }
-        better
+    ) -> Ordering {
+        select_numeric(a, b, T::Native::nan_max_lt)
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         self.select_one(a, *b)
     }
 }
@@ -254,7 +315,7 @@ where
         s.to_physical_repr()
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         arg_max_numeric(ca)
     }
 
@@ -262,15 +323,11 @@ where
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
-        let better = b.nan_min_gt(a);
-        if better {
-            *a = b;
-        }
-        better
+    ) -> Ordering {
+        select_numeric(a, b, T::Native::nan_min_gt)
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         self.select_one(a, *b)
     }
 }
@@ -301,7 +358,7 @@ where
         s.to_physical_repr()
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         first_nan(ca).or_else(|| arg_max_numeric(ca))
     }
 
@@ -309,15 +366,11 @@ where
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
-        let better = b.nan_max_gt(a);
-        if better {
-            *a = b;
-        }
-        better
+    ) -> Ordering {
+        select_numeric(a, b, T::Native::nan_max_gt)
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         self.select_one(a, *b)
     }
 }
@@ -379,29 +432,40 @@ impl KeyBytes {
 
 /// Keeps the smallest key, `None` until the first key.
 #[inline(always)]
-fn select_min_bytes(a: &mut Option<KeyBytes>, b: &[u8]) -> bool {
-    match a {
-        Some(av) if b < av.as_slice() => {
-            av.set(b);
-            true
-        },
-        Some(_) => false,
-        None => {
-            *a = Some(KeyBytes::new(b));
-            true
-        },
+fn select_min_bytes(a: &mut Option<KeyBytes>, b: &[u8]) -> Ordering {
+    let Some(av) = a else {
+        *a = Some(KeyBytes::new(b));
+        return Ordering::Less;
+    };
+    let ordering = b.cmp(av.as_slice());
+    if ordering.is_lt() {
+        av.set(b);
     }
+    ordering
 }
 
 /// Keeps the largest key. The empty key is not larger than any other key, so it is the initial
 /// value.
 #[inline(always)]
-fn select_max_bytes(a: &mut KeyBytes, b: &[u8]) -> bool {
-    let better = b > a.as_slice();
-    if better {
+fn select_max_bytes(a: &mut KeyBytes, b: &[u8]) -> Ordering {
+    let ordering = a.as_slice().cmp(b);
+    if ordering.is_lt() {
         a.set(b);
     }
-    better
+    ordering
+}
+
+/// The position of the first of the largest keys.
+fn arg_max_first<'a>(keys: impl Iterator<Item = Option<&'a [u8]>>) -> Option<usize> {
+    let mut best: Option<(usize, &[u8])> = None;
+    for (i, key) in keys.enumerate() {
+        if let Some(key) = key
+            && best.is_none_or(|(_, best)| key > best)
+        {
+            best = Some((i, key));
+        }
+    }
+    best.map(|(i, _)| i)
 }
 
 #[derive(Clone)]
@@ -423,7 +487,7 @@ impl SelectReducer for BinaryMinSelector {
         Cow::Owned(s.cast(&DataType::Binary).unwrap())
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         arg_min_binary(ca)
     }
 
@@ -431,13 +495,15 @@ impl SelectReducer for BinaryMinSelector {
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
+    ) -> Ordering {
         select_min_bytes(a, b)
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
-        b.as_ref()
-            .is_some_and(|b| select_min_bytes(a, b.as_slice()))
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
+        match b {
+            Some(b) => select_min_bytes(a, b.as_slice()),
+            None => Ordering::Greater,
+        }
     }
 }
 
@@ -454,19 +520,23 @@ impl SelectReducer for BinaryMaxSelector {
         Cow::Owned(s.cast(&DataType::Binary).unwrap())
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
-        arg_max_binary(ca)
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, picks_last: bool) -> Option<usize> {
+        if picks_last {
+            arg_max_binary(ca)
+        } else {
+            arg_max_first(ca.iter())
+        }
     }
 
     fn select_one(
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
+    ) -> Ordering {
         select_max_bytes(a, b)
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         select_max_bytes(a, b.as_slice())
     }
 }
@@ -484,7 +554,7 @@ impl SelectReducer for BinaryOffsetMinSelector {
         None
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         arg_min_binary_offset(ca)
     }
 
@@ -492,13 +562,15 @@ impl SelectReducer for BinaryOffsetMinSelector {
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
+    ) -> Ordering {
         select_min_bytes(a, b)
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
-        b.as_ref()
-            .is_some_and(|b| select_min_bytes(a, b.as_slice()))
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
+        match b {
+            Some(b) => select_min_bytes(a, b.as_slice()),
+            None => Ordering::Greater,
+        }
     }
 }
 
@@ -510,19 +582,23 @@ impl SelectReducer for BinaryOffsetMaxSelector {
         KeyBytes::EMPTY
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
-        arg_max_binary_offset(ca)
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, picks_last: bool) -> Option<usize> {
+        if picks_last {
+            arg_max_binary_offset(ca)
+        } else {
+            arg_max_first(ca.iter())
+        }
     }
 
     fn select_one(
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
+    ) -> Ordering {
         select_max_bytes(a, b)
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         select_max_bytes(a, b.as_slice())
     }
 }
@@ -540,7 +616,7 @@ impl SelectReducer for BooleanMinSelector {
         None
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         arg_min_bool(ca)
     }
 
@@ -548,16 +624,15 @@ impl SelectReducer for BooleanMinSelector {
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
-        #[allow(clippy::bool_comparison)]
-        let better = a.is_none_or(|a| b <= a);
-        if better {
+    ) -> Ordering {
+        let ordering = a.map_or(Ordering::Less, |a| b.cmp(&a));
+        if ordering.is_lt() {
             *a = Some(b);
         }
-        better
+        ordering
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         self.select_one(a, b.unwrap_or(true))
     }
 }
@@ -570,7 +645,7 @@ impl SelectReducer for BooleanMaxSelector {
         None
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         arg_max_bool(ca)
     }
 
@@ -578,16 +653,15 @@ impl SelectReducer for BooleanMaxSelector {
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
-        #[allow(clippy::bool_comparison)]
-        let better = a.is_none_or(|a| b > a);
-        if better {
+    ) -> Ordering {
+        let ordering = a.map_or(Ordering::Less, |a| a.cmp(&b));
+        if ordering.is_lt() {
             *a = Some(b);
         }
-        better
+        ordering
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         self.select_one(a, b.unwrap_or(false))
     }
 }
@@ -616,7 +690,7 @@ impl<T: PolarsCategoricalType> SelectReducer for CatMinSelector<T> {
         s.to_physical_repr()
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         use polars_core::chunked_array::arg_min_max::arg_min_opt_iter;
         arg_min_opt_iter(ca.iter().map(|cat| self.0.cat_to_str(cat?.as_cat())))
     }
@@ -625,23 +699,23 @@ impl<T: PolarsCategoricalType> SelectReducer for CatMinSelector<T> {
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
+    ) -> Ordering {
         let Some(b_s) = self.0.cat_to_str(b.as_cat()) else {
-            return false;
+            return Ordering::Greater;
         };
         let Some(a_s) = self.0.cat_to_str(a.as_cat()) else {
             *a = b;
-            return true;
+            return Ordering::Less;
         };
 
-        let better = b_s < a_s;
-        if better {
+        let ordering = b_s.cmp(a_s);
+        if ordering.is_lt() {
             *a = b;
         }
-        better
+        ordering
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         self.select_one(a, *b)
     }
 }
@@ -670,7 +744,7 @@ impl<T: PolarsCategoricalType> SelectReducer for CatMaxSelector<T> {
         s.to_physical_repr()
     }
 
-    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>) -> Option<usize> {
+    fn arg_ca(&self, ca: &ChunkedArray<Self::Dtype>, _picks_last: bool) -> Option<usize> {
         use polars_core::chunked_array::arg_min_max::arg_max_opt_iter;
         arg_max_opt_iter(ca.iter().map(|cat| self.0.cat_to_str(cat?.as_cat())))
     }
@@ -679,23 +753,23 @@ impl<T: PolarsCategoricalType> SelectReducer for CatMaxSelector<T> {
         &self,
         a: &mut Self::Value,
         b: <Self::Dtype as PolarsDataType>::Physical<'_>,
-    ) -> bool {
+    ) -> Ordering {
         let Some(b_s) = self.0.cat_to_str(b.as_cat()) else {
-            return false;
+            return Ordering::Greater;
         };
         let Some(a_s) = self.0.cat_to_str(a.as_cat()) else {
             *a = b;
-            return true;
+            return Ordering::Less;
         };
 
-        let better = b_s > a_s;
-        if better {
+        let ordering = a_s.cmp(b_s);
+        if ordering.is_lt() {
             *a = b;
         }
-        better
+        ordering
     }
 
-    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> bool {
+    fn select_combine(&self, a: &mut Self::Value, b: &Self::Value) -> Ordering {
         self.select_one(a, *b)
     }
 }
@@ -726,12 +800,18 @@ struct SelectPayloadGroupedReduction<R: SelectReducer> {
     mask: MutableBitmap,
     /// Whether the pick of a group is a null key. Its value is then unused.
     null_picks: MutableBitmap,
+    /// The sequence number of the pick.
+    seqs: Vec<u64>,
     evicted_values: Vec<R::Value>,
     evicted_mask: BitmapBuilder,
     evicted_null_picks: BitmapBuilder,
+    evicted_seqs: Vec<u64>,
     in_dtype: DataType,
     reducer: R,
     null_keys: NullKeys,
+    /// Whether to pick the last row instead of the first one if several have the best key. This
+    /// does not apply to null keys.
+    picks_last: bool,
     payload: Box<dyn GroupedReduction>,
 
     tmp_subset: Vec<IdxSize>,
@@ -744,17 +824,21 @@ impl<R: SelectReducer> SelectPayloadGroupedReduction<R> {
         reducer: R,
         payload: Box<dyn GroupedReduction>,
         null_keys: NullKeys,
+        picks_last: bool,
     ) -> Self {
         Self {
             values: Vec::new(),
             mask: MutableBitmap::new(),
             null_picks: MutableBitmap::new(),
+            seqs: Vec::new(),
             evicted_values: Vec::new(),
             evicted_mask: BitmapBuilder::new(),
             evicted_null_picks: BitmapBuilder::new(),
+            evicted_seqs: Vec::new(),
             in_dtype,
             reducer,
             null_keys,
+            picks_last,
             payload,
             tmp_subset: Vec::new(),
             tmp_group_idxs: Vec::new(),
@@ -765,12 +849,18 @@ impl<R: SelectReducer> SelectPayloadGroupedReduction<R> {
     ///
     /// # Safety
     /// `group_idx` is in bounds.
-    unsafe fn select_null(&mut self, group_idx: usize) -> bool {
-        let better = !self.mask.get_unchecked(group_idx)
-            || (self.null_keys == NullKeys::Win && !self.null_picks.get_unchecked(group_idx));
+    unsafe fn select_null(&mut self, group_idx: usize, seq_id: u64) -> bool {
+        let better = if !self.mask.get_unchecked(group_idx) {
+            true
+        } else if self.null_picks.get_unchecked(group_idx) {
+            seq_id < *self.seqs.get_unchecked(group_idx)
+        } else {
+            self.null_keys == NullKeys::Win
+        };
         if better {
             self.mask.set_unchecked(group_idx, true);
             self.null_picks.set_unchecked(group_idx, true);
+            *self.seqs.get_unchecked_mut(group_idx) = seq_id;
         }
         better
     }
@@ -782,10 +872,12 @@ impl<R: SelectReducer> SelectPayloadGroupedReduction<R> {
     unsafe fn select_value(
         &mut self,
         group_idx: usize,
-        select: impl FnOnce(&R, &mut R::Value) -> bool,
+        seq_id: u64,
+        select: impl FnOnce(&R, &mut R::Value) -> Ordering,
     ) -> bool {
         let grp = self.values.get_unchecked_mut(group_idx);
-        if !self.mask.get_unchecked(group_idx) {
+        let seq = self.seqs.get_unchecked_mut(group_idx);
+        let better = if !self.mask.get_unchecked(group_idx) {
             self.mask.set_unchecked(group_idx, true);
             select(&self.reducer, grp);
             true
@@ -798,8 +890,18 @@ impl<R: SelectReducer> SelectPayloadGroupedReduction<R> {
             select(&self.reducer, grp);
             true
         } else {
-            select(&self.reducer, grp)
+            match select(&self.reducer, grp) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                // Rows with the same sequence number arrive in their order.
+                Ordering::Equal if self.picks_last => seq_id >= *seq,
+                Ordering::Equal => seq_id < *seq,
+            }
+        };
+        if better {
+            *seq = seq_id;
         }
+        better
     }
 }
 
@@ -813,6 +915,7 @@ where
             self.reducer.clone(),
             self.payload.new_empty(),
             self.null_keys,
+            self.picks_last,
         ))
     }
 
@@ -820,6 +923,7 @@ where
         self.values.reserve(additional);
         self.mask.reserve(additional);
         self.null_picks.reserve(additional);
+        self.seqs.reserve(additional);
         self.payload.reserve(additional);
     }
 
@@ -827,6 +931,7 @@ where
         self.values.resize(num_groups as usize, self.reducer.init());
         self.mask.resize(num_groups as usize, false);
         self.null_picks.resize(num_groups as usize, false);
+        self.seqs.resize(num_groups as usize, 0);
         self.payload.resize(num_groups);
     }
 
@@ -834,14 +939,17 @@ where
         &mut self,
         values: &[&Column],
         group_idx: IdxSize,
-        _seq_id: u64,
+        seq_id: u64,
     ) -> PolarsResult<()> {
         assert!(values.len() == 2);
         let payload_values = values[0];
         let ord_values = values[1];
         assert_eq!(ord_values.dtype(), &self.in_dtype);
         assert!((group_idx as usize) < self.values.len());
-        if self.null_keys == NullKeys::Win && self.null_picks.get(group_idx as usize) {
+        if self.null_keys == NullKeys::Win
+            && self.null_picks.get(group_idx as usize)
+            && self.seqs[group_idx as usize] <= seq_id
+        {
             return Ok(());
         }
 
@@ -849,9 +957,17 @@ where
             .reducer
             .cast_series(ord_values.as_materialized_series());
         let ca: &ChunkedArray<R::Dtype> = ord_values.as_ref().as_ref().as_ref();
+        let mut ca = ca.clone();
+        // With this flag another one of the best keys can be picked. The flag of the group's rows is
+        // not known here.
+        ca.set_sorted_flag(IsSorted::Not);
 
         let first_null = || ca.first_null().map(|i| (i, true));
-        let arg = || self.reducer.arg_ca(ca).map(|i| (i, false));
+        let arg = || {
+            self.reducer
+                .arg_ca(&ca, self.picks_last)
+                .map(|i| (i, false))
+        };
         let selected = match self.null_keys {
             NullKeys::Skip => arg(),
             NullKeys::Win => first_null().or_else(arg),
@@ -862,10 +978,10 @@ where
             // SAFETY: `group_idx` is in bounds, checked above.
             let better = unsafe {
                 if is_null {
-                    self.select_null(group_idx as usize)
+                    self.select_null(group_idx as usize, seq_id)
                 } else {
                     let val = ca.value_unchecked(selected);
-                    self.select_value(group_idx as usize, |r, grp| r.select_one(grp, val))
+                    self.select_value(group_idx as usize, seq_id, |r, grp| r.select_one(grp, val))
                 }
             };
             if better {
@@ -888,7 +1004,7 @@ where
         values: &[&Column],
         subset: &[IdxSize],
         group_idxs: &[EvictIdx],
-        _seq_id: u64,
+        seq_id: u64,
     ) -> PolarsResult<()> {
         assert!(values.len() == 2);
         let payload_values = values[0];
@@ -916,13 +1032,14 @@ where
                     self.evicted_mask.push(self.mask.get_unchecked(g.idx()));
                     self.evicted_null_picks
                         .push(self.null_picks.get_unchecked(g.idx()));
+                    self.evicted_seqs.push(*self.seqs.get_unchecked(g.idx()));
                     self.mask.set_unchecked(g.idx(), false);
                     self.null_picks.set_unchecked(g.idx(), false);
                 }
                 let better = match arr.get_unchecked(*i as usize) {
-                    Some(v) => self.select_value(g.idx(), |r, grp| r.select_one(grp, v)),
+                    Some(v) => self.select_value(g.idx(), seq_id, |r, grp| r.select_one(grp, v)),
                     None if self.null_keys == NullKeys::Skip => false,
-                    None => self.select_null(g.idx()),
+                    None => self.select_null(g.idx(), seq_id),
                 };
                 // The payload must evict the same groups.
                 if better || evict {
@@ -935,7 +1052,7 @@ where
                 &[payload_values],
                 &self.tmp_subset,
                 EvictIdx::cast_slice(&self.tmp_group_idxs),
-                0, // seq_id is unused
+                0, // The payload keeps its last update.
             )?;
         }
         Ok(())
@@ -959,11 +1076,12 @@ where
                 if !other.mask.get_unchecked(*i as usize) {
                     continue;
                 }
+                let seq_id = *other.seqs.get_unchecked(*i as usize);
                 let better = if other.null_picks.get_unchecked(*i as usize) {
-                    self.select_null(*g as usize)
+                    self.select_null(*g as usize, seq_id)
                 } else {
                     let v = other.values.get_unchecked(*i as usize);
-                    self.select_value(*g as usize, |r, grp| r.select_combine(grp, v))
+                    self.select_value(*g as usize, seq_id, |r, grp| r.select_combine(grp, v))
                 };
                 if better {
                     self.tmp_subset.push(*i);
@@ -989,12 +1107,15 @@ where
             values: core::mem::take(&mut self.evicted_values),
             mask: core::mem::take(&mut self.evicted_mask).into_mut(),
             null_picks: core::mem::take(&mut self.evicted_null_picks).into_mut(),
+            seqs: core::mem::take(&mut self.evicted_seqs),
             evicted_values: Vec::new(),
             evicted_mask: BitmapBuilder::new(),
             evicted_null_picks: BitmapBuilder::new(),
+            evicted_seqs: Vec::new(),
             in_dtype: self.in_dtype.clone(),
             reducer: self.reducer.clone(),
             null_keys: self.null_keys,
+            picks_last: self.picks_last,
             payload: self.payload.take_evictions(),
             tmp_group_idxs: Vec::new(),
             tmp_subset: Vec::new(),
@@ -1005,6 +1126,7 @@ where
         let mask = core::mem::take(&mut self.mask);
         drop(core::mem::take(&mut self.values));
         drop(core::mem::take(&mut self.null_picks));
+        drop(core::mem::take(&mut self.seqs));
         drop(core::mem::take(&mut self.tmp_group_idxs));
         drop(core::mem::take(&mut self.tmp_subset));
 

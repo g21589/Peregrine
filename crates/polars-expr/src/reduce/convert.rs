@@ -79,7 +79,10 @@ pub fn into_reduction(
                 input,
                 null_on_empty,
             } => (new_sum_reduction(get_dt(*input)?, *null_on_empty)?, *input),
-            IRAggExpr::Mean(input) => (new_mean_reduction(get_dt(*input)?)?, *input),
+            IRAggExpr::Mean(input) => {
+                let dtype = get_dt(*input)?;
+                (new_mean_reduction(dtype, is_aggregation_context)?, *input)
+            },
             IRAggExpr::Min {
                 propagate_nans,
                 propagate_nulls,
@@ -99,7 +102,7 @@ pub fn into_reduction(
                     let by = row_encode_key(input, dtype.clone(), expr_arena);
                     let (by_dtype, order) = (DataType::BinaryOffset, MinMaxByOrder::SkipNulls);
                     let gr = if is_max {
-                        new_max_by_reduction(dtype, by_dtype, order)?
+                        new_max_by_reduction(dtype, by_dtype, order, is_aggregation_context)?
                     } else {
                         new_min_by_reduction(dtype, by_dtype, order)?
                     };
@@ -326,12 +329,16 @@ pub fn into_reduction(
             }
             #[cfg(feature = "dtype-extension")]
             if by_dtype.is_extension() {
-                let storage =
-                    new_max_by_reduction(input_dtype.to_storage(), by_dtype.to_storage(), order)?;
+                let storage = new_max_by_reduction(
+                    input_dtype.to_storage(),
+                    by_dtype.to_storage(),
+                    order,
+                    is_aggregation_context,
+                )?;
                 let gr = new_storage_reduction(storage, input_dtype);
                 return Ok((gr, vec![input, by]));
             }
-            let gr = new_max_by_reduction(input_dtype, by_dtype, order)?;
+            let gr = new_max_by_reduction(input_dtype, by_dtype, order, is_aggregation_context)?;
             return Ok((gr, vec![input, by]));
         },
 

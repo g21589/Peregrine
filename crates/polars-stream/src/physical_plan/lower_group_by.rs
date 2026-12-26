@@ -26,6 +26,8 @@ use recursive::recursive;
 use slotmap::DenseSlotMap;
 
 use super::{ExprCache, PhysNode, PhysNodeKey, PhysNodeKind, PhysStream, StreamingLowerIRContext};
+use crate::nodes::group_by_choice::{PARTITIONED, STREAMING};
+use crate::nodes::partitioned_group_by::set_sorted_flags;
 use crate::physical_plan::lower_expr::{
     build_hstack_stream, build_select_stream, build_sort_stream, compute_output_schema,
     is_elementwise_rec_cached, is_input_independent,
@@ -75,6 +77,7 @@ fn build_group_by_fallback(
     format_str: Option<String>,
 ) -> PolarsResult<PhysStream> {
     let input_schema = input.output_schema(phys_sm).clone();
+    let in_memory = options.in_memory.clone();
     let lmdf = Arc::new(LateMaterializedDataFrame::default());
     let mut lp_arena = Arena::default();
     let input_lp_node = lp_arena.add(lmdf.clone().as_ir_node(input_schema));
@@ -98,7 +101,10 @@ fn build_group_by_fallback(
         output_schema,
         PhysNodeKind::InMemoryMap {
             input,
-            map: Arc::new(move |df| {
+            map: Arc::new(move |mut df| {
+                if let Some(in_memory) = &in_memory {
+                    set_sorted_flags(&mut df, &in_memory.sorted);
+                }
                 lmdf.set_materialized_dataframe(df);
                 let mut state = ExecutionState::new();
                 executor.lock().execute(&mut state)
@@ -131,6 +137,148 @@ fn is_group_local(ae: &AExpr) -> bool {
     }
 }
 
+/// Whether groups can be aggregated one part after the other by the in-memory engine.
+fn can_aggregate_partitions(
+    input_schema: &Schema,
+    keys: &[ExprIR],
+    aggs: &[ExprIR],
+    options: &GroupbyOptionsIR,
+    expr_arena: &Arena<AExpr>,
+    expr_cache: &mut ExprCache,
+) -> bool {
+    #[cfg(feature = "dynamic_group_by")]
+    if options.dynamic.is_some() || options.rolling.is_some() {
+        return false;
+    }
+    let exprs = || keys.iter().chain(aggs);
+    !(keys.is_empty()
+        || input_schema
+            .iter_values()
+            .any(|dtype| dtype.contains_objects())
+        || exprs().any(|e| has_aexpr(e.node(), expr_arena, |ae| !is_group_local(ae)))
+        || exprs().all(|e| is_input_independent(e.node(), expr_arena, expr_cache))
+        || (keys.iter()).any(|e| !is_elementwise_rec_cached(e.node(), expr_arena, expr_cache)))
+}
+
+/// Lets the engine choose between a streaming and a partitioned group-by once it has seen some
+/// rows, see [`crate::nodes::group_by_choice`].
+#[allow(clippy::too_many_arguments)]
+fn try_build_group_by_choice(
+    mut input: PhysStream,
+    keys: &[ExprIR],
+    aggs: &[ExprIR],
+    output_schema: &Arc<Schema>,
+    maintain_order: bool,
+    options: &Arc<GroupbyOptionsIR>,
+    expr_arena: &mut Arena<AExpr>,
+    phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
+    expr_cache: &mut ExprCache,
+    ctx: StreamingLowerIRContext<'_>,
+    key_ranges: &[KeyRange],
+    format_str: Option<String>,
+) -> PolarsResult<Option<PhysStream>> {
+    let max_rows = options.in_memory.as_ref().and_then(|m| m.max_rows);
+    let input_schema = input.output_schema(phys_sm).clone();
+    if !can_aggregate_partitions(&input_schema, keys, aggs, options, expr_arena, expr_cache) {
+        return Ok(None);
+    }
+
+    // The sample needs the keys as columns.
+    let mut key_exprs = Vec::new();
+    let mut key_names = Vec::with_capacity(keys.len());
+    let keys: Vec<ExprIR> = keys
+        .iter()
+        .map(|key| {
+            if let AExpr::Column(name) = expr_arena.get(key.node()) {
+                key_names.push(name.clone());
+                return key.clone();
+            }
+            let name = unique_column_name();
+            key_names.push(name.clone());
+            key_exprs.push(key.with_alias(name.clone()));
+            AExprBuilder::col(name, expr_arena).expr_ir(key.output_name().clone())
+        })
+        .collect();
+    if !key_exprs.is_empty() {
+        input = build_hstack_stream(input, &key_exprs, expr_arena, phys_sm, expr_cache, ctx)?;
+    }
+
+    let mut num_states = 0;
+    let mut is_order_sensitive = false;
+    for (_, ae) in aggs.iter().flat_map(|agg| expr_arena.iter(agg.node())) {
+        num_states += match ae {
+            AExpr::Agg(IRAggExpr::Mean(_)) => 2,
+            AExpr::Agg(IRAggExpr::Var(..) | IRAggExpr::Std(..)) => 3,
+            AExpr::Agg(_) | AExpr::Len => 1,
+            AExpr::Function { options, .. } if !options.is_elementwise() => 3,
+            _ => 0,
+        };
+        is_order_sensitive |= matches!(
+            ae,
+            AExpr::Agg(
+                IRAggExpr::First(_)
+                    | IRAggExpr::FirstNonNull(_)
+                    | IRAggExpr::Last(_)
+                    | IRAggExpr::LastNonNull(_)
+            ) | AExpr::Function {
+                function: IRFunctionExpr::MinBy { .. } | IRFunctionExpr::MaxBy { .. },
+                ..
+            }
+        );
+    }
+
+    let schema = input.output_schema(phys_sm).clone();
+    let choice = phys_sm.insert(PhysNode::new_multi_output(
+        [schema.clone(), schema].into_iter().collect(),
+        PhysNodeKind::GroupByChoice {
+            input,
+            keys: key_names,
+            num_states,
+            is_order_sensitive,
+            max_rows,
+        },
+    ));
+    let Some(streaming) = try_build_streaming_group_by_with_key_ranges(
+        PhysStream::new(choice, STREAMING),
+        &keys,
+        aggs,
+        maintain_order,
+        options.clone(),
+        None,
+        GroupByLowerKind::Groups,
+        expr_arena,
+        phys_sm,
+        expr_cache,
+        ctx,
+        key_ranges,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(partitioned) = try_build_partitioned_group_by(
+        PhysStream::new(choice, PARTITIONED),
+        &keys,
+        aggs,
+        output_schema,
+        maintain_order,
+        options,
+        expr_arena,
+        phys_sm,
+        expr_cache,
+        ctx,
+        format_str,
+    )?
+    else {
+        return Ok(None);
+    };
+    // One of them has no rows.
+    let inputs = vec![streaming, partitioned];
+    Ok(Some(PhysStream::first(phys_sm.insert(PhysNode::new(
+        output_schema.clone(),
+        PhysNodeKind::OrderedUnion { inputs },
+    )))))
+}
+
 /// Aggregates with the in-memory engine as [`build_group_by_fallback`] does, but not all groups at
 /// once.
 #[allow(clippy::too_many_arguments)]
@@ -147,20 +295,8 @@ fn try_build_partitioned_group_by(
     ctx: StreamingLowerIRContext<'_>,
     format_str: Option<String>,
 ) -> PolarsResult<Option<PhysStream>> {
-    #[cfg(feature = "dynamic_group_by")]
-    if options.dynamic.is_some() || options.rolling.is_some() {
-        return Ok(None);
-    }
     let input_schema = input.output_schema(phys_sm);
-    let exprs = || keys.iter().chain(aggs);
-    if keys.is_empty()
-        || input_schema
-            .iter_values()
-            .any(|dtype| dtype.contains_objects())
-        || exprs().any(|e| has_aexpr(e.node(), expr_arena, |ae| !is_group_local(ae)))
-        || exprs().all(|e| is_input_independent(e.node(), expr_arena, expr_cache))
-        || (keys.iter()).any(|e| !is_elementwise_rec_cached(e.node(), expr_arena, expr_cache))
-    {
+    if !can_aggregate_partitions(input_schema, keys, aggs, options, expr_arena, expr_cache) {
         return Ok(None);
     }
 
@@ -209,6 +345,7 @@ fn try_build_partitioned_group_by(
             input,
             keys: key_names,
             aggs,
+            in_memory: options.in_memory.clone(),
             format_str,
         },
     )));
@@ -1785,6 +1922,23 @@ pub fn build_group_by_stream_with_key_ranges(
     are_keys_sorted: bool,
     key_ranges: &[KeyRange],
 ) -> PolarsResult<PhysStream> {
+    let format_str = |expr_arena: &Arena<AExpr>| {
+        ctx.prepare_visualization.then(|| {
+            let mut buffer = String::new();
+            write_group_by(
+                &mut buffer,
+                0,
+                expr_arena,
+                keys,
+                aggs,
+                apply.as_ref(),
+                maintain_order,
+            )
+            .unwrap();
+            buffer
+        })
+    };
+
     'build_streaming_group_by: {
         // Fallback to in-mem for objects. Otherwise we get an error in CI:
         //   FAILED tests/unit/dataframe/test_df.py::test_hashing_on_python_objects
@@ -1838,6 +1992,31 @@ pub fn build_group_by_stream_with_key_ranges(
             return Ok(input);
         }
 
+        if let Some(in_memory) = &options.in_memory {
+            if in_memory.is_required {
+                break 'build_streaming_group_by;
+            }
+            if apply.is_none()
+                && !are_keys_sorted
+                && let Some(stream) = try_build_group_by_choice(
+                    input,
+                    keys,
+                    aggs,
+                    &output_schema,
+                    maintain_order,
+                    &options,
+                    expr_arena,
+                    phys_sm,
+                    expr_cache,
+                    ctx,
+                    key_ranges,
+                    format_str(expr_arena),
+                )?
+            {
+                return Ok(stream);
+            }
+        }
+
         return if (are_keys_sorted
             || std::env::var("POLARS_FORCE_SORTED_GROUP_BY").is_ok_and(|v| v == "1"))
             && let Some(stream) = try_build_sorted_group_by(
@@ -1875,20 +2054,7 @@ pub fn build_group_by_stream_with_key_ranges(
         };
     }
 
-    let format_str = ctx.prepare_visualization.then(|| {
-        let mut buffer = String::new();
-        write_group_by(
-            &mut buffer,
-            0,
-            expr_arena,
-            keys,
-            aggs,
-            apply.as_ref(),
-            maintain_order,
-        )
-        .unwrap();
-        buffer
-    });
+    let format_str = format_str(expr_arena);
     if apply.is_none()
         && let Some(stream) = try_build_partitioned_group_by(
             input,

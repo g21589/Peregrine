@@ -17,12 +17,14 @@ use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::{Column, PlRandomState};
 use polars_core::runtime::RAYON;
 use polars_core::schema::SchemaRef;
+use polars_core::series::IsSorted;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_error::PolarsResult;
 use polars_expr::hash_keys::KeyEncoder;
 use polars_expr::prelude::{ExecutionState, PhysicalExpr};
 use polars_mem_engine::group_by_helper;
 use polars_ooc::{CompressedFrame, memory_manager};
+use polars_plan::plans::options::InMemoryAggregation;
 use polars_utils::hashing::HashPartitioner;
 use polars_utils::pl_str::PlSmallStr;
 use rayon::prelude::*;
@@ -48,6 +50,7 @@ struct Params {
     /// The names of the keys in the input and in the output.
     keys: Vec<(PlSmallStr, PlSmallStr)>,
     aggs: Vec<Arc<dyn PhysicalExpr>>,
+    in_memory: Option<InMemoryAggregation>,
     input_schema: SchemaRef,
     output_schema: SchemaRef,
     key_encoder: KeyEncoder,
@@ -210,6 +213,20 @@ struct Partitions {
     next: AtomicU64,
 }
 
+/// Flags these columns as sorted, or as descending if set. Clears the flags of all others.
+pub fn set_sorted_flags(df: &mut DataFrame, sorted: &[(PlSmallStr, bool)]) {
+    // SAFETY: the columns keep their names and lengths.
+    for column in unsafe { df.columns_mut_retain_schema() } {
+        column.set_sorted_flag(
+            match sorted.iter().find(|(name, _)| name == column.name()) {
+                Some((_, true)) => IsSorted::Descending,
+                Some((_, false)) => IsSorted::Ascending,
+                None => IsSorted::Not,
+            },
+        );
+    }
+}
+
 enum State {
     Sink(Sink),
     Partitions(Partitions),
@@ -227,6 +244,7 @@ impl PartitionedGroupByNode {
     pub fn new(
         keys: Vec<(PlSmallStr, PlSmallStr)>,
         aggs: Vec<Arc<dyn PhysicalExpr>>,
+        in_memory: Option<InMemoryAggregation>,
         input_schema: SchemaRef,
         output_schema: SchemaRef,
         num_pipelines: usize,
@@ -244,6 +262,7 @@ impl PartitionedGroupByNode {
             params: Params {
                 keys,
                 aggs,
+                in_memory,
                 input_schema,
                 output_schema,
                 key_encoder: KeyEncoder::new(Arc::new(key_schema), true, &[]),
@@ -257,7 +276,10 @@ impl PartitionedGroupByNode {
 }
 
 impl Params {
-    fn aggregate(&self, df: DataFrame, state: &ExecutionState) -> PolarsResult<DataFrame> {
+    fn aggregate(&self, mut df: DataFrame, state: &ExecutionState) -> PolarsResult<DataFrame> {
+        if let Some(in_memory) = &self.in_memory {
+            set_sorted_flags(&mut df, &in_memory.sorted);
+        }
         let keys: Vec<Column> = self
             .keys
             .iter()
@@ -302,6 +324,12 @@ impl Params {
             }));
         }
 
+        if whole.is_empty() && (self.in_memory.as_ref()).is_some_and(|m| !m.is_required) {
+            // Another node has the rows, see `group_by_choice`.
+            let empty = DataFrame::empty_with_schema(&self.output_schema);
+            let source = InMemorySourceNode::new(Arc::new(empty), MorselSeq::default());
+            return Ok(State::Source(source));
+        }
         let df = if whole.is_empty() {
             DataFrame::empty_with_schema(&self.input_schema)
         } else {

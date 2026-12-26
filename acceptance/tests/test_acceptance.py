@@ -9,8 +9,11 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from acceptance import bench, upstream
+from acceptance import bench, group_by, upstream
 from acceptance.digest import digest
+from acceptance.exact_statistics import statistics
+from acceptance.group_by_cases import STATISTICS, cases, make_data
+from acceptance.group_by_worker import plain
 from acceptance.queries import QUERIES
 from acceptance.tpch import TPCH_QUERIES
 
@@ -182,3 +185,86 @@ def test_regressions() -> None:
     baseline = {"a": "passed", "b": "passed", "c": "failed", "d": "skipped", "e": "passed"}
     candidate = {"a": "passed", "b": "failed", "c": "failed", "d": "failed"}
     assert upstream.regressions(baseline, candidate) == ["b", "e"]
+
+
+@pytest.fixture(scope="module")
+def exact() -> group_by.ExactStatistics:
+    return group_by.ExactStatistics()
+
+
+def aggregate(name: str, column: str, change: str = "") -> list:
+    df, _ = make_data(pl)
+    aggregation = eval(STATISTICS[name].replace("C", f"pl.col('{column}')") + change)
+    return [
+        plain(pl, df.group_by(key).agg(aggregation.alias("x")).sort(key).drop_nulls(key))
+        for key in ("k", "u")
+    ]
+
+
+@pytest.mark.parametrize("column", ["i64", "dense", "special", "bool"])
+@pytest.mark.parametrize("name", STATISTICS)
+def test_statistics_of_groups_are_exact(
+    exact: group_by.ExactStatistics, name: str, column: str
+) -> None:
+    case = f"{STATISTICS[name]} [{column}]"
+    checked, wrong = exact.wrong(case, aggregate(name, column))
+    assert not wrong
+    assert checked or column in ("special", "bool")
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "var_1", "median", "skew", "corr", "entropy"])
+def test_wrong_statistics_are_caught(exact: group_by.ExactStatistics, name: str) -> None:
+    case = f"{STATISTICS[name]} [dense]"
+    checked, wrong = exact.wrong(case, aggregate(name, "dense", " * (1 + 1e-7)"))
+    assert len(wrong) > checked / 2
+
+
+def test_exact_statistics() -> None:
+    output = statistics([1.0, 2.0, None, 4.0], [1, 1, 5, 2])
+    expected = {"sum": 7.0, "count": 3, "null_count": 1, "median": 2.0, "arg_max": 3}
+    expected |= {"var_1": 7 / 3, "var_0": 14 / 9, "std_1": (7 / 3) ** 0.5, "weighted_mean": 2.75}
+    expected |= {"quantile_0.25_linear": 1.5, "quantile_0.75_higher": 4.0}
+    assert {name: float(output[name].value) for name in expected} == pytest.approx(expected)
+    assert output["mode"].matches([None, 4.0, 2.0, 1.0])
+    assert not output["mode"].matches([4.0, 2.0, 1.0])
+    assert statistics([None], [1])["mean"].value is None
+
+
+ROWS = pl.DataFrame({"k": [1, 2], "x": [0.5, float("nan")], "t": ["a", None]})
+
+
+@pytest.mark.parametrize(
+    ("changed", "kind"),
+    [
+        (ROWS, "identical"),
+        (ROWS.with_columns(pl.col("x") * (1 + 1e-15)), "rounding"),
+        (ROWS.with_columns(pl.col("x") * (1 + 1e-7)), "value"),
+        (ROWS.with_columns(pl.col("x").fill_nan(None)), "value"),
+        (ROWS.with_columns(pl.col("t").fill_null("")), "value"),
+        (ROWS.with_columns(pl.col("k").cast(pl.Int32)), "schema"),
+        (ROWS.head(1), "shape"),
+        (ROWS.reverse(), "value"),
+        (("error", "ComputeError", "text"), "error"),
+    ],
+)
+def test_group_by_results_are_compared(changed: object, kind: str) -> None:
+    actual = changed if isinstance(changed, tuple) else plain(pl, changed)
+    assert group_by.compare(actual, plain(pl, ROWS)).kind == kind
+
+
+def test_group_by_cases_of_polars(exact: group_by.ExactStatistics) -> None:
+    """The cases say what they are meant to say: few of them may raise an error."""
+    assert len(cases()) > 5000
+    # Sums of numbers that nearly cancel each other cannot be compared.
+    assert all("sum" in name for name in set(exact.cases) - set(cases()))
+    df, other = make_data(pl)
+    names = {"pl": pl, "cs": pl.selectors, "other": other, "df": df}
+    names["by_key"] = lambda df: df
+    failed = 0
+    selected = list(cases().values())[::25]
+    for code in selected:
+        try:
+            eval(code, names)
+        except pl.exceptions.PolarsError:
+            failed += 1
+    assert failed < len(selected) / 5

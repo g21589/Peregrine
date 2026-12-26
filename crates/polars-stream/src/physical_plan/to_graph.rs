@@ -20,7 +20,7 @@ use polars_plan::dsl::{
 };
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::options::JoinOptionsIR;
-use polars_plan::plans::{AExpr, ArenaExprIter, IR, IRAggExpr};
+use polars_plan::plans::{AExpr, ArenaExprIter, IR, IRAggExpr, IRFunctionExpr};
 use polars_plan::prelude::FunctionFlags;
 use polars_plan::utils::aexpr_to_leaf_names_iter;
 use polars_utils::arena::{Arena, Node};
@@ -615,10 +615,32 @@ fn to_graph_rec<'a>(
             )
         },
 
+        GroupByChoice {
+            input,
+            keys,
+            num_states,
+            is_order_sensitive,
+            max_rows,
+        } => {
+            let params = nodes::group_by_choice::Params {
+                keys: keys.clone(),
+                input_schema: input.output_schema(ctx.phys_sm).clone(),
+                num_states: *num_states,
+                is_order_sensitive: *is_order_sensitive,
+                max_rows: *max_rows,
+            };
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::group_by_choice::GroupByChoiceNode::new(params),
+                [(input_key, input.port)],
+            )
+        },
+
         PartitionedGroupBy {
             input,
             keys,
             aggs,
+            in_memory,
             format_str: _,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
@@ -635,6 +657,7 @@ fn to_graph_rec<'a>(
                 nodes::partitioned_group_by::PartitionedGroupByNode::new(
                     keys,
                     phys_aggs,
+                    in_memory.clone(),
                     input_schema,
                     output_schema,
                     ctx.num_pipelines,
@@ -1317,7 +1340,11 @@ fn to_graph_rec<'a>(
                                 | IRAggExpr::FirstNonNull(_)
                                 | IRAggExpr::Last(_)
                                 | IRAggExpr::LastNonNull(_)
-                        )
+                        ) | AExpr::Function {
+                            // These pick the first of several rows that have the same key.
+                            function: IRFunctionExpr::MinBy { .. } | IRFunctionExpr::MaxBy { .. },
+                            ..
+                        }
                     );
                     let (reduction, input_nodes) =
                         into_reduction(agg.node(), ctx.expr_arena, &augmented_schema, true)?;

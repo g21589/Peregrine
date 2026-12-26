@@ -14,6 +14,7 @@ pub mod forward_fill;
 pub mod gather;
 pub mod gather_every;
 pub mod group_by;
+pub mod group_by_choice;
 pub mod in_memory_map;
 pub mod in_memory_sink;
 pub mod in_memory_source;

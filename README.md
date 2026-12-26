@@ -60,7 +60,9 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   that are needed next. Joins compress what they hold once a query uses more than 500 MB, and
   group-bys and window functions already from 300 MB on.
 - Aggregations that need all values of a group, such as a median, split the rows into parts by
-  key, hold the parts compressed, and aggregate a few of them at a time.
+  key, hold the parts compressed, and aggregate a few of them at a time. All other aggregations do
+  so too if there are so many groups that their intermediate results would take more memory than
+  the rows. Peregrine estimates the number of groups from the first rows.
 - Window functions that give one value per group, such as `mean().over()`, aggregate the rows
   as they arrive and keep only the columns of the result, and with many groups those of the keys.
   Others, such as `cum_sum().over()`, drop the columns they read once these are divided by group.
@@ -81,6 +83,7 @@ is about to do that. Files on Windows network drives are read at once for the sa
 | `PEREGRINE_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. Files that take 4 MB or more are no longer read at once when a program has read this much from such files. |
 | `PEREGRINE_COMPRESS_MIN_MB` | Keep results that take less memory than this as they are. Default 16. |
 | `POLARS_PARTITIONED_GROUP_BY_MIN_BYTES` | Aggregations that need all values of a group split their rows into parts from this size on. Default 32 MB. |
+| `POLARS_GROUP_BY_SAMPLE_ROWS` | Estimate the number of groups from this many rows. Default 131072; 0 splits rows into parts only for aggregations that need all values of a group. |
 | `POLARS_OOC_MEMORY_BUDGET_MB` | Compress intermediate data when the process uses more memory than this. If not set, when a query uses 500 MB on top of what was in use before it, or 300 MB if it only groups rows. |
 
 ## Using it
@@ -107,6 +110,9 @@ give the same results with Peregrine as with Polars.
   into memory. Damaged data in a Parquet file is noticed by the first operation that reads it.
 - Sums, means and variances of floats can differ in the last digits, as they do between
   Polars' own engines and numbers of threads, because the order of the additions differs.
+  Everything else that can follow a `group_by` gives the same result, also which of several rows
+  with the same value `min_by`, `arg_max` or `sort_by(...).last()` pick.
+  `python -m acceptance group-by` [checks this](acceptance/README.md#running).
 - Where Polars leaves the row order open, it can differ if a DataFrame was not read into
   memory. This affects rows with equal keys in `top_k` and `bottom_k`, and joins on two
   columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on

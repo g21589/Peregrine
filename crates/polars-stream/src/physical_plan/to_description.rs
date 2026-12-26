@@ -493,7 +493,7 @@ pub fn phys_props(
                 inputs.iter().map(|s| s.node).collect(),
             )
         },
-        PhysNodeKind::Multiplexer { input, .. } => {
+        PhysNodeKind::Multiplexer { input, .. } | PhysNodeKind::GroupByChoice { input, .. } => {
             (PhysicalPropsDescription::Multiplexer, vec![input.node])
         },
         PhysNodeKind::MultiScan {
