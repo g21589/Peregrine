@@ -13,6 +13,8 @@ from typing import overload
 
 _PREFIX = "POLARS_"
 _OWN_PREFIX = "PEREGRINE_"
+# Hides the variable of Polars. Windows does not keep variables with an empty value.
+_DEFAULT = "default"
 
 
 def _own_name(name: str) -> str:
@@ -30,10 +32,9 @@ def get_option(name: str, default: str | int) -> str | int: ...
 def get_option(name: str, default: str | int | None = None) -> str | int | None:
     """Get the value of a variable by its Polars name, preferring the own one."""
     own = os.environ.get(_own_name(name))
-    if own is not None:
-        # An empty string hides the variable of Polars, see `unset_option`.
-        return own or default
-    return os.environ.get(name, default)
+    if own is None:
+        return os.environ.get(name, default)
+    return default if own == _DEFAULT else own
 
 
 def set_option(name: str, value: str) -> None:
@@ -49,6 +50,6 @@ def set_option(name: str, value: str) -> None:
 def unset_option(name: str) -> None:
     """Return an option to its default, even if the variable of Polars is set."""
     if name in os.environ:
-        os.environ[_own_name(name)] = ""
+        os.environ[_own_name(name)] = _DEFAULT
     else:
         os.environ.pop(_own_name(name), None)
