@@ -1,4 +1,4 @@
-<img src="https://raw.githubusercontent.com/g21589/Peregrine/main/docs/logo/icon.png" width="128" height="128" alt="Icon: the head of a peregrine falcon. The bars on its breast are filled to a fifth.">
+<img src="https://raw.githubusercontent.com/g21589/Peregrine/main/docs/logo/icon.png" width="128" height="128" alt="Icon: a falcon made of the columns of a table, in a toothed ring.">
 
 # Peregrine
 
