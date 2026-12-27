@@ -592,6 +592,10 @@ impl LazyFrame {
                 hive_join,
             },
         )?;
+        #[cfg(feature = "streaming")]
+        if is_deferred {
+            deferred::mark_unstable_windows(lp_top, ir_arena, expr_arena);
+        }
 
         Ok(lp_top)
     }

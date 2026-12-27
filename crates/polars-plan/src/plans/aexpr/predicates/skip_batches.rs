@@ -223,6 +223,20 @@ fn can_use_min_max_stats(
     }
 }
 
+/// Whether an enum column can be compared with this value by `<` and `>`, which raise an error for
+/// strings that are not one of its categories. Returns `None` if that is not known.
+#[cfg(feature = "dtype-categorical")]
+fn is_ordered_in_enum(lv: Option<&LiteralValue>, dtype: &DataType) -> Option<bool> {
+    let DataType::Enum(_, mapping) = dtype else {
+        return Some(true);
+    };
+    match lv?.to_any_value()? {
+        AnyValue::String(s) => Some(mapping.get_cat(s).is_some()),
+        AnyValue::StringOwned(s) => Some(mapping.get_cat(&s).is_some()),
+        _ => Some(true),
+    }
+}
+
 /// Whether a runtime key range may skip batches of a column with this dtype.
 ///
 /// The range is compared against the batch's min/max with polars' ordering, so the
@@ -411,6 +425,12 @@ fn aexpr_to_skip_batch_predicate_rec(
 
                         if !can_use_min_max_stats(dtype, Some(op), lv.as_deref()) {
                             return None;
+                        }
+
+                        #[cfg(feature = "dtype-categorical")]
+                        if !is_ordered_in_enum(lv.as_deref(), dtype)? {
+                            // No row is equal to a value that is not a category.
+                            return Some(lv!(true).node());
                         }
 
                         let op = *op;

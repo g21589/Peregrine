@@ -330,6 +330,10 @@ impl IRFunctionExpr {
             }),
             #[cfg(feature = "interpolate")]
             Interpolate(method) => match method {
+                // Booleans are returned as they are.
+                InterpolationMethod::Linear if mapper.args()[0].dtype().is_bool() => {
+                    mapper.with_same_dtype()
+                },
                 InterpolationMethod::Linear => mapper.map_numeric_to_float_dtype(false),
                 InterpolationMethod::Nearest => mapper.with_same_dtype(),
             },

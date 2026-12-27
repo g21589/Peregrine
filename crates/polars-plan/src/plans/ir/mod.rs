@@ -151,6 +151,9 @@ pub enum IR {
     /// - `ordered_eval`: the rows of a partition are evaluated in input order (ties in the
     ///   `order_by` column in input order, unless its `maintain_order` is false). If false, any
     ///   order within a partition is valid.
+    /// - If `ordered_eval` is true but the `maintain_order` of `order_by` is false, ties are in the
+    ///   order in which the in-memory engine returns them. It sorts each partition, which is in
+    ///   input order, with `sort_unstable_by`.
     /// - Only whole rows are moved, so the columns of an output row always belong together.
     Window {
         input: Node,

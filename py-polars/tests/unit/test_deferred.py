@@ -623,6 +623,8 @@ def test_parts(
         lambda part: part.slice(1, 2),
         lambda part: part.rechunk().n_chunks("all"),
         lambda part: part.with_columns(x=pl.col("a").cum_sum()),
+        lambda part: part.is_unique(),
+        lambda part: part.select(pl.col("a") % 2).is_duplicated(),
         lambda part: part.rows(),
         lambda part: part.columns,
         lambda part: (part.estimated_size() > 0) == (part.height > 0),
@@ -3207,3 +3209,230 @@ def test_group_by_of_many_rows(tmp_path: Path, n_groups: int) -> None:
         for frame in (deferred, df)
     )
     assert_frame_equal(actual, expected, rel_tol=1e-9, abs_tol=1e-9)
+
+
+@pytest.fixture
+def ties() -> pl.DataFrame:
+    n = 4000
+    rng = np.random.default_rng(11)
+    few = pl.Series(rng.integers(0, 5, n))
+    names = pl.Enum(["low", "middle", "high"])
+    return pl.select(
+        row=pl.int_range(n),
+        k=pl.Series(rng.integers(0, 40, n)),
+        few=few,
+        other=pl.Series(rng.integers(0, 3, n)),
+        value=pl.Series(rng.integers(0, 10**6, n)),
+        flag=few > 2,
+        null=pl.when(few != 1).then(few > 2),
+        date=few.cast(pl.Date),
+        time=few.cast(pl.Datetime("ms", "Asia/Taipei")),
+        price=few.cast(pl.Decimal(10, 2)),
+        text=few.cast(pl.String),
+        level=pl.Series(np.resize(names.categories.to_numpy(), n)[few], dtype=names),
+        ordered=pl.Series(np.sort(rng.integers(0, 900, n))),
+    )
+
+
+def store(df: pl.DataFrame) -> pl.DataFrame:
+    """Use a result twice, so that it is computed once and kept."""
+    _ = df.height, df["row"].sum(), df["row"].max()
+    return df
+
+
+# Combinations of operations with other results in 0.0.3.
+SAME_AS_IN_MEMORY: dict[str, Callable[[pl.DataFrame], Any]] = {
+    # A second sort by something that depends on the order of the rows.
+    **{
+        f"sort {name}": lambda df, by=by: df.sort("k", maintain_order=True).sort(
+            by, maintain_order=True
+        )
+        for name, by in {
+            "cum_sum": pl.col("few").cum_sum(),
+            "shift": pl.col("few").shift(1),
+            "diff": pl.col("few").diff() * 2,
+            "over": pl.col("few").cum_count().over("other"),
+            "index": pl.int_range(pl.len()) % 7,
+            "elementwise": pl.col("few") % 2,
+        }.items()
+    },
+    # Values that were computed before, in several parts.
+    "rle": lambda df: (
+        df.with_columns(x=pl.when(pl.col("few") > 1).then(pl.col("few") + 1))
+        .select(pl.col("x").rle())
+        .unnest("x")
+    ),
+    "rle text": lambda df: df.sort("text").select(pl.col("text").rle()),
+    "rle_id": lambda df: df.with_columns(pl.col("text", "price", "level").rle_id()),
+    "peak_max": lambda df: df.select(cs.exclude("text", "flag", "null").peak_max()),
+    "peak_min": lambda df: df.select(cs.exclude("text", "flag", "null").peak_min()),
+    # Filters by an unknown category.
+    **{
+        f"enum {name}": lambda df, predicate=predicate: (
+            df.lazy().filter(predicate(pl.col("level"))).collect()
+        )
+        for name, predicate in {
+            "==": lambda level: level == "none",
+            "!=": lambda level: level != "none",
+            "reversed": lambda level: pl.lit("none") == level,
+            "eq_missing": lambda level: level.eq_missing("none"),
+            "is_in": lambda level: level.is_in(["none", "low"]),
+            "known": lambda level: level == "high",
+        }.items()
+    },
+    # Only the text of the error depends on where it is found.
+    "enum >": lambda df: outcome(
+        lambda: df.lazy().filter(pl.col("level") > "none").collect()
+    )[0],
+    # Types.
+    "cum_prod": lambda df: df.with_columns(
+        float=pl.lit(1.5).cum_prod(),
+        int=pl.lit(2).cum_prod(),
+        small=pl.lit(2, dtype=pl.Int8).cum_prod(),
+        sum=pl.lit(1.5).cum_sum(),
+    ),
+    **{
+        f"shift {n} {fill!r}": lambda df, n=n, fill=fill: [
+            outcome(lambda: df.select(pl.col(name).shift(n, fill_value=fill)))  # noqa: B023
+            for name in df.columns
+        ]
+        for n in [3, -3, 5000, -5000]
+        for fill in [0, 1.5, "low", True, None, date(2024, 1, 1)]
+    },
+    "interpolate": lambda df: df.select(
+        pl.col("flag", "null", "few", "date", "price").interpolate(),
+        nearest=pl.col("few").interpolate("nearest"),
+    ),
+    # A single row next to several values.
+    **{
+        f"one row {name}": lambda df, column=column, n=n: [
+            outcome(lambda: operation(df.filter(pl.col("row") < n)))  # noqa: B023
+            for operation in [
+                lambda df: df.select(column, "k"),
+                lambda df: df.with_columns(column),
+                lambda df: df.filter(column.cast(pl.Boolean)),
+                lambda df: df.sort(column),
+                lambda df: df.lazy().select(column, "k").head(1).collect(),
+            ]
+        ]
+        for name, column, n in [
+            ("series", pl.lit(pl.Series("s", [1, 2, 3])), 1),
+            ("series of the same length", pl.lit(pl.Series("s", [1, 2, 3])), 3),
+            ("range", pl.int_range(0, 3).alias("s"), 1),
+            ("no rows", pl.lit(pl.Series("s", [1, 2, 3])), 0),
+        ]
+    },
+    # Rows with equal keys in windows.
+    **{
+        f"over {name}": lambda df, order_by=order_by: df.select(
+            "row",
+            total=pl.col("row").cum_sum().over("k", order_by=order_by),
+            before=pl.col("row").shift(1).over("k", order_by=order_by),
+            first=pl.col("row").first().over("k", order_by=order_by),
+            last=pl.col("row").last().over("k", "other", order_by=order_by),
+        )
+        for name, order_by in {
+            "one": "few",
+            "text": "text",
+            "two": ["few", "other"],
+            "three": ["other", "text", "flag"],
+            "struct": pl.struct("few", "other"),
+            "list": pl.concat_list("few", "other"),
+        }.items()
+    },
+    "over descending": lambda df: df.select(
+        pl.col("row").cum_sum().over("k", order_by=["few", "null"], descending=True),
+    ),
+    "over partitions": lambda df: df.select(
+        x=pl.col("row").cum_sum().over("k", order_by=["few", "other"]),
+        y=pl.col("row").diff().over("few", order_by=["k", "other"]),
+        z=pl.col("row").reverse().over("few"),
+    ),
+    "sort struct": lambda df: df.sort(pl.struct("few", "other")),
+    "sort_by struct": lambda df: df.select(
+        pl.col("row").sort_by(pl.struct("few", "other"))
+    ),
+    # Constant columns.
+    **{
+        f"constant {name}": lambda df, constant=constant, prepare=prepare: [
+            store(df.with_columns(n=constant).pipe(prepare)).pipe(operation)
+            for operation in [
+                lambda df: df.select(pl.col("row").max_by("n")),
+                lambda df: df.select(pl.col("row").min_by("n")),
+                lambda df: df.select(pl.col("n").arg_max(), x=pl.col("n").arg_min()),
+                lambda df: df["n"].arg_max(),
+                lambda df: df.select(pl.col("row").sort_by("n").last()),
+                lambda df: df.group_by("few", maintain_order=True).agg(
+                    pl.col("row").max_by("n"),
+                    y=pl.col("row").min_by("n"),
+                    z=pl.col("n").arg_max(),
+                    u=pl.col("row").sort_by("n").last(),
+                ),
+                lambda df: df.filter(pl.col("n").is_null()).height,
+                lambda df: df.sort("n", "few", maintain_order=True),
+                lambda df: df.head(9).to_dict(as_series=False),
+            ]
+        ]
+        for name, constant, prepare in [
+            ("len", pl.len(), lambda df: df.sort("k", maintain_order=True)),
+            ("max", pl.col("few").max(), lambda df: df.filter(pl.col("few") > 1)),
+            ("text", pl.lit("x"), lambda df: df.sort("other", maintain_order=True)),
+            ("null", pl.lit(None), lambda df: df.sort("k", maintain_order=True)),
+            ("float", pl.lit(1.5) * 2, lambda df: df.reverse()),
+            ("function", pl.len(), lambda df: df.with_columns(pl.col("n").sqrt())),
+            ("filled", pl.lit(1), lambda df: df.with_columns(pl.col("n").fill_null(3))),
+            ("over", pl.len().over("few") * 0, lambda df: df.reverse()),
+            ("computed", pl.col("few") * 0, lambda df: df.sort("k", "row")),
+        ]
+    },
+    "top_k": lambda df: df.select(pl.col("value").top_k(3)),
+    "bottom_k": lambda df: df.select(pl.col("value").bottom_k(3)),
+    "top_k of sorted values": lambda df: [
+        df.sort("value").select(pl.col("value").top_k(3)),
+        df.sort("value", descending=True).select(pl.col("value").bottom_k(3)),
+        store(df.sort("value")).select(pl.col("value").top_k(3)),
+        df.sort("k").select(pl.col("value").top_k(3)),
+    ],
+    "nulls of joins": lambda df: store(
+        df.select("row", "few").join(
+            df.select(row=pl.col("row") + 5000, null="k"), on="row", how="left"
+        )
+    ).select(pl.col("row", "few").max_by("null"), x=pl.col("null").arg_max()),
+    "merge_sorted": lambda df: df.select("ordered", "row").merge_sorted(
+        df.select("ordered", -pl.col("row")), "ordered"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", SAME_AS_IN_MEMORY)
+@pytest.mark.parametrize(
+    "variables",
+    [
+        {},
+        {"PEREG_COMPRESS_MIN_MB": "0"},
+        {"PEREG_IDEAL_MORSEL_SIZE": "16"},
+    ],
+    ids=["plain", "compressed", "small parts"],
+)
+def test_same_as_in_memory(
+    tmp_path: Path,
+    ties: pl.DataFrame,
+    name: str,
+    variables: dict[str, str],
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    operation = SAME_AS_IN_MEMORY[name]
+    expected = outcome(lambda: operation(ties))
+    ties.write_parquet(tmp_path / "data.parquet", row_group_size=700)
+    plmonkeypatch.setattr(_deferred, "_is_large_operation", IS_LARGE_OPERATION)
+    plmonkeypatch.setattr(_deferred, "_is_large", IS_LARGE)
+    for variable, value in variables.items():
+        plmonkeypatch.setenv(variable, value)
+    df = pl.read_parquet(tmp_path / "data.parquet")
+    assert is_deferred(df)
+    actual = outcome(lambda: operation(df))
+    if isinstance(expected, list):
+        for value, expected_value in zip(actual, expected, strict=True):
+            assert_same(value, expected_value)
+    else:
+        assert_same(actual, expected)

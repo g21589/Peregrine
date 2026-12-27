@@ -141,6 +141,7 @@ mod temporal;
 mod trigonometry;
 
 pub use groups_dispatch::drop_items;
+pub use shift_and_fill::shift_and_fill;
 
 /// `input` and `expr_arena` let a function pick a variant based on its arguments, e.g. a
 /// constant argument that can be prepared once.

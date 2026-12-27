@@ -2011,6 +2011,16 @@ fn lower_exprs_with_ctx(
                 // Create 'by' column expressions.
                 let out_col_node = ctx.expr_arena.add(AExpr::Column(out_name.clone()));
                 let out_col_expr = ExprIR::new(out_col_node, OutputName::Alias(out_name));
+                // The in-memory engine returns a few values in the order of their size, the best
+                // first. The node returns them the other way round.
+                let output_order = match function {
+                    IRFunctionExpr::TopK { descending } => Some(
+                        SortMultipleOptions::default()
+                            .with_order_descending(!descending)
+                            .with_nulls_last(true),
+                    ),
+                    _ => None,
+                };
                 let (by_column, reverse) = match function {
                     IRFunctionExpr::TopK { descending } => {
                         (vec![out_col_expr.clone()], vec![descending])
@@ -2042,7 +2052,17 @@ fn lower_exprs_with_ctx(
                 };
                 let output_schema = data_stream.output_schema(ctx.phys_sm).clone();
                 let node_key = ctx.phys_sm.insert(PhysNode::new(output_schema, kind));
-                input_streams.insert(PhysStream::first(node_key));
+                let mut top_k_stream = PhysStream::first(node_key);
+                if let Some(sort_options) = output_order {
+                    top_k_stream = build_sort_stream_with_ctx(
+                        top_k_stream,
+                        vec![out_col_expr],
+                        None,
+                        sort_options,
+                        ctx,
+                    )?;
+                }
+                input_streams.insert(top_k_stream);
                 transformed_exprs.push(out_col_node);
             },
 

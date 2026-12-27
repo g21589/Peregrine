@@ -45,6 +45,8 @@ pub(super) mod dtypes {
             Float16 => Float16,
             Float32 => Float32,
             Float64 => Float64,
+            Unknown(UnknownKind::Int(v)) => cum_prod(&materialize_dyn_int(*v).dtype()),
+            Unknown(UnknownKind::Float) => Float64,
             _ => Int64,
         }
     }

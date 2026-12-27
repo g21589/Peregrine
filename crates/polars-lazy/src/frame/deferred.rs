@@ -7,6 +7,7 @@
 //! [`DerivedFrame`].
 
 use std::any::Any;
+use std::cell::RefCell;
 #[cfg(feature = "parquet")]
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
@@ -32,7 +33,7 @@ use polars_plan::utils::{aexpr_to_leaf_names_iter, expr_to_leaf_column_names_ite
 use polars_stream::adds_floats;
 use polars_stream::compressed_table::{
     CompressedFrame, CompressedScan, CompressedTable, CompressedTableBuilder, RowOrder,
-    release_unused_memory, select_rows,
+    constant_value, release_unused_memory, select_rows,
 };
 use polars_utils::arena::{Arena, Node};
 use polars_utils::regex_cache::compile_regex;
@@ -63,15 +64,65 @@ pub(super) fn is_deferred(flags: OptFlags) -> bool {
     flags.contains(deferred_opt_flags(true))
 }
 
-/// Tells the optimizer that sorts keep rows with equal keys in their order.
+/// Tells the optimizer that sorts keep rows with equal keys in their order, and that merged frames
+/// have equal keys of the left one first, as in the in-memory engine.
 pub(super) fn make_sorts_stable(top: Node, flags: OptFlags, ir: &mut Arena<IR>) {
-    if !flags.contains(OptFlags::CHECK_ORDER_OBSERVE) {
-        return;
-    }
+    let checks_order = flags.contains(OptFlags::CHECK_ORDER_OBSERVE);
     let nodes: Vec<Node> = ir.iter(top).map(|(node, _)| node).collect();
     for node in nodes {
-        if let IR::Sort { sort_options, .. } = ir.get_mut(node) {
-            sort_options.maintain_order = true;
+        match ir.get_mut(node) {
+            IR::Sort { sort_options, .. } if checks_order => sort_options.maintain_order = true,
+            #[cfg(feature = "merge_sorted")]
+            IR::MergeSorted { maintain_order, .. } => *maintain_order = true,
+            _ => {},
+        }
+    }
+}
+
+/// Tells the streaming engine for which windows the in-memory engine sorts each partition with an
+/// unstable sort: those that are ordered by several keys, or by one that it encodes.
+pub(super) fn mark_unstable_windows(top: Node, ir: &mut Arena<IR>, exprs: &mut Arena<AExpr>) {
+    let nodes: Vec<Node> = ir.iter(top).map(|(node, _)| node).collect();
+    for node in nodes {
+        let IR::Window {
+            input,
+            order_by: Some((names, _)),
+            ..
+        } = ir.get(node)
+        else {
+            continue;
+        };
+        let is_encoded = match names.as_slice() {
+            [name] => match ir.get(*input).schema(ir).get(name) {
+                #[cfg(feature = "dtype-struct")]
+                Some(DataType::Struct(_)) => true,
+                #[cfg(feature = "dtype-map")]
+                Some(DataType::Map(_, _)) => true,
+                Some(DataType::List(_)) => true,
+                _ => false,
+            },
+            _ => true,
+        };
+        if !is_encoded {
+            continue;
+        }
+        if let IR::Window {
+            order_by: Some((_, options)),
+            exprs: windows,
+            ..
+        } = ir.get_mut(node)
+        {
+            options.maintain_order = false;
+            // The windows have to have the same options as their node.
+            for window in windows {
+                if let AExpr::Over {
+                    order_by: Some((_, options)),
+                    ..
+                } = exprs.get_mut(window.node())
+                {
+                    options.maintain_order = false;
+                }
+            }
         }
     }
 }
@@ -538,6 +589,163 @@ fn sorted_flag(
     })
 }
 
+/// Whether the in-memory engine has a column as a scalar, which it does for `lit(1)`, `len()` or
+/// `max()`, and keeps through most operations. Returns `None` if it does so only if all values are
+/// equal, and not null.
+///
+/// `max_by` and aggregations of groups pick the first row by such a column, and the last one by a
+/// column of equal values with the same flag.
+fn is_scalar_column(
+    node: Node,
+    name: &PlSmallStr,
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+) -> Option<bool> {
+    is_scalar_column_rec(node, name, ir, exprs, &Default::default())
+}
+
+/// Whether the columns of nodes are scalars, see [`is_scalar_column`]. In a chain of operations, an
+/// earlier column can be used by many later ones.
+type SeenScalars = RefCell<PlHashMap<(Node, PlSmallStr), Option<bool>>>;
+
+fn is_scalar_column_rec(
+    node: Node,
+    name: &PlSmallStr,
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+    seen: &SeenScalars,
+) -> Option<bool> {
+    /// Whether an expression gives a scalar, by whether the columns that it uses are scalars.
+    fn is_scalar_expr(
+        e: Node,
+        exprs: &Arena<AExpr>,
+        is_scalar_input: &dyn Fn(&PlSmallStr) -> Option<bool>,
+    ) -> Option<bool> {
+        use IRFunctionExpr as F;
+        let all = |nodes: &[Node]| {
+            let mut is_scalar = Some(true);
+            for node in nodes {
+                match is_scalar_expr(*node, exprs, is_scalar_input) {
+                    Some(true) => {},
+                    Some(false) => return Some(false),
+                    None => is_scalar = None,
+                }
+            }
+            is_scalar
+        };
+        match exprs.get(e) {
+            AExpr::Column(name) => is_scalar_input(name),
+            _ if is_scalar_ae(e, exprs) => Some(true),
+            AExpr::Cast { expr, .. }
+            | AExpr::Sort { expr, .. }
+            | AExpr::SortBy { expr, .. }
+            | AExpr::Filter { input: expr, .. }
+            | AExpr::Slice { input: expr, .. } => all(&[*expr]),
+            // Indices can be null.
+            AExpr::Gather { expr, .. } => all(&[*expr]).filter(|is_scalar| !is_scalar),
+            AExpr::BinaryExpr { left, right, .. } => all(&[*left, *right]),
+            AExpr::Ternary {
+                predicate,
+                truthy,
+                falsy,
+            } => all(&[*predicate, *truthy, *falsy]),
+            AExpr::Function {
+                input,
+                function: F::Reverse | F::DropNulls | F::SetSortedFlag(_),
+                ..
+            } => all(&[input[0].node()]),
+            AExpr::Function {
+                function: F::Boolean(_),
+                ..
+            } => Some(false),
+            // Not all of these are known to.
+            AExpr::Function { input, options, .. } if options.is_elementwise() => {
+                let inputs: Vec<Node> = input.iter().map(|e| e.node()).collect();
+                all(&inputs).filter(|is_scalar| !is_scalar)
+            },
+            _ => Some(false),
+        }
+    }
+
+    let key = (node, name.clone());
+    if let Some(is_scalar) = seen.borrow().get(&key) {
+        return *is_scalar;
+    }
+    let in_input =
+        |input: Node, name: &PlSmallStr| is_scalar_column_rec(input, name, ir, exprs, seen);
+    let find = || match ir.get(node) {
+        IR::Filter { input, .. }
+        | IR::SimpleProjection { input, .. }
+        | IR::Slice { input, .. }
+        | IR::Sort { input, .. }
+        | IR::Distinct { input, .. } => in_input(*input, name),
+        IR::Select { input, expr, .. } => {
+            let e = expr.iter().find(|e| e.output_name() == name)?;
+            is_scalar_expr(e.node(), exprs, &|name| in_input(*input, name))
+        },
+        IR::HStack {
+            input, exprs: new, ..
+        } => match new.iter().find(|e| e.output_name() == name) {
+            Some(e) => is_scalar_expr(e.node(), exprs, &|name| in_input(*input, name)),
+            None => in_input(*input, name),
+        },
+        IR::HConcat { inputs, .. } => {
+            let has_column = |input: &&Node| ir.get(**input).schema(ir).contains(name);
+            in_input(*inputs.iter().find(has_column)?, name)
+        },
+        IR::Union { inputs, .. } => {
+            let is_scalar = |input: &Node| in_input(*input, name) != Some(false);
+            if inputs.iter().all(is_scalar) {
+                None
+            } else {
+                Some(false)
+            }
+        },
+        IR::Join {
+            input_left,
+            input_right,
+            options,
+            ..
+        } => {
+            let has_column = |input: Node, name| ir.get(input).schema(ir).contains(name);
+            let is_scalar = if has_column(*input_left, name) {
+                in_input(*input_left, name)
+            } else if has_column(*input_right, name) {
+                in_input(*input_right, name)
+            } else {
+                let name = name.strip_suffix(options.args.suffix().as_str())?;
+                let name = PlSmallStr::from_str(name);
+                has_column(*input_right, &name).then(|| in_input(*input_right, &name))?
+            };
+            // Rows without a match are null.
+            is_scalar.filter(|is_scalar| !is_scalar)
+        },
+        IR::DataFrameScan { df, .. } => Some(matches!(df.column(name).ok()?, Column::Scalar(_))),
+        IR::Scan { .. } => match derived_rows(node, ir) {
+            Some((derived, _)) => derived.is_scalar_column(name),
+            None => Some(false),
+        },
+        _ => Some(false),
+    };
+    let is_scalar = find();
+    seen.borrow_mut().insert(key, is_scalar);
+    is_scalar
+}
+
+/// As [`sorted_flag`], for aggregations of groups. These do not see the flag of a scalar.
+fn sorted_flag_in_groups(
+    node: Node,
+    name: &PlSmallStr,
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+) -> Option<IsSorted> {
+    let flag = sorted_flag(node, name, ir, exprs)?;
+    if flag == IsSorted::Not || is_scalar_column(node, name, ir, exprs)? {
+        return Some(IsSorted::Not);
+    }
+    Some(flag)
+}
+
 /// The values that decide which row an expression picks, and whether it picks the largest one. If
 /// several rows have that value, the order of the rows and the flag that the column is sorted
 /// decide.
@@ -560,9 +768,13 @@ fn picked_by(ae: &AExpr) -> Option<(Node, bool)> {
 
 /// Whether the in-memory engine picks other rows than the streaming engine if several have the same
 /// value, because it knows that the values are sorted. Returns `None` if it is not known whether it
-/// does.
-fn is_flagged(input: Node, values: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<bool> {
-    let flag = |name| Some(sorted_flag(input, name, ir, exprs)? != IsSorted::Not);
+/// does. `flag` is the flag of a column.
+fn is_flagged(
+    values: Node,
+    exprs: &Arena<AExpr>,
+    flag: impl Fn(&PlSmallStr) -> Option<IsSorted>,
+) -> Option<bool> {
+    let flag = |name| Some(flag(name)? != IsSorted::Not);
     match exprs.get(values) {
         AExpr::Column(name) => flag(name),
         // Encoded rows are not flagged.
@@ -662,7 +874,9 @@ fn in_memory_aggregation(
             continue;
         };
         picks_rows = true;
-        is_required |= is_flagged(input, by, ir, exprs)?;
+        is_required |= is_flagged(by, exprs, |name| {
+            sorted_flag_in_groups(input, name, ir, exprs)
+        })?;
         // The rows of sorted groups are next to each other, and then other code looks for the
         // largest value.
         let ctx = ToFieldContext::new(exprs, &schema);
@@ -686,9 +900,20 @@ fn in_memory_aggregation(
     let names: PlHashSet<&PlSmallStr> = (flagged.iter().copied().flatten())
         .flat_map(|e| aexpr_to_leaf_names_iter(e.node(), exprs))
         .collect();
+    let is_key = |name| {
+        let mut keys = keys.iter();
+        keys.any(|key| aexpr_to_leaf_names_iter(key.node(), exprs).any(|key| key == name))
+    };
+    let flag = |name| {
+        if is_key(name) {
+            sorted_flag(input, name, ir, exprs)
+        } else {
+            sorted_flag_in_groups(input, name, ir, exprs)
+        }
+    };
     let sorted = names
         .into_iter()
-        .filter_map(|name| match sorted_flag(input, name, ir, exprs)? {
+        .filter_map(|name| match flag(name)? {
             IsSorted::Ascending => Some((name.clone(), false)),
             IsSorted::Descending => Some((name.clone(), true)),
             IsSorted::Not => None,
@@ -768,10 +993,30 @@ fn aggregates_the_same(node: &IR, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool 
     nodes().all(|(_, ae)| {
         !is_estimate(ae)
             && !picks_ties_otherwise(ae)
+            && !slices_sorted_values(ae, input, ir, exprs)
             && !overflows_otherwise(ae, &schema, exprs)
             && !(has_groups && aggregates_groups_otherwise(ae, &schema, exprs))
-            && picked_by(ae).is_none_or(|(by, _)| is_flagged(input, by, ir, exprs) == Some(false))
+            && picked_by(ae).is_none_or(|(by, _)| {
+                is_flagged(by, exprs, |name| sorted_flag(input, name, ir, exprs)) == Some(false)
+            })
     })
+}
+
+/// Whether an expression returns the largest values of a column that is or may be flagged as sorted.
+/// The in-memory engine takes a slice of such a column.
+fn slices_sorted_values(ae: &AExpr, input: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool {
+    match ae {
+        #[cfg(feature = "top_k")]
+        AExpr::Function {
+            input: values,
+            function: IRFunctionExpr::TopK { .. },
+            ..
+        } => match exprs.get(values[0].node()) {
+            AExpr::Column(name) => sorted_flag(input, name, ir, exprs) != Some(IsSorted::Not),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Whether it is known that all sorts of this node keep rows with equal keys in their order.
@@ -1907,6 +2152,7 @@ impl LazyFrame {
         if positions.is_empty() {
             return Ok(Collected::Plain(DataFrame::empty_with_schema(&schema)));
         }
+        let scalars = scalar_columns(&self.deferred_ir()?, &schema);
         let part_rows = positions.len().div_ceil(MAX_GATHER_PARTS);
         let part_rows = part_rows
             .max(MIN_GATHER_ROWS)
@@ -1945,7 +2191,9 @@ impl LazyFrame {
             if is_single && bytes < min_bytes as f64 {
                 // SAFETY: `finish` returns rows of `df`.
                 let df = unsafe { df.take_slice_unchecked(&rows) };
-                return Ok(Collected::Plain(df));
+                let mut rows = Collected::Plain(df);
+                rows.keep_scalars(&scalars);
+                return Ok(rows);
             }
             let n_threads = RAYON.current_num_threads();
             for rows in rows.chunks(CompressedTable::BLOCK_ROWS * n_threads) {
@@ -1958,9 +2206,10 @@ impl LazyFrame {
                 blocks.into_iter().for_each(|df| builder.push(df));
             }
         }
-        let table = builder.finish();
+        let mut rows = Collected::Compressed(builder.finish());
         release_unused_memory();
-        Ok(Collected::Compressed(table))
+        rows.keep_scalars(&scalars);
+        Ok(rows)
     }
 
     /// Returns a plan that reads the rows of this one group by group, in the order of the groups.
@@ -2475,13 +2724,20 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
         return false;
     }
     // The streaming engine broadcasts columns of one row, which is an error in the in-memory engine
-    // unless they are scalars.
-    let is_broadcast_the_same = |e: &ExprIR| {
-        e.is_length_preserving(exprs) || e.is_scalar(exprs) || has_many_rows(e.node(), exprs)
+    // unless they are scalars. The columns of the input can have one row too.
+    let is_broadcast_the_same = |input: Node, new: &[ExprIR]| {
+        let has_rows_of_input = |e: &ExprIR| e.is_length_preserving(exprs) || e.is_scalar(exprs);
+        new.iter().all(has_rows_of_input)
+            || (new
+                .iter()
+                .all(|e| has_rows_of_input(e) || has_many_rows(e.node(), exprs))
+                && (deferred_height(input, ir, exprs).flatten()).is_some_and(|height| height != 1))
     };
     match node {
-        IR::Select { expr, .. } => expr.len() == 1 || expr.iter().all(is_broadcast_the_same),
-        IR::HStack { exprs: new, .. } => new.iter().all(is_broadcast_the_same),
+        IR::Select { input, expr, .. } => expr.len() == 1 || is_broadcast_the_same(*input, expr),
+        IR::HStack {
+            input, exprs: new, ..
+        } => is_broadcast_the_same(*input, new),
         IR::Sort { by_column, .. }
             if !by_column.iter().all(|by| by.is_length_preserving(exprs)) =>
         {
@@ -3798,6 +4054,31 @@ impl Collected {
         }
     }
 
+    /// Stores those of these columns that have the same value in all rows as scalars.
+    fn keep_scalars(&mut self, columns: &[MaybeScalar]) {
+        for MaybeScalar { name, can_be_null } in columns {
+            let is_scalar = |value: &Scalar| *can_be_null || !value.is_null();
+            match self {
+                Self::Plain(df) => {
+                    if let Some(i) = df.get_column_index(name)
+                        && !matches!(df.columns()[i], Column::Scalar(_))
+                        && let Some(value) = constant_value(&df.columns()[i]).filter(is_scalar)
+                    {
+                        let height = df.height();
+                        // SAFETY: the column keeps its name, type and length.
+                        let columns = unsafe { df.columns_mut_retain_schema() };
+                        columns[i] = Column::new_scalar(name.clone(), value, height);
+                    }
+                },
+                Self::Compressed(table) => {
+                    if let Some(value) = table.find_constant(name).filter(is_scalar) {
+                        table.set_constant(name, value);
+                    }
+                },
+            }
+        }
+    }
+
     fn compress(self) -> CompressedTable {
         match self {
             Self::Plain(df) => {
@@ -3811,6 +4092,11 @@ impl Collected {
                     table.set_sorted_flag(column.name(), column.is_sorted_flag());
                     if let Some(lengths) = chunk_lengths(column) {
                         table.set_chunk_lengths(column.name(), lengths);
+                    }
+                    if let Column::Scalar(column) = column
+                        && !column.is_empty()
+                    {
+                        table.set_constant(column.name(), column.scalar().clone());
                     }
                 }
                 table
@@ -3846,6 +4132,7 @@ fn collect_stored(
         .iter_names()
         .filter_map(|name| Some((name.clone(), sorted_flag(plan.lp_top, name, ir, exprs)?)))
         .collect();
+    let scalars = scalar_columns(&plan, schema);
     drop(plan);
     let mut rows = match run_and_store(ldf, schema, can_stream, min_compressed_bytes)? {
         Collected::Compressed(mut table) => {
@@ -3863,7 +4150,30 @@ fn collect_stored(
     for (name, sorted) in sorted {
         rows.set_sorted_flag(&name, sorted);
     }
+    rows.keep_scalars(&scalars);
     Ok(rows)
+}
+
+/// A column that the in-memory engine has as a scalar if all of its values are equal.
+struct MaybeScalar {
+    name: PlSmallStr,
+    /// Whether this also holds for null, which joins give for rows without a match.
+    can_be_null: bool,
+}
+
+/// The columns that the in-memory engine can have as scalars, see [`is_scalar_column`].
+fn scalar_columns(plan: &IRPlan, schema: &Schema) -> Vec<MaybeScalar> {
+    let is_scalar = |name| is_scalar_column(plan.lp_top, name, &plan.lp_arena, &plan.expr_arena);
+    let columns = schema.iter_names().filter_map(|name| {
+        let can_be_null = match is_scalar(name) {
+            Some(true) => true,
+            Some(false) => return None,
+            None => false,
+        };
+        let name = name.clone();
+        Some(MaybeScalar { name, can_be_null })
+    });
+    columns.collect()
 }
 
 fn match_all_chunks(
@@ -4135,6 +4445,25 @@ impl DerivedFrame {
         }
         let plan = self.optimized_plan()?;
         sorted_flag(plan.lp_top, name, &plan.lp_arena, &plan.expr_arena)
+    }
+
+    /// See [`is_scalar_column`].
+    fn is_scalar_column(&self, name: &PlSmallStr) -> Option<bool> {
+        let contents = self.contents.lock().unwrap();
+        if let Some(table) = &contents.table
+            && table.contains(name)
+        {
+            return Some(table.constant(name).is_some());
+        }
+        if let Some(column) = contents.columns.get(name) {
+            return Some(matches!(column, Column::Scalar(_)));
+        }
+        drop(contents);
+        if self.is_table {
+            return Some(false);
+        }
+        let plan = self.optimized_plan()?;
+        is_scalar_column(plan.lp_top, name, &plan.lp_arena, &plan.expr_arena)
     }
 
     /// See [`chunks`].

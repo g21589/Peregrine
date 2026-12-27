@@ -10676,7 +10676,7 @@ class DataFrame(PolarsObject):
         if self._deferred is not None:
             if (mask := _deferred.is_unique(self)) is not None:
                 return ~mask
-            keys = by_name(self.columns)
+            keys = [by_name(name) for name in self.columns]
             return self.select((F.len().over(keys) > 1).alias("")).to_series()
         return wrap_s(self._df.is_duplicated())
 
@@ -10724,7 +10724,7 @@ class DataFrame(PolarsObject):
         if self._deferred is not None:
             if (mask := _deferred.is_unique(self)) is not None:
                 return mask
-            keys = by_name(self.columns)
+            keys = [by_name(name) for name in self.columns]
             return self.select((F.len().over(keys) == 1).alias("")).to_series()
         return wrap_s(self._df.is_unique())
 
