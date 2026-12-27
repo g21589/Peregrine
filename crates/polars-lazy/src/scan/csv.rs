@@ -6,7 +6,7 @@ use polars_buffer::Buffer;
 use polars_core::prelude::*;
 use polars_io::cloud::CloudOptions;
 use polars_io::csv::read::{
-    CommentPrefix, CsvEncoding, CsvParseOptions, CsvReadOptions, NullValues,
+    CommentPrefix, CsvEncoding, CsvParseOptions, CsvReadOptions, CsvSeparator, NullValues,
 };
 use polars_io::path_utils::expand_paths;
 use polars_io::{HiveOptions, RowIndex};
@@ -173,10 +173,11 @@ impl LazyCsvReader {
         self
     }
 
-    /// Set the CSV file's column separator as a byte character
+    /// Set the CSV file's column separator as a byte character or a string
     #[must_use]
-    pub fn with_separator(self, separator: u8) -> Self {
-        self.map_parse_options(|opts| opts.with_separator(separator))
+    pub fn with_separator<T: Into<CsvSeparator>>(self, separator: T) -> Self {
+        let separator = separator.into();
+        self.map_parse_options(|opts| opts.with_separator(separator.clone()))
     }
 
     /// Set the comment prefix for this instance. Lines starting with this prefix will be ignored.

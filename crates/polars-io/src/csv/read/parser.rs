@@ -1,6 +1,6 @@
 use std::cmp;
 
-use memchr::memchr2_iter;
+use memchr::{memchr_iter, memchr2_iter, memmem};
 use polars_buffer::Buffer;
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
@@ -13,8 +13,8 @@ use rayon::prelude::*;
 use super::CsvParseOptions;
 use super::builder::Builder;
 use super::field_index::{FieldPos, LineIndexer};
-use super::options::{CommentPrefix, NullValuesCompiled};
-use super::splitfields::SplitFields;
+use super::options::{CommentPrefix, CsvSeparator, NullValuesCompiled};
+use super::splitfields::{LineFields, LineSplitter, MultiByteSplitFields, SplitFields};
 use crate::prelude::CsvReadOptions;
 use crate::prelude::streaming::read_until_start_and_infer_schema;
 use crate::utils::compression::ByteSourceReader;
@@ -271,20 +271,27 @@ pub(super) fn next_line_position_naive(input: &[u8], eol_char: u8) -> Option<usi
 pub(super) fn next_line_position(
     mut input: &[u8],
     mut expected_fields: Option<usize>,
-    separator: u8,
+    separator: &CsvSeparator,
     quote_char: Option<u8>,
     eol_char: u8,
 ) -> Option<usize> {
     fn accept_line(
         line: &[u8],
         expected_fields: usize,
-        separator: u8,
+        separator: &CsvSeparator,
         eol_char: u8,
         quote_char: Option<u8>,
     ) -> bool {
         let mut count = 0usize;
-        for (field, _) in SplitFields::new(line, separator, quote_char, eol_char) {
-            if memchr2_iter(separator, eol_char, field).count() >= expected_fields {
+        for (field, _) in LineFields::new(line, separator, quote_char, eol_char) {
+            let n_ends = match separator {
+                CsvSeparator::Single(c) => memchr2_iter(*c, eol_char, field).count(),
+                CsvSeparator::Multi(s) => {
+                    memmem::find_iter(field, s.as_bytes()).count()
+                        + memchr_iter(eol_char, field).count()
+                },
+            };
+            if n_ends >= expected_fields {
                 return false;
             }
             count += 1;
@@ -1132,7 +1139,7 @@ const BATCH_FIELDS: usize = 2 * 1024;
 /// Returns the number of bytes parsed successfully.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn parse_lines(
-    mut bytes: &[u8],
+    bytes: &[u8],
     parse_options: &CsvParseOptions,
     offset: usize,
     ignore_errors: bool,
@@ -1148,6 +1155,9 @@ pub(super) fn parse_lines(
         !projection.is_empty(),
         "at least one column should be projected"
     );
+    parse_options
+        .separator
+        .validate(parse_options.quote_char, parse_options.eol_char)?;
     let mut truncate_ragged_lines = parse_options.truncate_ragged_lines;
     // During projection pushdown we are not checking other csv fields.
     // This would be very expensive and we don't care as we only want
@@ -1158,8 +1168,6 @@ pub(super) fn parse_lines(
 
     // we use the pointers to track the no of bytes read.
     let start = bytes.as_ptr() as usize;
-    let original_bytes_len = bytes.len();
-    let n_lines = n_lines as u32;
 
     let parse_error = |buf: &Builder, field: &[u8], column_idx: usize, e: PolarsError| {
         let bytes_offset = offset + field.as_ptr() as usize - start;
@@ -1268,15 +1276,12 @@ pub(super) fn parse_lines(
         PolarsResult::Ok(())
     };
 
-    let mut fields: Vec<FieldPos> = Vec::with_capacity(BATCH_FIELDS + projection.len());
-    let mut batch = bytes;
-
     // The field by field scan skips the rest of a line from its last separator, which with a
     // separator equal to the quote char toggles the quote state once more.
     let use_indexer = parse_options.comment_prefix.is_none()
-        && parse_options.quote_char != Some(parse_options.separator);
+        && quote_char.is_none_or(|c| !parse_options.separator.as_bytes().contains(&c));
     let indexer = use_indexer.then(|| LineIndexer {
-        separator: parse_options.separator,
+        separator: &parse_options.separator,
         eol_char: parse_options.eol_char,
         quote_char: parse_options.quote_char.unwrap_or(b'"'),
         quoting: parse_options.quote_char.is_some(),
@@ -1285,12 +1290,59 @@ pub(super) fn parse_lines(
         truncate_ragged_lines,
     });
 
-    let mut iter = SplitFields::new(
-        bytes,
-        parse_options.separator,
-        parse_options.quote_char,
-        parse_options.eol_char,
-    );
+    // Each kind of separator has code of its own, so that a single byte costs nothing extra. All of
+    // them share `flush`, as the compiler inlines less into code that exists twice.
+    let eol_char = parse_options.eol_char;
+    macro_rules! split_lines {
+        ($iter:expr) => {
+            split_lines(
+                bytes,
+                $iter,
+                indexer,
+                parse_options,
+                projection,
+                buffers,
+                n_lines as u32,
+                truncate_ragged_lines,
+                flush,
+            )
+        };
+    }
+    match &parse_options.separator {
+        CsvSeparator::Single(c) => {
+            split_lines!(SplitFields::new(bytes, *c, quote_char, eol_char))
+        },
+        CsvSeparator::Multi(s) => {
+            split_lines!(MultiByteSplitFields::new(
+                bytes,
+                s.as_bytes(),
+                quote_char,
+                eol_char
+            ))
+        },
+    }
+}
+
+/// Finds the projected fields of the lines in `bytes`, and passes them to `flush` in batches.
+///
+/// Returns the number of bytes parsed successfully.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn split_lines<'a>(
+    mut bytes: &'a [u8],
+    mut iter: impl LineSplitter<'a>,
+    indexer: Option<LineIndexer>,
+    parse_options: &CsvParseOptions,
+    projection: &[usize],
+    buffers: &mut [Builder],
+    n_lines: u32,
+    truncate_ragged_lines: bool,
+    flush: impl Fn(&[u8], &mut Vec<FieldPos>, &mut [Builder]) -> PolarsResult<()>,
+) -> PolarsResult<usize> {
+    let start = bytes.as_ptr() as usize;
+    let original_bytes_len = bytes.len();
+    let mut fields: Vec<FieldPos> = Vec::with_capacity(BATCH_FIELDS + projection.len());
+    let mut batch = bytes;
     let mut line_count = 0u32;
     let read = 'lines: loop {
         if line_count > n_lines {
@@ -1350,8 +1402,9 @@ pub(super) fn parse_lines(
                     let field_len = field.len();
                     let field_start = line_start + read_sol;
 
-                    // +1 is the split character that is consumed by the iterator.
-                    read_sol += field_len + 1;
+                    // Add what ends the field, which is consumed by the iterator.
+                    read_sol += field_len;
+                    read_sol += iter.end_len(bytes.get(read_sol).copied());
 
                     if idx == next_projected as u32 {
                         // the iterator is finished when it encounters a `\n`

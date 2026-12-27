@@ -28,6 +28,20 @@ def _check_arg_is_1byte(
             raise ValueError(msg)
 
 
+def _check_separator(separator: str, *, quote_char: str | None, eol_char: str) -> None:
+    """Check a separator for reading, which may have more than one byte."""
+    if not isinstance(separator, str):
+        return
+    if not separator:
+        msg = "`separator` cannot be empty"
+        raise ValueError(msg)
+    if len(separator.encode()) > 1:
+        for arg_name, arg in (("quote_char", quote_char), ("eol_char", eol_char)):
+            if arg and arg in separator:
+                msg = f"{separator=} cannot contain the `{arg_name}` {arg!r}"
+                raise ValueError(msg)
+
+
 def _update_columns(df: DataFrame, new_columns: Sequence[str]) -> DataFrame:
     if df.width > len(new_columns):
         cols = df.columns

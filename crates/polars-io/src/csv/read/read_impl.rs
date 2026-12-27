@@ -154,7 +154,9 @@ impl<'a> CoreReader<'a> {
         row_index: Option<RowIndex>,
         raise_if_empty: bool,
     ) -> PolarsResult<CoreReader<'a>> {
-        let separator = parse_options.separator;
+        parse_options
+            .separator
+            .validate(parse_options.quote_char, parse_options.eol_char)?;
 
         #[cfg(feature = "decompress")]
         let mut reader_bytes = reader_bytes;
@@ -175,7 +177,7 @@ impl<'a> CoreReader<'a> {
             if let Some(b) = decompress(
                 &reader_bytes,
                 total_n_rows,
-                separator,
+                &parse_options.separator,
                 parse_options.quote_char,
                 parse_options.eol_char,
             ) {

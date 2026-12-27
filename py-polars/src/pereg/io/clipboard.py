@@ -22,7 +22,7 @@ def read_clipboard(separator: str = "\t", **kwargs: Any) -> DataFrame:
     Parameters
     ----------
     separator
-        Single byte character to use as separator parsing csv from clipboard.
+        String to use as separator parsing csv from clipboard.
     kwargs
         Additional arguments passed to `read_csv`.
 
