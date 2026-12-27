@@ -942,6 +942,27 @@ def test_flags_of_groups(
         assert actual[way] == groups, way
 
 
+@pytest.mark.parametrize("max_part_size", [0, 2**30])
+def test_flags_of_groups_that_are_set(
+    tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch, max_part_size: int
+) -> None:
+    # Whether these columns are flagged is only known once they are read.
+    plmonkeypatch.setattr(_deferred, "MAX_PART_SIZE", max_part_size)
+    i = pl.int_range(200_000, eager=True)
+    df = pl.DataFrame({"i": i, "k": i * 7 % 13, "x": -i // 9, "y": i % 1000})
+    df.write_parquet(tmp_path / "data.parquet", row_group_size=30_000)
+    deferred = pl.read_parquet(tmp_path / "data.parquet").with_columns(
+        pl.col("i").set_sorted(), pl.col("x").set_sorted(descending=True)
+    )
+    for group in deferred.partition_by("k"):
+        assert group["i"].flags["SORTED_ASC"]
+        assert group["x"].flags["SORTED_DESC"]
+        assert not any(group["y"].flags.values())
+        assert group["x"].arg_min() == group.height - 1
+    for _, group in deferred.group_by("k"):
+        assert not any(group["i"].flags.values())
+
+
 def test_zeros_as_keys_of_parts(tmp_path: Path) -> None:
     df = pl.DataFrame({"f": [-0.0, 1.0, 0.0, 1.0]})
     df.write_parquet(tmp_path / "data.parquet")

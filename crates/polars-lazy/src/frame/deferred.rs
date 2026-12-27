@@ -336,12 +336,15 @@ fn may_be_flagged_as_sorted(
                 return true;
             };
             if derived.gathered.is_some() {
-                return derived.sorted.get(name).is_some_and(|flag| match flag {
-                    Some(IsSorted::Ascending) => descending != Some(true),
-                    Some(IsSorted::Descending) => descending != Some(false),
-                    Some(IsSorted::Not) => false,
-                    None => true,
-                });
+                return derived
+                    .sorted
+                    .get(name)
+                    .is_some_and(|flag| match flag.get() {
+                        Some(IsSorted::Ascending) => descending != Some(true),
+                        Some(IsSorted::Descending) => descending != Some(false),
+                        Some(IsSorted::Not) => false,
+                        None => true,
+                    });
             }
             if let Some(table) = &derived.contents.lock().unwrap().table
                 && table.contains(name)
@@ -1977,7 +1980,8 @@ impl LazyFrame {
             let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
             let flags = schema.iter_names().filter_map(|name| {
                 let flag = sorted_flag(plan.lp_top, name, ir, exprs);
-                (flag != Some(IsSorted::Not)).then(|| (name.clone(), flag))
+                (flag != Some(IsSorted::Not))
+                    .then(|| (name.clone(), flag.map(OnceLock::from).unwrap_or_default()))
             });
             derived.sorted = Arc::new(flags.collect());
         }
@@ -3582,9 +3586,9 @@ struct DerivedFrame {
     /// If set, Polars gathers the rows instead of leaving them where the plan has them. These are
     /// the lengths of the chunks that it makes: one for each group.
     gathered: Option<Arc<[usize]>>,
-    /// The flags that the columns have in each of these groups, or `None` if that is not known.
-    /// Those that are not flagged as sorted are left out.
-    sorted: Arc<PlHashMap<PlSmallStr, Option<IsSorted>>>,
+    /// The flags that the columns have in each of these groups. Those that are not flagged as sorted
+    /// are left out. For some columns this is only known once they are read.
+    sorted: Arc<PlHashMap<PlSmallStr, OnceLock<IsSorted>>>,
     schema: SchemaRef,
     contents: Mutex<DerivedColumns>,
     window: Mutex<Window>,
@@ -3696,6 +3700,24 @@ impl Collected {
             Self::Plain(df) => Ok(df.head(Some(n_rows))),
             Self::Compressed(table) => table.read(0..n_rows.min(table.height()), schema),
         }
+    }
+
+    /// The flag of a column, or `None` if it is not there.
+    fn sorted_flag(&self, name: &str) -> PolarsResult<Option<IsSorted>> {
+        Ok(match self {
+            Self::Plain(df) => df.column(name).ok().map(|column| column.is_sorted_flag()),
+            Self::Compressed(table) if !table.contains(name) => None,
+            Self::Compressed(table) => Some(match table.sorted_flag(name) {
+                Some(flag) => flag,
+                None if !table.may_be_flagged_as_sorted(name) => IsSorted::Not,
+                // The values where one block ends and the next one starts decide.
+                None => {
+                    let column = table.select([&PlSmallStr::from_str(name)].into_iter());
+                    let df = column.read(0..table.height(), &column.schema())?;
+                    df.columns()[0].is_sorted_flag()
+                },
+            }),
+        })
     }
 
     /// Sets the flag of a column, if it is there.
@@ -3944,7 +3966,7 @@ impl DerivedFrame {
         copy: bool,
     ) -> PolarsResult<DataFrame> {
         let set_flag = |column: &mut Column| {
-            if let Some(Some(flag)) = self.sorted.get(column.name()) {
+            if let Some(flag) = self.sorted.get(column.name()).and_then(|flag| flag.get()) {
                 column.set_sorted_flag(*flag);
             }
         };
@@ -4043,7 +4065,7 @@ impl DerivedFrame {
             // Polars compares the values where one group ends and the next one starts.
             let is_one_group = lengths.len() <= 1
                 || rows.is_some_and(|rows| slice_chunks(lengths, &rows).len() <= 1);
-            return flag.filter(|_| is_one_group);
+            return flag.get().copied().filter(|_| is_one_group);
         }
         let contents = self.contents.lock().unwrap();
         let known = (contents.table.as_ref()).and_then(|table| table.sorted_flag(name));
@@ -4144,6 +4166,19 @@ impl DerivedFrame {
         Ok(output)
     }
 
+    /// Keeps the flags of columns that are not in the order of the groups yet.
+    fn find_flags(&self, rows: &Collected) -> PolarsResult<()> {
+        for (name, flag) in self.sorted.iter() {
+            if flag.get().is_none()
+                && let Some(found) = rows.sorted_flag(name)?
+            {
+                // Another thread can have found the same one.
+                let _ = flag.set(found);
+            }
+        }
+        Ok(())
+    }
+
     fn select(&self, schema: &Schema) -> PolarsResult<Collected> {
         if let Some((whole, rows)) = &self.part_of {
             let whole: &DerivedFrame = whole.as_any().downcast_ref().unwrap();
@@ -4178,6 +4213,7 @@ impl DerivedFrame {
             }
             if let Some(order) = &self.order {
                 for rows in self.stored_columns(&mut missing)? {
+                    self.find_flags(&rows)?;
                     contents.insert(in_order(rows, order)?)?;
                 }
             }
@@ -4186,6 +4222,7 @@ impl DerivedFrame {
             if !missing.is_empty() {
                 let mut rows = collect_stored(ldf, &missing, can_stream, min_compressed_bytes())?;
                 if let Some(order) = &self.order {
+                    self.find_flags(&rows)?;
                     rows = in_order(rows, order)?;
                 }
                 contents.insert(rows)?;
