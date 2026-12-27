@@ -9,7 +9,7 @@ use polars_async::executor::{self, TaskMetricAggregator, TaskPriority};
 use polars_core::prelude::*;
 use polars_io::RowIndex;
 use polars_io::predicates::{
-    ColumnIoExpr, ReadOrder, RuntimeRange, RuntimeRangeHint, ScanIOPredicate,
+    OrderKeepingIoExpr, ReadOrder, RuntimeRange, RuntimeRangeHint, ScanIOPredicate,
 };
 use polars_io::prelude::FileMetadata;
 use polars_parquet::read::RowGroupMetadata;
@@ -361,8 +361,9 @@ impl ResolvedLeaf {
 }
 
 /// The bounds of `expr`, an order-keeping expression of the column of `projection`, per row group.
+/// `None` for row groups with values that can overflow in the expression.
 fn order_keeping_bounds(
-    expr: &dyn ColumnIoExpr,
+    expr: &OrderKeepingIoExpr,
     projection: &ArrowFieldProjection,
     statistics: &LeafBounds,
     scale: i64,
@@ -382,25 +383,27 @@ fn order_keeping_bounds(
         mins.push(min.filter(|_| known));
         maxs.push(max.filter(|_| known));
     }
-    let apply = |values: Vec<Option<i64>>| -> PolarsResult<Series> {
+    let apply = |values: Vec<Option<i64>>| -> PolarsResult<(Series, Series)> {
         let values = Series::new(projection.output_name().clone(), values)
             .strict_cast(&file_dtype.to_physical())?
             .strict_cast(&file_dtype)?;
         let column = projection.apply_transform(values.into_column(), 0)?;
         let df = DataFrame::new(column.len(), vec![column])?;
-        Ok(expr
-            .evaluate_io(&df)?
-            .as_materialized_series()
-            .to_physical_repr()
-            .into_owned())
+        let physical = |c: &Column| c.as_materialized_series().to_physical_repr().into_owned();
+        Ok((
+            physical(&df.columns()[0]),
+            physical(&expr.expr.evaluate_io(&df)?),
+        ))
     };
-    let (mins, maxs) = (apply(mins).ok()?, apply(maxs).ok()?);
+    let ((col_mins, mins), (col_maxs, maxs)) = (apply(mins).ok()?, apply(maxs).ok()?);
     Some(
         (0..mins.len())
             .map(|i| {
-                let a = mins.get(i).ok()?.extract::<i128>()?;
-                let b = maxs.get(i).ok()?.extract::<i128>()?;
-                Some((a.min(b), a.max(b)))
+                let value = |s: &Series| s.get(i).ok()?.extract::<i128>();
+                let keeps_order = expr.range.contains(&value(&col_mins)?)
+                    && expr.range.contains(&value(&col_maxs)?);
+                let (a, b) = (value(&mins)?, value(&maxs)?);
+                keeps_order.then(|| (a.min(b), a.max(b)))
             })
             .collect(),
     )
@@ -450,10 +453,10 @@ impl RuntimeRangeSkipper {
                     ResolvedBounds::Statistics { bounds, scale },
                 ),
                 Some(expr) => {
-                    let bounds =
-                        order_keeping_bounds(expr.as_ref(), projection, &bounds, scale, metadata)?;
+                    let bounds = order_keeping_bounds(expr, projection, &bounds, scale, metadata)?;
                     let column_dtype = projection.output_dtype();
                     let dtype = expr
+                        .expr
                         .evaluate_io(&DataFrame::empty_with_schema(&Schema::from_iter([(
                             hint.column.clone(),
                             column_dtype.into_owned(),

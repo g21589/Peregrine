@@ -1423,6 +1423,10 @@ sums of floats and what is computed from them (see
   gives another result than a `DataFrame`. Peregrine keeps both sorts.
 - A `LazyFrame` that reads a Parquet file and compares an enum with a text that is none of its
   categories raises an error in Polars. In Peregrine no row matches, as in a `DataFrame`.
+- `pl.scan_parquet(...).filter(-pl.col("a") > 0)` can lose rows in Polars, and so can filters on
+  `pl.col("a") * 2`, `pl.col("a") + 100` and the like, and `top_k` of them, if some of the integers
+  overflow: `-pl.col("a")` does for -128 in an `Int8` column. Polars then skips parts of the file
+  that have matching rows. Peregrine reads them.
 - The streaming engine of Polars stops with an error or gives other values or types than the other
   engine for some operations: `peak_max` of a decimal or enum, `shift` with a fill value of another
   type, `interpolate` of a boolean column, and `cum_prod` of a literal. In Peregrine, both engines

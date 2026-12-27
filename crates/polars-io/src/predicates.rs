@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use polars_arrow::array::Array;
 use polars_arrow::bitmap::{Bitmap, BitmapBuilder};
@@ -554,6 +555,14 @@ pub trait ColumnIoExpr: Send + Sync {
     fn evaluate_io(&self, df: &DataFrame) -> PolarsResult<Column>;
 }
 
+/// An expression of a column that keeps its values in order.
+#[derive(Clone)]
+pub struct OrderKeepingIoExpr {
+    pub expr: Arc<dyn ColumnIoExpr>,
+    /// The physical values of the column between which the order is kept. Others overflow.
+    pub range: RangeInclusive<i128>,
+}
+
 /// A column whose batches a reader may skip by a [`RuntimeRange`]. It is never
 /// evaluated per row.
 #[derive(Clone)]
@@ -561,7 +570,7 @@ pub struct RuntimeRangeHint {
     pub column: PlSmallStr,
     /// An order-keeping expression of `column` that the range is on. The range is on
     /// the column itself when `None`.
-    pub order_keeping_expr: Option<Arc<dyn ColumnIoExpr>>,
+    pub order_keeping_expr: Option<OrderKeepingIoExpr>,
     pub source: Arc<dyn DynamicPredicateSource>,
     /// The value the range is compared with in this file when the column is not
     /// stored in the file, such as a hive column or a missing column with a default.
@@ -611,7 +620,7 @@ impl RuntimeRangeHint {
         for hint in hints.iter_mut().filter(|h| h.column == name) {
             hint.constant = match &hint.order_keeping_expr {
                 None => Some(value.clone()),
-                Some(expr) => hint.apply_order_keeping_expr(expr.as_ref(), value),
+                Some(e) => hint.apply_order_keeping_expr(e.expr.as_ref(), value),
             };
         }
     }

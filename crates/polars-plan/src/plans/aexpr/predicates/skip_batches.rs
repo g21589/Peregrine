@@ -21,7 +21,7 @@ use crate::plans::expr_ir::ExprIR;
 #[cfg(feature = "is_in")]
 use crate::plans::predicates::try_extract_is_in_haystack;
 use crate::plans::{
-    AExprBuilder, OrderKeeping, aexpr_to_leaf_names_iter, is_scalar_ae, is_single_literal_ae,
+    AExprBuilder, ToFieldContext, aexpr_to_leaf_names_iter, is_scalar_ae, is_single_literal_ae,
     order_keeping_column, rename_columns,
 };
 
@@ -39,9 +39,19 @@ struct StatTarget {
     /// Field path into a struct column, outermost first. Empty for a whole column.
     #[cfg_attr(not(feature = "dtype-struct"), allow(dead_code))]
     path: Vec<PlSmallStr>,
-    /// An order-keeping expression of `col` to take the statistics of instead, and whether it is
-    /// increasing.
-    order_keeping: Option<(Node, bool)>,
+    /// An order-keeping expression of `col` to take the statistics of instead.
+    order_keeping: Option<OrderKeepingStat>,
+}
+
+#[derive(Clone)]
+struct OrderKeepingStat {
+    expr: Node,
+    dtype: DataType,
+    increasing: bool,
+    /// The order is only kept for values of the column from `lower` to `upper`. `None` if no value
+    /// of the column is beyond that.
+    lower: Option<Scalar>,
+    upper: Option<Scalar>,
 }
 
 impl StatTarget {
@@ -67,15 +77,37 @@ impl StatTarget {
         self.min_or_max(false, arena)
     }
     fn min_or_max(&self, min: bool, arena: &mut Arena<AExpr>) -> AExprBuilder {
-        let Some((expr, increasing)) = self.order_keeping else {
+        let Some(order_keeping) = &self.order_keeping else {
             return self.stat(if min { "min" } else { "max" }, arena);
         };
-        let suffix = if min == increasing { "min" } else { "max" };
+        let suffix = if min == order_keeping.increasing {
+            "min"
+        } else {
+            "max"
+        };
         let stat_names = PlIndexMap::from_iter([(
             self.col.clone(),
             format_pl_smallstr!("{}_{suffix}", self.col),
         )]);
-        AExprBuilder::new_from_node(rename_columns(expr, arena, &stat_names))
+        let stat =
+            AExprBuilder::new_from_node(rename_columns(order_keeping.expr, arena, &stat_names));
+
+        // The statistic is not known, that is null, if a value of the batch can overflow.
+        let above_lower = order_keeping.lower.clone().map(|lower| {
+            let lower = AExprBuilder::lit_scalar(lower, arena);
+            self.stat("min", arena).gt_eq(lower, arena)
+        });
+        let below_upper = order_keeping.upper.clone().map(|upper| {
+            let upper = AExprBuilder::lit_scalar(upper, arena);
+            self.stat("max", arena).lt_eq(upper, arena)
+        });
+        let keeps_order = match (above_lower, below_upper) {
+            (Some(a), Some(b)) => a.and(b, arena),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return stat,
+        };
+        let unknown = AExprBuilder::lit_scalar(Scalar::null(order_keeping.dtype.clone()), arena);
+        keeps_order.ternary(stat, unknown, arena)
     }
     fn null_count(&self, arena: &mut Arena<AExpr>) -> AExprBuilder {
         self.stat("nc", arena)
@@ -111,11 +143,22 @@ fn resolve_stat_target(e: Node, arena: &Arena<AExpr>, schema: &Schema) -> Option
             Some(inner)
         },
         _ => {
-            let OrderKeeping { column, increasing } = order_keeping_column(e, arena, schema)?;
+            let order_keeping = order_keeping_column(e, arena, schema)?;
+            let (lower, upper) = order_keeping.limits(schema.get(&order_keeping.column)?);
+            let dtype = arena
+                .get(e)
+                .to_dtype(&ToFieldContext::new(arena, schema))
+                .ok()?;
             Some(StatTarget {
-                col: column,
+                col: order_keeping.column,
                 path: Vec::new(),
-                order_keeping: Some((e, increasing)),
+                order_keeping: Some(OrderKeepingStat {
+                    expr: e,
+                    dtype,
+                    increasing: order_keeping.increasing,
+                    lower,
+                    upper,
+                }),
             })
         },
     }

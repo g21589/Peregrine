@@ -3404,6 +3404,26 @@ SAME_AS_IN_MEMORY: dict[str, Callable[[pl.DataFrame], Any]] = {
 }
 
 
+def test_filter_by_overflowing_values(
+    tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    # -(-128) is -128 as `Int8`. Parts of the file were skipped, as if it were 128.
+    values = [-128, -5, 3, 127] * 5
+    expected = pl.DataFrame({"a": values}, schema={"a": pl.Int8})
+    expected.write_parquet(tmp_path / "data.parquet", row_group_size=4)
+    plmonkeypatch.setattr(_deferred, "_is_large_operation", IS_LARGE_OPERATION)
+    plmonkeypatch.setattr(_deferred, "_is_large", IS_LARGE)
+    df = pl.read_parquet(tmp_path / "data.parquet")
+    assert is_deferred(df)
+    a = pl.col("a")
+    for predicate in [-a > 0, a * 2 == 6, a + 100 < 0, (-a).is_between(-5, 5)]:
+        assert_frame_equal(df.filter(predicate), expected.filter(predicate))
+    assert_frame_equal(
+        df.with_columns(b=a * 3).filter(pl.col("b") < 0),
+        expected.with_columns(b=a * 3).filter(pl.col("b") < 0),
+    )
+
+
 @pytest.mark.parametrize("name", SAME_AS_IN_MEMORY)
 @pytest.mark.parametrize(
     "variables",

@@ -1,4 +1,7 @@
+use std::ops::RangeInclusive;
+
 use polars_core::prelude::*;
+use polars_core::scalar::Scalar;
 use polars_core::utils::get_numeric_upcast_supertype_lossless;
 use polars_utils::arena::{Arena, Node};
 use polars_utils::pl_str::PlSmallStr;
@@ -7,12 +10,16 @@ use super::{AExpr, IRFunctionExpr, ToFieldContext};
 use crate::dsl::Operator;
 use crate::plans::{DynLiteralValue, LiteralValue};
 
-/// An expression of one column that never puts two values in the other order.
+/// An expression of one column that never puts two values of `range` in the other order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderKeeping {
     pub column: PlSmallStr,
     /// Whether `a <= b` gives `f(a) <= f(b)`. Otherwise it gives `f(a) >= f(b)`.
     pub increasing: bool,
+    /// The values of the column, as physical integers, for which no step of the expression
+    /// overflows. Overflow wraps around, so other values can end up anywhere: as `i8`, `-x` is
+    /// -127 for 127 and -128 for -128.
+    pub range: RangeInclusive<i128>,
 }
 
 impl OrderKeeping {
@@ -20,10 +27,26 @@ impl OrderKeeping {
         self.increasing ^= flip;
         self
     }
+
+    /// The ends of `range` as values of the column, `None` where the dtype of the column has no
+    /// values beyond them.
+    pub fn limits(&self, column_dtype: &DataType) -> (Option<Scalar>, Option<Scalar>) {
+        let values = physical_values(column_dtype);
+        let scalar = |v: i128| {
+            let value = AnyValue::Int128(v).cast(column_dtype).into_static();
+            Scalar::new(column_dtype.clone(), value)
+        };
+        let (start, end) = (*self.range.start(), *self.range.end());
+        (
+            (start > *values.start()).then(|| scalar(start)),
+            (end < *values.end()).then(|| scalar(end)),
+        )
+    }
 }
 
 /// Whether `node` is an order-keeping expression of a single column. Null maps to null and other
-/// values to non-null values, and the expression cannot raise. Integer overflow is ignored.
+/// values to non-null values, and the expression cannot raise. Integer overflow does not raise,
+/// but the order is only kept in the `range` of the result.
 ///
 /// `schema` is the schema the expression is evaluated on.
 pub fn order_keeping_column(
@@ -31,28 +54,35 @@ pub fn order_keeping_column(
     arena: &Arena<AExpr>,
     schema: &Schema,
 ) -> Option<OrderKeeping> {
-    order_keeping_column_rec(node, arena, schema, 0)
+    order_keeping_column_rec(node, arena, schema, i128::MIN..=i128::MAX, 0)
 }
 
 /// Deeper expressions are not order-keeping, so that the dtype checks stay cheap.
 const MAX_DEPTH: usize = 16;
 
+/// `range` has the values of `node` that don't overflow in the steps after it.
 fn order_keeping_column_rec(
     node: Node,
     arena: &Arena<AExpr>,
     schema: &Schema,
+    range: RangeInclusive<i128>,
     depth: usize,
 ) -> Option<OrderKeeping> {
     if depth > MAX_DEPTH {
         return None;
     }
     let ae = arena.get(node);
-    let rec = |node: Node| order_keeping_column_rec(node, arena, schema, depth + 1);
+    let rec = |node: Node, range: RangeInclusive<i128>| {
+        order_keeping_column_rec(node, arena, schema, range, depth + 1)
+    };
 
     if let AExpr::Column(column) = ae {
-        return has_ordered_values(schema.get(column)?).then(|| OrderKeeping {
+        let dtype = schema.get(column)?;
+        let range = intersect(&range, &physical_values(dtype));
+        return (has_ordered_values(dtype) && !range.is_empty()).then(|| OrderKeeping {
             column: column.clone(),
             increasing: true,
+            range,
         });
     }
     let ctx = ToFieldContext::new(arena, schema);
@@ -61,6 +91,8 @@ fn order_keeping_column_rec(
     if !has_ordered_values(&dtype) {
         return None;
     }
+    let range = intersect(&range, &physical_values(&dtype));
+    let (start, end) = (*range.start(), *range.end());
 
     match ae {
         AExpr::Cast {
@@ -68,8 +100,11 @@ fn order_keeping_column_rec(
             dtype: to,
             options: _,
         } => {
-            let order_keeping = rec(*expr)?;
-            cast_keeps_order(&dtype_of(*expr)?, to).then_some(order_keeping)
+            let from = dtype_of(*expr)?;
+            if !cast_keeps_order(&from, to) {
+                return None;
+            }
+            rec(*expr, range_before_cast(range, &from, to))
         },
         AExpr::Function {
             input,
@@ -85,7 +120,8 @@ fn order_keeping_column_rec(
             if !can_negate {
                 return None;
             }
-            Some(rec(input)?.flip(true))
+            let range = end.saturating_neg()..=start.saturating_neg();
+            Some(rec(input, range)?.flip(true))
         },
         AExpr::BinaryExpr { left, op, right } => {
             let (left, right) = (*left, *right);
@@ -116,7 +152,15 @@ fn order_keeping_column_rec(
                     if !keeps_values {
                         return None;
                     }
-                    Some(rec(input)?.flip(subtracts_input))
+                    let value = physical_literal(literal, arena)?;
+                    let range = if subtracts_input {
+                        value.saturating_sub(end)..=value.saturating_sub(start)
+                    } else if *op == Operator::Minus {
+                        start.saturating_add(value)..=end.saturating_add(value)
+                    } else {
+                        start.saturating_sub(value)..=end.saturating_sub(value)
+                    };
+                    Some(rec(input, range)?.flip(subtracts_input))
                 },
                 Operator::Multiply | Operator::FloorDivide => {
                     let (input, factor) =
@@ -132,7 +176,12 @@ fn order_keeping_column_rec(
                     if !keeps_values {
                         return None;
                     }
-                    Some(rec(input)?.flip(factor < 0))
+                    let range = if *op == Operator::Multiply {
+                        range_before_multiply(range, factor)
+                    } else {
+                        range_before_divide(range, factor)
+                    };
+                    Some(rec(input, range)?.flip(factor < 0))
                 },
                 _ => None,
             }
@@ -152,6 +201,57 @@ fn has_ordered_values(dtype: &DataType) -> bool {
         #[cfg(feature = "dtype-duration")]
         DataType::Duration(_) => true,
         dt => dt.is_integer(),
+    }
+}
+
+/// The physical integers that `dtype` can hold, cut off at the ends of `i128`.
+fn physical_values(dtype: &DataType) -> RangeInclusive<i128> {
+    let dtype = dtype.to_physical();
+    let value = |v: PolarsResult<Scalar>| v.ok().and_then(|v| v.value().extract::<i128>());
+    value(dtype.min()).unwrap_or(i128::MIN)..=value(dtype.max()).unwrap_or(i128::MAX)
+}
+
+fn intersect(a: &RangeInclusive<i128>, b: &RangeInclusive<i128>) -> RangeInclusive<i128> {
+    *a.start().max(b.start())..=*a.end().min(b.end())
+}
+
+/// The values `x` for which `x * factor` is in `range`.
+fn range_before_multiply(range: RangeInclusive<i128>, factor: i128) -> RangeInclusive<i128> {
+    // `div_euclid` rounds down for a positive divisor.
+    let floor = |v: i128| v.saturating_mul(factor.signum()).div_euclid(factor.abs());
+    let ceil = |v: i128| -floor(v.saturating_neg());
+    if factor > 0 {
+        ceil(*range.start())..=floor(*range.end())
+    } else {
+        ceil(*range.end())..=floor(*range.start())
+    }
+}
+
+/// Values `x` for which `x / factor` is in `range`, however it is rounded.
+fn range_before_divide(range: RangeInclusive<i128>, factor: i128) -> RangeInclusive<i128> {
+    let start = range.start().saturating_mul(factor);
+    let end = range.end().saturating_mul(factor);
+    start.min(end)..=start.max(end)
+}
+
+/// Values of `from` that the cast maps into `range`.
+fn range_before_cast(
+    range: RangeInclusive<i128>,
+    from: &DataType,
+    to: &DataType,
+) -> RangeInclusive<i128> {
+    match (from, to) {
+        #[cfg(all(feature = "dtype-date", feature = "dtype-datetime"))]
+        (DataType::Date, DataType::Datetime(TimeUnit::Milliseconds, _)) => {
+            const MS_IN_DAY: i128 = 86_400_000;
+            range_before_multiply(range, MS_IN_DAY)
+        },
+        _ => match (time_unit(from), time_unit(to)) {
+            (Some(from), Some(to)) => {
+                range_before_divide(range, (to.nanoseconds() / from.nanoseconds()) as i128)
+            },
+            _ => range,
+        },
     }
 }
 
@@ -217,5 +317,15 @@ pub(crate) fn int_literal(node: Node, arena: &Arena<AExpr>) -> Option<i128> {
         AExpr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(v))) => Some(*v),
         AExpr::Literal(LiteralValue::Scalar(sc)) if sc.dtype().is_integer() => sc.value().extract(),
         _ => None,
+    }
+}
+
+/// The value of an integer or duration scalar literal, as physical integer.
+fn physical_literal(node: Node, arena: &Arena<AExpr>) -> Option<i128> {
+    match arena.get(node) {
+        AExpr::Literal(LiteralValue::Scalar(sc)) if sc.dtype().is_duration() => {
+            sc.value().extract()
+        },
+        _ => int_literal(node, arena),
     }
 }
