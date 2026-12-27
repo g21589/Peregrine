@@ -47,8 +47,10 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   of them at a time. If a program takes rows from all over the place many times, the contents are
   read into memory.
 - `sample()` and `df[indices]` first put the rows that end up near each other together, and then
-  order a part of them at a time. The DataFrames that `partition_by` and `group_by` divide the
-  rows into are only decompressed while they are used.
+  order a part of them at a time.
+- `for key, group in df.group_by("category")` and `partition_by` only work out which rows each group
+  has. That takes about two bytes per row, or three with many groups. The columns stay where they are,
+  and those that the program uses are read for a few groups at a time.
 - `unique`, `n_unique`, `is_duplicated` and the like first keep eight bytes per row, a hash of its
   values. Only rows with the same hash are then compared, and `unique` reads the rows that stay
   when they are needed.

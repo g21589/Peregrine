@@ -14,8 +14,10 @@ use polars_io::ipc::{IpcCompression, IpcStreamReader, IpcStreamWriter};
 use polars_io::{SerReader, SerWriter};
 use polars_utils::compression::ZstdLevel;
 
-pub use crate::codec::RowRef;
-use crate::codec::{CompressedBinary, CompressedPrimitive, compact, take_validity, validity_size};
+use crate::codec::{
+    CompressedBinary, CompressedPrimitive, compact, take_bits, take_validity, validity_size,
+};
+pub use crate::codec::{RowRef, RowRun, Rows};
 
 /// A [`DataFrame`] that is packed into less memory.
 ///
@@ -133,6 +135,28 @@ impl CompressedFrame {
     pub fn height(&self) -> usize {
         self.height
     }
+
+    /// Whether any row can be read without the others, which is so unless there are columns of
+    /// nested types.
+    pub fn is_indexable(&self) -> bool {
+        let mut values = self.columns.iter().map(|column| &column.values);
+        values.all(|values| match values {
+            Values::Primitive(_) | Values::Wide(..) | Values::Boolean(..) | Values::Binary(_) => {
+                true
+            },
+            Values::List { .. } | Values::Struct { .. } | Values::Ipc(_) | Values::Raw(_) => false,
+        })
+    }
+
+    /// Reads rows of the first column from frames with the same columns, which have to be
+    /// [indexable](Self::is_indexable).
+    ///
+    /// # Safety
+    /// The rows must be in-bounds.
+    pub unsafe fn take_first_column(frames: &[Self], rows: Rows) -> Column {
+        let chunks: Vec<_> = frames.iter().map(|frame| &frame.columns[0]).collect();
+        unsafe { CompressedColumn::take(&chunks, rows) }
+    }
 }
 
 /// Frames with the same columns that follow each other, of which any row can be read.
@@ -210,7 +234,7 @@ impl CompressedChunks {
                 let i = first.clone().position(|c| c.name == *name).unwrap();
                 let chunks: Vec<_> = self.chunks.iter().map(|chunk| &chunk.columns[i]).collect();
                 // SAFETY: `find` checks the bounds.
-                unsafe { CompressedColumn::take(&chunks, &rows) }
+                unsafe { CompressedColumn::take(&chunks, Rows::Single(&rows)) }
             })
             .collect();
         // SAFETY: the columns have a value for every row.
@@ -299,12 +323,15 @@ impl CompressedColumn {
 
     /// # Safety
     /// The rows must be in-bounds.
-    unsafe fn take(chunks: &[&Self], rows: &[RowRef]) -> Column {
+    unsafe fn take(chunks: &[&Self], rows: Rows) -> Column {
         let this = chunks[0];
         let physical = this.dtype.to_physical();
         let array: Box<dyn Array> = match &this.values {
             Values::Raw(_) => {
                 let chunks = unwrap_chunks!(chunks, Values::Raw(series) => series);
+                let Rows::Single(rows) = rows else {
+                    unimplemented!()
+                };
                 return take_raw(chunks, rows).into();
             },
             Values::Ipc(_) | Values::List { .. } | Values::Struct { .. } => {
@@ -331,14 +358,12 @@ impl CompressedColumn {
                 }
             },
             Values::Boolean(..) => {
-                let values = unwrap_chunks!(chunks, Values::Boolean(values, _) => values);
-                let bits = rows.iter().map(|at| unsafe {
-                    values[at.chunk as usize].get_bit_unchecked(at.row as usize)
-                });
+                let values = unwrap_chunks!(chunks, Values::Boolean(values, _) => Some(values));
+                let values = unsafe { take_bits(values, rows) };
                 let chunks = unwrap_chunks!(chunks, Values::Boolean(_, validity) => validity);
                 let validity = unsafe { take_validity(chunks, rows, |v| v.as_ref()) };
                 let dtype = physical.to_arrow(CompatLevel::newest());
-                BooleanArray::new(dtype, bits.collect(), validity).boxed()
+                BooleanArray::new(dtype, values, validity).boxed()
             },
             Values::Binary(_) => {
                 let chunks = unwrap_chunks!(chunks, Values::Binary(values) => values);
@@ -660,6 +685,23 @@ mod tests {
         assert_eq!(chunks.take(&rows[..5], &names[2..3]).shape(), (5, 1));
         assert_eq!(chunks.take(&rows[..5], &[]).shape(), (5, 0));
         assert_eq!(chunks.take(&[], &names).shape(), (0, names.len()));
+
+        for name in &names {
+            let column = df.select([name.as_str()]).unwrap();
+            let frame = CompressedFrame::new(&column);
+            let dtype = column.columns()[0].dtype();
+            let is_indexable = !dtype.is_nested() && !dtype.is_null();
+            assert_eq!(frame.is_indexable(), is_indexable, "{name}");
+            if is_indexable {
+                let rows: Vec<_> = (0..height as u32)
+                    .map(|i| i * 7919 % height as u32)
+                    .map(|row| RowRef { chunk: 0, row })
+                    .collect();
+                let taken =
+                    unsafe { CompressedFrame::take_first_column(&[frame], Rows::Single(&rows)) };
+                assert!(taken.equals_missing(expected.column(name).unwrap()));
+            }
+        }
     }
 
     #[test]
