@@ -3,16 +3,17 @@
 use std::io::Read;
 use std::mem::MaybeUninit;
 
+use super::options::CsvSeparator;
 use super::parser::next_line_position;
 #[cfg(feature = "decompress")]
 use super::parser::next_line_position_naive;
-use super::splitfields::SplitFields;
+use super::splitfields::LineFields;
 
 #[cfg(feature = "decompress")]
 fn decompress_impl<R: Read>(
     decoder: &mut R,
     n_rows: Option<usize>,
-    separator: u8,
+    separator: &CsvSeparator,
     quote_char: Option<u8>,
     eol_char: u8,
 ) -> Option<Vec<u8>> {
@@ -44,7 +45,7 @@ fn decompress_impl<R: Read>(
                     }
                     // now that we have enough, we compute the number of fields (also takes embedding into account)
                     expected_fields =
-                        SplitFields::new(&out, separator, quote_char, eol_char).count();
+                        LineFields::new(&out, separator, quote_char, eol_char).count();
                     break;
                 }
             }
@@ -88,7 +89,7 @@ fn decompress_impl<R: Read>(
 pub(crate) fn decompress(
     bytes: &[u8],
     n_rows: Option<usize>,
-    separator: u8,
+    separator: &CsvSeparator,
     quote_char: Option<u8>,
     eol_char: u8,
 ) -> Option<Vec<u8>> {

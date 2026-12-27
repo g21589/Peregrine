@@ -27,7 +27,9 @@ mod splitfields;
 pub mod streaming;
 mod utils;
 
-pub use options::{CommentPrefix, CsvEncoding, CsvParseOptions, CsvReadOptions, NullValues};
+pub use options::{
+    CommentPrefix, CsvEncoding, CsvParseOptions, CsvReadOptions, CsvSeparator, NullValues,
+};
 pub use parser::{
     SplitLines, complete_rows_len, count_rows, count_rows_from_reader_par,
     count_rows_from_slice_par,

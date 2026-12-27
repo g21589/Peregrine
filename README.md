@@ -1413,6 +1413,8 @@ sums of floats and what is computed from them (see
   row in a `LazyFrame` of Polars, and all rows in a `DataFrame`. Peregrine always counts all rows.
 - `df.select(pl.int_ranges(0, 3))`, and other functions that make lists of constants only, give one
   row. Polars repeats it for each part of a DataFrame that was read in several parts.
+- `read_csv` and `scan_csv` also take a `separator` of several characters, such as `||`. Polars
+  raises an error.
 - `pl.__version__` is the version of Peregrine. Programs that compare it with a version of Polars
   should use `pl.__polars_version__`, or `pereg.as_polars`.
 - There is no 64-bit runtime (`polars[rt64]`), so a frame holds at most 4.29 billion rows.

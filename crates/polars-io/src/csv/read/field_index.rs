@@ -1,5 +1,7 @@
 use polars_utils::clmul::prefix_xorsum_inclusive;
 
+use super::options::CsvSeparator;
+
 const BLOCK_SIZE: usize = 64;
 
 /// Position of a field relative to the start of a batch of lines.
@@ -38,9 +40,133 @@ impl FieldPos {
     }
 }
 
+/// A separator that is found with 64 byte masks.
+trait MaskedSeparator {
+    /// Returns a mask of the last bytes of the separators in `block`, which holds the 64 bytes
+    /// of `bytes` from `block_start` on, or fewer at the end. `bytes` must start a line, whose
+    /// blocks must be passed in order, with the same `min_end`, which is 0 at first.
+    fn last_bytes(
+        &self,
+        bytes: &[u8],
+        block_start: usize,
+        block: &[u8; BLOCK_SIZE],
+        min_end: &mut usize,
+    ) -> u64;
+
+    /// Returns the end of a field from the last byte of what ends it.
+    fn field_end(&self, last_byte: usize, is_eol: bool) -> usize;
+}
+
+impl MaskedSeparator for u8 {
+    #[inline(always)]
+    fn last_bytes(
+        &self,
+        _bytes: &[u8],
+        _block_start: usize,
+        block: &[u8; BLOCK_SIZE],
+        _min_end: &mut usize,
+    ) -> u64 {
+        eq_mask(block, *self)
+    }
+
+    #[inline(always)]
+    fn field_end(&self, last_byte: usize, _is_eol: bool) -> usize {
+        last_byte
+    }
+}
+
+/// A separator of two or more bytes, which are neither the quote char nor the end of line char.
+struct MultiByteSeparator<'a> {
+    separator: &'a [u8],
+    /// Whether two occurrences can overlap, as those of `||` do in `|||`.
+    can_overlap: bool,
+}
+
+impl<'a> MultiByteSeparator<'a> {
+    fn new(separator: &'a [u8]) -> Self {
+        Self {
+            separator,
+            can_overlap: (1..separator.len()).any(|i| separator.starts_with(&separator[i..])),
+        }
+    }
+
+    /// Drops the occurrences that overlap with an earlier one. Those within quotes do not matter
+    /// here, as a quote char lies between them and all others.
+    #[inline]
+    fn without_overlaps(&self, mask: u64, block_start: usize, min_end: &mut usize) -> u64 {
+        let mut rest = mask;
+        let mut kept = 0;
+        while rest != 0 {
+            let end = block_start + rest.trailing_zeros() as usize;
+            if end >= *min_end {
+                kept |= rest.isolate_lowest_one();
+                *min_end = end + self.separator.len();
+            }
+            rest &= rest - 1;
+        }
+        kept
+    }
+}
+
+impl MaskedSeparator for MultiByteSeparator<'_> {
+    #[inline(always)]
+    fn last_bytes(
+        &self,
+        bytes: &[u8],
+        block_start: usize,
+        block: &[u8; BLOCK_SIZE],
+        min_end: &mut usize,
+    ) -> u64 {
+        let (last, others) = self.separator.split_last().unwrap();
+        let mut mask = eq_mask(block, *last);
+        for (i, c) in others.iter().rev().enumerate() {
+            if mask == 0 {
+                return 0;
+            }
+            // Look for this byte as far before the block as it is before the last one.
+            let distance = i + 1;
+            mask &= match block_start.checked_sub(distance) {
+                Some(start) => match bytes.get(start..start + BLOCK_SIZE) {
+                    Some(block) => eq_mask(block.try_into().unwrap(), *c),
+                    None => eq_mask(&padded_block(&bytes[start..]), *c),
+                },
+                // The bytes before the start of the line are not part of a separator.
+                None => {
+                    let n_before = distance - block_start;
+                    let block = padded_block(&bytes[..bytes.len().min(BLOCK_SIZE)]);
+                    eq_mask(&block, *c)
+                        .checked_shl(n_before as u32)
+                        .unwrap_or(0)
+                },
+            };
+        }
+        if self.can_overlap {
+            mask = self.without_overlaps(mask, block_start, min_end);
+        }
+        mask
+    }
+
+    #[inline(always)]
+    fn field_end(&self, last_byte: usize, is_eol: bool) -> usize {
+        if is_eol {
+            last_byte
+        } else {
+            last_byte + 1 - self.separator.len()
+        }
+    }
+}
+
+/// Returns a block that starts with `bytes`, of which there are at most 64, followed by zeros.
+#[inline]
+fn padded_block(bytes: &[u8]) -> [u8; BLOCK_SIZE] {
+    let mut block = [0u8; BLOCK_SIZE];
+    block[..bytes.len()].copy_from_slice(bytes);
+    block
+}
+
 /// Finds the projected fields of whole lines with 64 byte masks.
 pub(super) struct LineIndexer<'a> {
-    pub separator: u8,
+    pub separator: &'a CsvSeparator,
     pub eol_char: u8,
     pub quote_char: u8,
     pub quoting: bool,
@@ -88,6 +214,42 @@ impl LineIndexer<'_> {
         max_batch_bytes: usize,
         max_fields: usize,
     ) -> (usize, u32) {
+        // Each kind of separator has code of its own, so that a single byte costs nothing extra.
+        match self.separator {
+            CsvSeparator::Single(c) => self.index_lines_impl(
+                *c,
+                bytes,
+                batch_offset,
+                fields,
+                max_lines,
+                max_batch_bytes,
+                max_fields,
+            ),
+            CsvSeparator::Multi(s) => self.index_lines_impl(
+                MultiByteSeparator::new(s.as_bytes()),
+                bytes,
+                batch_offset,
+                fields,
+                max_lines,
+                max_batch_bytes,
+                max_fields,
+            ),
+        }
+    }
+
+    // Inlined into the caller, this is up to 10% slower.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn index_lines_impl(
+        &self,
+        separator: impl MaskedSeparator,
+        bytes: &[u8],
+        batch_offset: usize,
+        fields: &mut Vec<FieldPos>,
+        max_lines: u32,
+        max_batch_bytes: usize,
+        max_fields: usize,
+    ) -> (usize, u32) {
         let projection = self.projection;
         let mut lines = 0u32;
         let mut line_start = 0;
@@ -101,6 +263,7 @@ impl LineIndexer<'_> {
         // Bit 0 is set if a quote char at the start of the block may open a quoted field.
         let mut valid_open_carry = 1u64;
 
+        let mut min_separator_end = 0;
         let mut tail = [0u8; BLOCK_SIZE];
         let mut block_start = 0;
         while block_start < bytes.len() {
@@ -113,7 +276,8 @@ impl LineIndexer<'_> {
                 },
             };
 
-            let separators = eq_mask(block, self.separator) & in_bounds;
+            let separators =
+                separator.last_bytes(bytes, block_start, block, &mut min_separator_end) & in_bounds;
             let eols = eq_mask(block, self.eol_char) & in_bounds;
             let mut ends = separators | eols;
             let mut line_ends = eols;
@@ -140,7 +304,8 @@ impl LineIndexer<'_> {
                 let end = block_start + bit;
 
                 if field_idx == next_projected {
-                    let mut field_end = end;
+                    let is_eol = (line_ends >> bit) & 1 != 0;
+                    let mut field_end = separator.field_end(end, is_eol);
                     if field_end > field_start && bytes[field_end - 1] == b'\r' {
                         field_end -= 1;
                     }
