@@ -1,20 +1,41 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title desc">
 <title id="title">Peregrine</title>
-<desc id="desc">The head of a peregrine falcon on white. The bars on its breast are filled to a fifth.</desc>
+<desc id="desc">A falcon seen from above, made of the columns of a table, in a toothed ring on white.</desc>
+<linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="84" y1="0" x2="428" y2="0">
+<stop offset="0" stop-color="#4f9ffc"/>
+<stop offset="1" stop-color="#1259c4"/>
+</linearGradient>
 <rect x="3" y="3" width="506" height="506" rx="112" fill="#ffffff" stroke="#d9dee5" stroke-width="6"/>
-<!-- The bars on the breast: all rows, and the fifth of the memory that they should take. -->
-<g fill="none" stroke-width="24" stroke-linecap="round">
-<path stroke="#cfe2fb" d="M196 358H352M178 396H378M150 434H390"/>
-<path stroke="#257de0" d="M196 358H208M178 396H198.8M150 434H178.8"/>
+<!-- Ring with 30 teeth -->
+<path fill="#16283f" fill-rule="evenodd" stroke="#16283f" stroke-width="5" stroke-linejoin="round" d="M241.6 34.5L251 19.1L261 19.1L270.4 34.5L288 36.3L300.4 23.2L310.1 25.3L316.1 42.3L332.9 47.8L347.8 37.5L356.9 41.6L359.3 59.5L374.6 68.3L391.3 61.4L399.3 67.2L397.9 85.2L411 97.1L428.8 93.8L435.4 101.1L430.3 118.5L440.7 132.8L458.7 133.2L463.7 141.8L455.1 157.7L462.2 173.8L479.8 178.1L482.9 187.5L471.1 201.2L474.8 218.5L491.1 226.3L492.2 236.2L477.8 247.2L477.8 264.8L492.2 275.8L491.1 285.7L474.8 293.5L471.1 310.8L482.9 324.5L479.8 333.9L462.2 338.2L455.1 354.3L463.7 370.2L458.7 378.8L440.7 379.2L430.3 393.5L435.4 410.9L428.8 418.2L411 414.9L397.9 426.8L399.3 444.8L391.3 450.6L374.6 443.7L359.3 452.5L356.9 470.4L347.8 474.5L332.9 464.2L316.1 469.7L310.1 486.7L300.4 488.8L288 475.7L270.4 477.5L261 492.9L251 492.9L241.6 477.5L224 475.7L211.6 488.8L201.9 486.7L195.9 469.7L179.1 464.2L164.2 474.5L155.1 470.4L152.7 452.5L137.4 443.7L120.7 450.6L112.7 444.8L114.1 426.8L101 414.9L83.2 418.2L76.6 410.9L81.7 393.5L71.3 379.2L53.3 378.8L48.3 370.2L56.9 354.3L49.8 338.2L32.2 333.9L29.1 324.5L40.9 310.8L37.2 293.5L20.9 285.7L19.8 275.8L34.2 264.8L34.2 247.2L19.8 236.2L20.9 226.3L37.2 218.5L40.9 201.2L29.1 187.5L32.2 178.1L49.8 173.8L56.9 157.7L48.3 141.8L53.3 133.2L71.3 132.8L81.7 118.5L76.6 101.1L83.2 93.8L101 97.1L114.1 85.2L112.7 67.2L120.7 61.4L137.4 68.3L152.7 59.5L155.1 41.6L164.2 37.5L179.1 47.8L195.9 42.3L201.9 25.3L211.6 23.2L224 36.3ZM459 256A203 203 0 1 0 53 256A203 203 0 1 0 459 256Z"/>
+<!-- Falcon, flying up: 13 columns in chunks, from the left to the right wing tip -->
+<g fill="url(#blue)">
+<rect x="84" y="232" width="20" height="68" rx="5"/>
+<rect x="111" y="176" width="20" height="48" rx="5"/>
+<rect x="111" y="231" width="20" height="35" rx="5"/>
+<rect x="138" y="145" width="20" height="39" rx="5"/>
+<rect x="138" y="191" width="20" height="63" rx="5"/>
+<rect x="165" y="130" width="20" height="84" rx="5"/>
+<rect x="165" y="221" width="20" height="53" rx="5"/>
+<rect x="192" y="136" width="20" height="60" rx="5"/>
+<rect x="192" y="203" width="20" height="95" rx="5"/>
+<rect x="219" y="148" width="20" height="92" rx="5"/>
+<rect x="219" y="247" width="20" height="67" rx="5"/>
+<rect x="219" y="321" width="20" height="57" rx="5"/>
+<rect x="246" y="96" width="20" height="88" rx="5"/>
+<rect x="246" y="191" width="20" height="127" rx="5"/>
+<rect x="246" y="325" width="20" height="85" rx="5"/>
+<rect x="273" y="148" width="20" height="92" rx="5"/>
+<rect x="273" y="247" width="20" height="67" rx="5"/>
+<rect x="273" y="321" width="20" height="57" rx="5"/>
+<rect x="300" y="136" width="20" height="60" rx="5"/>
+<rect x="300" y="203" width="20" height="95" rx="5"/>
+<rect x="327" y="130" width="20" height="84" rx="5"/>
+<rect x="327" y="221" width="20" height="53" rx="5"/>
+<rect x="354" y="145" width="20" height="39" rx="5"/>
+<rect x="354" y="191" width="20" height="63" rx="5"/>
+<rect x="381" y="176" width="20" height="48" rx="5"/>
+<rect x="381" y="231" width="20" height="35" rx="5"/>
+<rect x="408" y="232" width="20" height="68" rx="5"/>
 </g>
-<!-- Hood, nape and moustache. The cheek and the throat are the white of the background. -->
-<path fill="#16283f" d="M366 158C334 100 284 66 224 66C142 66 86 126 86 208C86 288 92 356 60 424C116 412 152 370 160 310C165 274 172 246 197 237C221 229 240 243 244 272C248 302 250 330 268 356C300 330 318 298 322 258C340 200 352 180 366 158Z"/>
-<!-- Beak -->
-<path fill="#ffb21a" d="M358 145C374 146 384 148 397 153C384 176 381 210 388 242C362 238 341 246 321 262C322 214 333 176 358 145Z"/>
-<path fill="#16283f" d="M396 153C428 164 446 188 448 220C449 243 444 262 434 278C427 258 411 245 387 242C380 210 383 176 396 153Z"/>
-<!-- Eye, under the brow -->
-<circle cx="282" cy="176" r="36" fill="#ffb21a"/>
-<circle cx="282" cy="176" r="25" fill="#0b1420"/>
-<circle cx="292" cy="172" r="7.5" fill="#ffffff"/>
-<path fill="#16283f" d="M236 143L330 162L324 126L250 116Z"/>
 </svg>
