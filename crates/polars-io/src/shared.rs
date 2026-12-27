@@ -43,8 +43,8 @@ pub trait ArrowReader {
     fn next_record_batch(&mut self) -> PolarsResult<Option<RecordBatch>>;
 }
 
-#[cfg(any(feature = "ipc", feature = "avro", feature = "ipc_streaming",))]
 /// Calls `push` with one DataFrame after another.
+#[cfg(any(feature = "ipc", feature = "avro", feature = "ipc_streaming",))]
 pub(crate) fn read_frames<R: ArrowReader>(
     mut reader: R,
     n_rows: Option<usize>,
@@ -89,6 +89,7 @@ pub(crate) fn read_frames<R: ArrowReader>(
     Ok(())
 }
 
+#[cfg(any(feature = "ipc", feature = "avro", feature = "ipc_streaming",))]
 pub(crate) fn finish_reader<R: ArrowReader>(
     reader: R,
     rechunk: bool,

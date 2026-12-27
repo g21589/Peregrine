@@ -68,8 +68,9 @@ impl PyLazyFrame {
         ))
     }
 
-    fn with_frame_function(&self, function: Py<PyAny>) -> Self {
-        self.ldf.read().with_frame_function(function).into()
+    fn with_frame_function(&self, input: PyLazyFrame, function: Py<PyAny>) -> Self {
+        let input = input.ldf.into_inner();
+        self.ldf.read().with_frame_function(input, function).into()
     }
 }
 

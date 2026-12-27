@@ -33,6 +33,13 @@ KNOWN_DIFFERENCES = {
         )
         for mode in ("in_memory", "partitioned")
     },
+    **{
+        "tests.unit.streaming.test_streaming"
+        f"::test_streaming_int_range_over_length[{length}-Int32]": (
+            "expects a function on whole columns in the plan, but Peregrine makes the range in parts"
+        )
+        for length in ("len", "count")
+    },
 }
 
 

@@ -113,11 +113,13 @@ impl RankNode {
             // SAFETY: the parts are not moved or freed while this is in use.
             .map(|part| unsafe { SyncPtr::new(part.as_mut_ptr()) })
             .collect();
-        let write = |row: IdxSize, rank: usize| {
+        let target = |row: IdxSize| {
             let (part, i) = (row as usize / ROWS_PER_PART, row as usize % ROWS_PER_PART);
-            // SAFETY: the row is in this part, and every row is in one bucket.
-            unsafe { targets[part].get().add(i).write(rank as IdxSize) };
+            // SAFETY: the row is in this part.
+            unsafe { targets[part].get().add(i) }
         };
+        // SAFETY: every row is in one bucket.
+        let write = |row: IdxSize, rank: usize| unsafe { target(row).write(rank as IdxSize) };
 
         let heights = sort.heights();
         let mut start = 0;
@@ -196,17 +198,20 @@ impl RankNode {
                     (before - n) as IdxSize
                 })
                 .collect();
-            let bucket_of = sort.buckets.bucket_of_rows();
-            let parts = parts.par_iter_mut();
-            parts
-                .zip(bucket_of.par_chunks(ROWS_PER_PART))
-                .for_each(|(ranks, buckets)| {
-                    for (rank, bucket) in ranks.iter_mut().zip(buckets) {
-                        if *rank > 0 {
-                            *rank += offsets[*bucket as usize];
+            offsets.par_iter().enumerate().for_each(|(bucket, offset)| {
+                for first in (0..heights[bucket]).step_by(ROWS_PER_STEP) {
+                    let range = first..heights[bucket].min(first + ROWS_PER_STEP);
+                    for row in sort.buckets.rows(bucket, range) {
+                        // SAFETY: the row is in this part, and every row is in one bucket.
+                        unsafe {
+                            let rank = target(row);
+                            if *rank > 0 {
+                                *rank += offset;
+                            }
                         }
                     }
-                });
+                }
+            });
         }
         Ranks {
             parts: parts.into_iter().map(Mutex::new).collect(),

@@ -146,14 +146,16 @@ impl LazyFrame {
         })
     }
 
-    /// Replaces the function that [`LazyFrame::frame_function_call`] returns.
-    pub fn with_frame_function(&self, function: Py<PyAny>) -> LazyFrame {
+    /// Replaces the input and the function that [`LazyFrame::frame_function_call`] returns.
+    pub fn with_frame_function(&self, input: LazyFrame, function: Py<PyAny>) -> LazyFrame {
         let mut ldf = self.clone();
+        ldf.cached_arena = Default::default();
         if let DslPlan::MapFunction {
+            input: old_input,
             function: DslFunction::OpaquePython(udf),
-            ..
         } = &mut ldf.logical_plan
         {
+            *old_input = Arc::new(input.logical_plan);
             udf.function = PythonObject(function);
         }
         ldf

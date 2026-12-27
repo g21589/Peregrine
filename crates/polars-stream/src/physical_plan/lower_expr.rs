@@ -2471,13 +2471,12 @@ fn lower_exprs_with_ctx(
                     transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(tmp_name)));
                 },
                 IRAggExpr::Implode { input: values, .. }
-                    if !matches!(
-                        ctx.expr_arena.get(values).to_dtype(&ToFieldContext::new(
+                    if !(ctx.expr_arena.get(values))
+                        .to_dtype(&ToFieldContext::new(
                             ctx.expr_arena,
-                            input.output_schema(ctx.phys_sm)
-                        ))?,
-                        DataType::Object(_)
-                    ) =>
+                            input.output_schema(ctx.phys_sm),
+                        ))?
+                        .is_object() =>
                 {
                     let (stream, expr) = lower_into_one_row(input, values, OneRowKind::List, ctx)?;
                     input_streams.insert(stream);

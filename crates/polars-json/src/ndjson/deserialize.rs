@@ -5,6 +5,10 @@ use simd_json::BorrowedValue;
 use super::*;
 use crate::json::ordered::TapeGuide;
 
+/// So many bytes of rows are parsed at a time. The parsed values take several times the memory of the
+/// text, in many small allocations.
+const BYTES_AT_ONCE: usize = 1 << 18;
+
 /// Deserializes an iterator of rows into an [`Array`][Array] of [`DataType`].
 ///
 /// If `guide` is given, rows are parsed with [`tape_to_value`] to keep the source order of
@@ -26,11 +30,11 @@ pub fn deserialize_iter<'a>(
     count: usize,
     allow_extra_fields_in_struct: bool,
 ) -> PolarsResult<ArrayRef> {
-    // The rows are parsed as one JSON array.
+    // Rows that are parsed at a time are one JSON array.
     let guide_dtype = guide.map(|guide| guide.clone().to_large_list(true));
     let guide = guide_dtype.as_ref().map(TapeGuide::new);
     let mut arr: Vec<Box<dyn Array>> = Vec::new();
-    let mut buf = Vec::with_capacity(std::cmp::min(buf_size + count + 2, u32::MAX as usize));
+    let mut buf = Vec::with_capacity(std::cmp::min(buf_size + count + 2, BYTES_AT_ONCE));
     buf.push(b'[');
 
     fn _deserializer(
@@ -64,7 +68,7 @@ pub fn deserialize_iter<'a>(
         buf.push(b',');
 
         let next_row_length = row_iter.peek().map(|row| row.len()).unwrap_or(0);
-        if buf.len() + next_row_length >= u32::MAX as usize {
+        if buf.len() + next_row_length >= BYTES_AT_ONCE {
             let _ = buf.pop();
             buf.push(b']');
             arr.push(_deserializer(

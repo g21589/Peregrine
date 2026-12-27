@@ -88,6 +88,33 @@ pub mod prefetch {
         madvise(slice, libc::MADV_POPULATE_READ);
     }
 
+    /// Removes a part of a mapped file from the memory of this process, with `MADV_DONTNEED`. It is
+    /// mapped again when it is read. This is a no-op on non-unix systems, and if `part` is not in
+    /// `mapped`.
+    ///
+    /// # Safety
+    /// `mapped` must be a whole file that is mapped and not written to. Other memory would lose what
+    /// is in it.
+    pub unsafe fn release_mapped(#[allow(unused)] part: &[u8], #[allow(unused)] mapped: &[u8]) {
+        #[cfg(target_family = "unix")]
+        {
+            // Linux maps the pages around the one that is read as well, in windows of this size.
+            const WINDOW: usize = 1 << 16;
+
+            let mapped_at = mapped.as_ptr_range();
+            let part_at = part.as_ptr_range();
+            if part_at.start < mapped_at.start || part_at.end > mapped_at.end {
+                return;
+            }
+            let start = part_at.start as usize / WINDOW * WINDOW;
+            let end = (part_at.end as usize).next_multiple_of(WINDOW);
+            let mapped_start = mapped_at.start as usize;
+            let start = start.saturating_sub(mapped_start);
+            let end = (end - mapped_start).min(mapped.len());
+            madvise(&mapped[start..end], libc::MADV_DONTNEED);
+        }
+    }
+
     /// Forcibly reads at least one byte each page.
     pub fn force_populate_read(slice: &[u8]) {
         for i in (0..slice.len()).step_by(*PAGE_SIZE) {
@@ -190,5 +217,24 @@ pub mod prefetch {
         }
 
         memory_prefetch_func
+    }
+}
+
+#[cfg(all(test, feature = "mmap", target_family = "unix"))]
+mod tests {
+    use super::prefetch::release_mapped;
+    use crate::mmap::Mmap;
+
+    #[test]
+    fn test_release_mapped() {
+        let path = std::env::current_exe().unwrap();
+        let content = std::fs::read(&path).unwrap();
+        let mapped = unsafe { Mmap::map(&std::fs::File::open(path).unwrap()) }.unwrap();
+        let len = content.len();
+        for part in [0..0, 0..10, 100..200_000, len - 1..len, len..len, 0..len] {
+            assert!(mapped[..] == content[..]);
+            unsafe { release_mapped(&mapped[part], &mapped) };
+        }
+        assert!(mapped[..] == content[..]);
     }
 }

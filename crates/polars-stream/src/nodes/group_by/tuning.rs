@@ -160,8 +160,8 @@ impl GroupByTuning {
 
     /// The number of partitions: enough for every pipeline to have work, and enough that the
     /// results of any `2 * num_pipelines` partitions fit in `memory_limit`, in what the
-    /// pre-aggregates leave of the memory budget, and in [`PARTITION_MEMORY_PER_PIPELINE`]. Above `num_pipelines` it is a
-    /// multiple of `num_pipelines`.
+    /// pre-aggregates leave of the memory budget, and in [`PARTITION_MEMORY_PER_PIPELINE`]. Above
+    /// `num_pipelines` it is a multiple of `num_pipelines`.
     pub fn num_partitions(
         &self,
         stats: &InputStats,

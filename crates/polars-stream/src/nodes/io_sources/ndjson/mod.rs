@@ -95,12 +95,18 @@ impl FileReader for NDJsonFileReader {
         // Initialize.
         let mut init_data = self.init_data.clone().unwrap();
         let is_negative_slice = matches!(args.pre_slice, Some(Slice::Negative { .. }));
-        if is_negative_slice
+        // A mapped file can be read by all pipelines at the same time, and from its end. The lines of
+        // `scan_lines` are not copied, so they would keep the file mapped.
+        let releases_pages = cfg!(target_family = "unix")
+            && matches!(self.chunk_reader_builder, ChunkReaderBuilder::NDJson { .. })
+            && matches!(&self.scan_source, ScanSource::Path(path) if !path.has_scheme());
+        let mut mapped_file = None;
+        if (is_negative_slice || releases_pages)
             && init_data.compression.is_none()
             && matches!(init_data.byte_source.as_ref(), DynByteSource::File(_))
         {
-            // The file is read from its end, as far as that is needed, and not in chunks.
             let file = self.scan_source.as_scan_source_ref().to_memslice()?;
+            mapped_file = releases_pages.then(|| file.clone());
             init_data.byte_source = Arc::new(DynByteSource::from(file));
             self.chunk_prefetch_sync.current_all_spawned = None;
         }
@@ -338,6 +344,7 @@ impl FileReader for NDJsonFileReader {
 
                         chunk_reader,
                         count_rows_fn,
+                        mapped_file: mapped_file.clone(),
 
                         line_batch_rx,
                         output_port: if is_empty_slice {
@@ -457,6 +464,7 @@ impl FileReader for NDJsonFileReader {
                 compression,
                 uncompressed_file_size_hint,
                 use_async_prefetch,
+                in_place: mapped_file.is_some(),
                 num_pipelines,
                 verbose,
             }

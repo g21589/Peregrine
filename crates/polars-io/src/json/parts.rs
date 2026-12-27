@@ -1,6 +1,6 @@
 //! Reads an array of JSON objects one part after another.
 
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 

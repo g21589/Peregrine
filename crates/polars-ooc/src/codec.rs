@@ -327,8 +327,10 @@ pub trait Packable: NativeType {
     fn num_decimals(_values: &[Self]) -> Option<u8> {
         None
     }
-    fn to_decimal(self, _factor: f64) -> Option<u64> {
-        None
+    /// Writes the values as decimals to `out`, of which the first are as long as `values`. Returns
+    /// whether all are exact.
+    fn write_decimals(_values: &[Self], _factor: f64, _out: &mut [u64]) -> bool {
+        false
     }
     fn decode(bits: u64, _num_decimals: u8) -> Self {
         Self::from_bits(bits)
@@ -364,6 +366,11 @@ const MAX_DECIMALS: u8 = 6;
 const FACTORS: [f64; MAX_DECIMALS as usize + 1] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6];
 /// Integers up to this size and their neighbors are exact in a float.
 const MAX_DECIMAL: f64 = (1u64 << 51) as f64;
+/// The sum of this and an integer up to that size has the integer in its last bits. Other than
+/// casts, this works for four values at a time.
+const INTEGER_OFFSET: f64 = (3u64 << 51) as f64;
+/// From the bits of such a sum to an unsigned integer that has the same order as the signed one.
+const TO_UNSIGNED: u64 = (1u64 << 63).wrapping_sub(INTEGER_OFFSET.to_bits());
 
 macro_rules! packable_float {
     ($t:ty) => {
@@ -379,26 +386,33 @@ macro_rules! packable_float {
             }
 
             fn num_decimals(values: &[Self]) -> Option<u8> {
-                (0..=MAX_DECIMALS).find(|n| {
-                    let factor = FACTORS[*n as usize];
-                    values.iter().all(|v| v.to_decimal(factor).is_some())
-                })
+                let mut decimals = [0; BLOCK];
+                (0..=MAX_DECIMALS)
+                    .find(|n| Self::write_decimals(values, FACTORS[*n as usize], &mut decimals))
             }
 
-            #[inline(always)]
-            fn to_decimal(self, factor: f64) -> Option<u64> {
-                let decimal = (self as f64 * factor).round_ties_even();
-                let integer = decimal as i64;
-                // Fails for NaN and negative zero too.
-                (decimal.abs() <= MAX_DECIMAL
-                    && <$t>::to_bits((integer as f64 / factor) as $t) == <$t>::to_bits(self))
-                .then_some(integer as u64 ^ (1 << 63))
+            fn write_decimals(values: &[Self], factor: f64, out: &mut [u64]) -> bool {
+                let mut are_exact = true;
+                for (out, value) in out.iter_mut().zip(values) {
+                    // The addition makes negative zero positive, so that it is not exact.
+                    let decimal = (*value as f64 * factor).round_ties_even() + 0.0;
+                    // Fails for NaN too.
+                    are_exact &= (decimal.abs() <= MAX_DECIMAL)
+                        & (<$t>::to_bits((decimal / factor) as $t) == <$t>::to_bits(*value));
+                    *out = (decimal + INTEGER_OFFSET)
+                        .to_bits()
+                        .wrapping_add(TO_UNSIGNED);
+                }
+                are_exact
             }
 
             #[inline(always)]
             fn decode(bits: u64, num_decimals: u8) -> Self {
                 match FACTORS.get(num_decimals as usize) {
-                    Some(factor) => ((bits ^ (1 << 63)) as i64 as f64 / factor) as $t,
+                    Some(factor) => {
+                        let sum = f64::from_bits(bits.wrapping_sub(TO_UNSIGNED));
+                        ((sum - INTEGER_OFFSET) / factor) as $t
+                    },
                     None => <Self as Packable>::from_bits(bits),
                 }
             }
@@ -436,14 +450,7 @@ impl Ints {
 
             let buffer = &mut buffer[..block.len()];
             if let Some(n) = num_decimals {
-                let factor = FACTORS[n as usize];
-                let mut is_exact = true;
-                for (out, value) in buffer.iter_mut().zip(block) {
-                    let decimal = value.to_decimal(factor);
-                    is_exact &= decimal.is_some();
-                    *out = decimal.unwrap_or(0);
-                }
-                if is_exact {
+                if T::write_decimals(block, FACTORS[n as usize], buffer) {
                     out.push(buffer, n);
                     continue;
                 }
@@ -463,6 +470,8 @@ impl Ints {
             if num_decimals == NOT_DECIMAL {
                 out.extend(values.iter().map(|v| T::from_bits(*v)))
             } else {
+                // Known before the loop, this divides four values at a time.
+                assert!(num_decimals <= MAX_DECIMALS);
                 out.extend(values.iter().map(|v| T::decode(*v, num_decimals)))
             }
         });
@@ -487,7 +496,7 @@ unsafe fn prefetch<'a>(rows: &[RowRef], i: usize, ints: impl Fn(usize) -> &'a In
 /// The values that tell whether they repeat.
 const SAMPLED_NUMBERS: usize = 1024;
 /// With random values from a set, more different ones in the sample are from too large a set.
-const MAX_DIFFERENT_NUMBERS: usize = 1000;
+const MAX_DIFFERENT_NUMBERS: usize = 950;
 
 pub struct CompressedPrimitive {
     /// The values, or their numbers in `dictionary`.
@@ -1628,8 +1637,16 @@ mod tests {
             5e-324,
         ];
         roundtrip(special.map(Some).to_vec());
+        // The largest integers that are stored as such, and larger ones.
+        let large = (0..3000).map(|i| ((1i64 << 51) + i % 9 - 4) as f64);
+        roundtrip(large.clone().map(Some).collect());
+        roundtrip(large.map(|v| Some(-v)).collect());
+        roundtrip((0..5000).map(|i| Some((1000 - i) as f32 / 4.0)).collect());
         // One value in a block of decimals that is not one.
-        for value in special {
+        for value in special
+            .into_iter()
+            .chain([MAX_DECIMAL, -MAX_DECIMAL, 0.1 + 0.2])
+        {
             let mut values = vec![Some(1.25); 3000];
             values[1500] = Some(value);
             values[2500] = None;

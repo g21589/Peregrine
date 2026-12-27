@@ -17,11 +17,28 @@ pub fn boolean_to_primitive<T>(from: &BooleanArray) -> PrimitiveArray<T>
 where
     T: NativeType + num_traits::One,
 {
-    let values = from
-        .values()
-        .iter()
-        .map(|x| if x { T::one() } else { T::default() })
-        .collect::<Vec<_>>();
+    const BITS: usize = u64::BITS as usize;
+
+    let mut values = vec![T::default(); from.len()];
+    let mut parts = values.chunks_mut(BITS);
+    let mut words = from.values().fast_iter_u64();
+    let write = |values: &mut [T], word: u64| {
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = if (word >> i) & 1 != 0 {
+                T::one()
+            } else {
+                T::default()
+            };
+        }
+    };
+    for (word, values) in (&mut words).zip(&mut parts) {
+        let values: &mut [T; BITS] = values.try_into().unwrap();
+        write(values, word);
+    }
+    let (rest, _) = words.remainder();
+    for (values, word) in parts.zip(rest) {
+        write(values, word);
+    }
 
     PrimitiveArray::<T>::new(T::PRIMITIVE.into(), values.into(), from.validity().cloned())
 }
@@ -48,4 +65,27 @@ pub fn boolean_to_binaryview(from: &BooleanArray) -> BinaryViewArray {
 pub(super) fn boolean_to_binaryview_dyn(array: &dyn Array) -> PolarsResult<Box<dyn Array>> {
     let array = array.as_any().downcast_ref().unwrap();
     Ok(boolean_to_binaryview(array).boxed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_boolean_to_primitive() {
+        let array = BooleanArray::from_iter((0..400).map(|i| (i % 11 != 0).then_some(i % 3 == 0)));
+        for offset in [0, 1, 7, 64, 100] {
+            for len in [0, 1, 63, 64, 65, 127, 128, 129, 192, 300] {
+                let array = array.clone().sliced(offset, len);
+                let expected = array.iter().map(|v| v.map(i64::from));
+                assert_eq!(
+                    boolean_to_primitive::<i64>(&array),
+                    PrimitiveArray::from_iter(expected)
+                );
+                let expected = array.values().iter().map(|v| v as u8 as f32);
+                let values = boolean_to_primitive::<f32>(&array);
+                assert!(values.values().iter().copied().eq(expected));
+            }
+        }
+    }
 }

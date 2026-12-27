@@ -61,7 +61,7 @@ def set_engine_affinity_override(engine: Engine | None) -> None:
     _ENGINE_AFFINITY_OVERRIDE = engine
 
 
-def _eager_engine() -> Engine:
+def _eager_engine() -> InMemoryEngine:
     """Return the engine used for internal eager operations."""
     return _IN_MEMORY_ENGINE
 

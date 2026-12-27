@@ -892,8 +892,8 @@ mod tests {
             (10, 3, 1..=1),
             (BLOCK_ROWS, 3, 1..=1),
             (2 * BLOCK_ROWS + 7, 3, 3..=3),
-            // About 64 MB.
-            (1000, 20_000, 3..=5),
+            // About 64 MB in large rows.
+            (1000, 20_000, 24..=48),
         ] {
             let df = lists(0, height, width);
             for rows_per_frame in [height.max(1), 1 + height / 3, 1 + height / 200] {
@@ -904,7 +904,11 @@ mod tests {
                 let table = builder.finish();
                 assert_eq!(table.height(), height);
                 let blocks = &table.columns["list"].blocks;
-                assert!(num_blocks.contains(&blocks.len()));
+                assert!(
+                    num_blocks.contains(&blocks.len()),
+                    "{} blocks",
+                    blocks.len()
+                );
 
                 let schema = table.schema();
                 for (start, end) in [(0, height), (0, height / 2), (height / 3, height)] {

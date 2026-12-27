@@ -258,7 +258,8 @@ impl ParquetReadImpl {
 
                 // Budget reserved, spawn request
                 let prefetch = row_group_data_fetcher.next().await.unwrap();
-                let prefetch = (prefetch?, decode_tasks);
+                let is_last = row_group_data_fetcher.peek_next_bytes().is_none();
+                let prefetch = (prefetch?, decode_tasks, is_last);
 
                 if prefetch_send.send((prefetch, permit)).await.is_err() {
                     break;
@@ -278,7 +279,8 @@ impl ParquetReadImpl {
         // pipelines busy counts as more than one, but there can always be three: one that is
         // decoded, one whose rows are on their way and one that is nearly done. Few rows are left
         // of those that are filtered as they are decoded.
-        let max_decoded = if row_group_decoder.can_prefilter() {
+        let looks_ahead = row_group_decoder.can_prefilter();
+        let max_decoded = if looks_ahead {
             4 * num_pipelines
         } else {
             InFlightLimit::default_size(num_pipelines)
@@ -293,7 +295,7 @@ impl ParquetReadImpl {
         let decode_task = if maintain_order {
             AbortOnDropHandle(ASYNC.spawn(async move {
                 let metrics = row_group_decoder.task_metrics.as_deref();
-                while let Some(((prefetch_task, decode_tasks), permits)) =
+                while let Some(((prefetch_task, decode_tasks, is_last), permits)) =
                     prefetch_recv.recv().await
                 {
                     let row_group_data = prefetch_task.await.unwrap()?;
@@ -304,7 +306,7 @@ impl ParquetReadImpl {
                         row_group_decoder.row_group_data_to_df(row_group_data).await
                     });
                     if decode_send
-                        .send((Either::Left(decode_fut), in_flight, permits))
+                        .send((Either::Left(decode_fut), in_flight, permits, is_last))
                         .await
                         .is_err()
                     {
@@ -332,15 +334,16 @@ impl ParquetReadImpl {
                         _ = decode_send.closed() => return Ok(()),
 
                         v = prefetch_recv.recv(), if !prefetch_done => match v {
-                            Some(((prefetch_task, decode_tasks), permits)) => {
+                            Some(((prefetch_task, decode_tasks, is_last), permits)) => {
                                 fetches.push(async move {
-                                    (prefetch_task.await.unwrap(), decode_tasks, permits)
+                                    let row_group_data = prefetch_task.await.unwrap();
+                                    (row_group_data, decode_tasks, permits, is_last)
                                 })
                             },
                             None => prefetch_done = true,
                         },
 
-                        Some((row_group_data, decode_tasks, permits)) = fetches.next() => {
+                        Some((row_group_data, decode_tasks, permits, is_last)) = fetches.next() => {
                             let row_group_data = row_group_data?;
 
                             // Backpressure: blocks the prefetch drain until a slot frees.
@@ -364,7 +367,7 @@ impl ParquetReadImpl {
 
                                     if !matches!(&df, Ok(df) if df.height() == 0) {
                                         let fut = Either::Right(std::future::ready(df));
-                                        let _ = decode_send.send((fut, in_flight, permits)).await;
+                                        let _ = decode_send.send((fut, in_flight, permits, is_last)).await;
                                     }
                                     drop(slot);
                                 },
@@ -393,57 +396,41 @@ impl ParquetReadImpl {
             // Note: We don't use this (it is handled by the bridge). But morsels require a source token.
             let source_token = SourceToken::new();
 
-            // Decode first non-empty morsel.
-            let mut next = None;
-            loop {
-                let Some((decode_fut, in_flight, permits)) = decode_recv.recv().await else {
-                    break;
-                };
-                let df = decode_fut.await?;
-                if df.height() == 0 {
-                    continue;
-                }
-
-                if disable_morsel_split {
-                    let mut morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
-                    morsel.set_source_permit(in_flight);
-                    if morsel_sender.send_morsel(morsel).await.is_err() {
-                        return Ok(());
+            // The next row group that has rows.
+            let mut next_rows = async || {
+                while let Some((decode_fut, in_flight, permits, is_last)) = decode_recv.recv().await
+                {
+                    let df = decode_fut.await?;
+                    if df.height() > 0 {
+                        return PolarsResult::Ok(Some((df, in_flight, permits, is_last)));
                     }
-                    drop(permits);
-                    morsel_seq = morsel_seq.successor();
-                    continue;
                 }
+                Ok(None)
+            };
 
-                next = Some((df, in_flight, permits));
-                break;
-            }
-
-            while let Some((df, in_flight, permits)) = next.take() {
-                // Try to decode the next non-empty morsel first, so we know
-                // whether the df is the last morsel.
-
+            let mut next = next_rows().await?;
+            while let Some((df, in_flight, permits, mut is_last)) = next.take() {
                 // Important: Drop this before awaiting the next one, or could
                 // deadlock if the permit limit is 1.
                 drop(permits);
 
-                loop {
-                    let Some((decode_fut, in_flight, permit)) = decode_recv.recv().await else {
-                        break;
-                    };
-                    let next_df = decode_fut.await?;
-                    if next_df.height() == 0 {
-                        continue;
-                    }
-                    next = Some((next_df, in_flight, permit));
-                    break;
+                // No row may be left of the row groups after this one if rows are filtered. Else
+                // this one does not have to wait for them.
+                if looks_ahead {
+                    next = next_rows().await?;
+                    is_last = next.is_none();
                 }
 
+                let ideal_morsel_size = if disable_morsel_split {
+                    usize::MAX / 2
+                } else {
+                    ideal_morsel_size
+                };
                 for df in split_to_morsels(
                     &df,
                     ideal_morsel_size,
-                    split_wide_rows,
-                    next.is_none(),
+                    split_wide_rows && !disable_morsel_split,
+                    is_last && !disable_morsel_split,
                     last_morsel_pipelines,
                 ) {
                     let mut morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
@@ -452,6 +439,11 @@ impl ParquetReadImpl {
                         return Ok(());
                     }
                     morsel_seq = morsel_seq.successor();
+                }
+                drop((df, in_flight));
+
+                if !looks_ahead {
+                    next = next_rows().await?;
                 }
             }
 

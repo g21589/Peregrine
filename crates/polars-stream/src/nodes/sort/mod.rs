@@ -1,7 +1,7 @@
 //! A sort that keeps its data in memory in a compressed form.
 //!
 //! 1. The input is compressed as it arrives.
-//! 2. The rows are divided into up to 256 buckets by their keys, which takes a byte for each row.
+//! 2. The rows are divided into up to 256 buckets by their keys, which takes two bytes for each row.
 //! 3. The rows are moved to their buckets, block after block, so that the memory of a bucket is
 //!    freed once its rows were returned.
 //! 4. For one morsel of the output after another, the keys of its bucket are packed into one

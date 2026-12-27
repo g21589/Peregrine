@@ -114,7 +114,8 @@ impl FileReaderBuilder for NDJsonReaderBuilder {
         };
         let verbose = config::verbose();
 
-        // The pages of a file that is mapped stay in memory until all of it is read.
+        // The pages of a file that is mapped stay in memory until all of it is read. If they can be
+        // released, the reader maps it nevertheless, once it knows that it is not compressed.
         let byte_source_builder =
             if scan_source.is_cloud_url() || polars_config::config().force_async() {
                 DynByteSourceBuilder::ObjectStore(FetchConfig::streaming())

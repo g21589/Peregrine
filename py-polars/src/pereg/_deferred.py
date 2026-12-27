@@ -573,9 +573,7 @@ def _collect_in_memory(plan: LazyFrame) -> DataFrame:
     from pereg.lazyframe.engine_config import _eager_engine
     from pereg.lazyframe.opt_flags import DEFAULT_QUERY_OPT_FLAGS
 
-    return _eager_engine().collect(
-        plan, optimizations=DEFAULT_QUERY_OPT_FLAGS, background=False
-    )
+    return _eager_engine()._collect_in_memory(plan, DEFAULT_QUERY_OPT_FLAGS)
 
 
 def run(plan: LazyFrame) -> DataFrame:
@@ -586,9 +584,7 @@ def run(plan: LazyFrame) -> DataFrame:
     engine = _eager_engine()
     # The flags tell the engine that this plan is an eager operation.
     try:
-        return engine.collect(
-            plan, optimizations=QueryOptFlags._eager(), background=False
-        )
+        return engine._collect_in_memory(plan, QueryOptFlags._eager())
     except PolarsError:
         return _run_for_error(plan)
 
@@ -609,8 +605,8 @@ def _run_for_error(plan: LazyFrame) -> DataFrame:
     except PolarsError:
         ldf = None
     if ldf is not None:
-        engine.collect(wrap_ldf(ldf), optimizations=flags, background=False)
-    return engine.collect(plan, optimizations=flags, background=False)
+        engine._collect_in_memory(wrap_ldf(ldf), flags)
+    return engine._collect_in_memory(plan, flags)
 
 
 def match_chunks(result: DataFrame, plan: LazyFrame) -> Series:
@@ -630,11 +626,21 @@ def run_and_keep(plan: LazyFrame) -> DataFrame:
         return _run_for_error(plan)
 
 
-def collect_query(ldf: PyLazyFrame, engine: EngineType) -> DataFrame:
-    """Return the result of a query of the user, which is kept compressed if large."""
+def collect_query(
+    ldf: PyLazyFrame, engine: EngineType, *, call_functions: bool = True
+) -> DataFrame:
+    """
+    Return the result of a query of the user, which is kept compressed if large.
+
+    A function on a whole DataFrame at the end of the query gets one that is deferred,
+    unless `call_functions` is not set.
+    """
     from pereg import _deferred_functions
 
-    if (df := _deferred_functions.call_on_frame(ldf, engine)) is not None:
+    if (
+        call_functions
+        and (df := _deferred_functions.call_on_frame(ldf, engine)) is not None
+    ):
         return df
     return _collected(ldf.collect_query(engine, int(min(min_size(), sys.maxsize))))
 

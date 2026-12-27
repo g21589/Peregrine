@@ -310,19 +310,22 @@ mod tests {
 
     #[test]
     fn partitions_by_range() {
-        let values: Vec<_> = (0..10_000).map(|i| (i * 7919) % 10_000 - 5_000).collect();
+        let values: Vec<_> = (0..1 << 14)
+            .map(|i| (i * 7919) % (1 << 14) - (1 << 13))
+            .collect();
         let column = Column::new("a".into(), values.clone());
-        let by_range = RangePartitioner::new(&column, Some((-5_000, 4_999)), 16).unwrap();
+        let by_range =
+            RangePartitioner::new(&column, Some((-(1 << 13), (1 << 13) - 1)), 16).unwrap();
         let partitions = by_range.partitions(&column).unwrap();
         for (value, partition) in values.iter().zip(partitions) {
-            assert_eq!((value + 5_000) / 625, partition as i32);
+            assert_eq!((value + (1 << 13)) >> 10, partition as i32);
         }
 
-        let nulls = Column::new("a".into(), [Some(4_999), None, Some(-5_000)]);
+        let nulls = Column::new("a".into(), [Some((1 << 13) - 1), None, Some(-(1 << 13))]);
         assert_eq!(by_range.partitions(&nulls).unwrap(), [15, 0, 0]);
 
         // Most of the values are in one partition.
-        assert!(RangePartitioner::new(&column, Some((-5_000, 1 << 40)), 16).is_none());
+        assert!(RangePartitioner::new(&column, Some((-(1 << 13), 1 << 40)), 16).is_none());
         // The whole range of the type.
         let values: Vec<_> = (0..1000u64)
             .map(|i| i << 54 | i)

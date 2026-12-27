@@ -74,19 +74,6 @@ class Engine(ABC):
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
 
-    def _collect_query(
-        self,
-        lf: LazyFrame,  # noqa: ARG002
-        *,
-        optimizations: QueryOptFlags,  # noqa: ARG002
-    ) -> DataFrame | None:
-        """
-        Collect `lf`, keeping the result compressed if it is large.
-
-        Returns `None` if the engine has only the usual way.
-        """
-        return None
-
     @overload
     def collect(
         self,
@@ -421,18 +408,17 @@ class _LocalEngine(Engine):
 
         if post_opt_callback is not None:
             callback = post_opt_callback
+        if callback is None and not optimizations._pyoptflags.query_monitoring:
+            return _deferred.collect_query(ldf, self.name)
         return wrap_df(ldf.collect(self.name, callback))
 
-    def _collect_query(
-        self, lf: LazyFrame, *, optimizations: QueryOptFlags
-    ) -> DataFrame | None:
-        if type(self)._post_opt_callback is not _LocalEngine._post_opt_callback:
-            return None
+    def _collect_in_memory(
+        self, lf: LazyFrame, optimizations: QueryOptFlags
+    ) -> DataFrame:
+        """Collect `lf` into memory, also if the result is large."""
         optimizations = self._with_monitoring(optimizations)
-        if optimizations._pyoptflags.query_monitoring:
-            return None
         ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
-        return _deferred.collect_query(ldf, self.name)
+        return wrap_df(ldf.collect(self.name, None))
 
     def collect_async(
         self,

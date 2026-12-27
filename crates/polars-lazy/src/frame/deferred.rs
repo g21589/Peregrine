@@ -839,17 +839,13 @@ fn is_flagged(
     }
 }
 
-/// Whether the engines have different algorithms for this estimate.
+/// Whether the engines have different algorithms for this estimate. Those for `approx_quantile` are
+/// the same, and give another result every time.
 fn is_estimate(ae: &AExpr) -> bool {
     match ae {
         #[cfg(feature = "approx_unique")]
         AExpr::Function {
             function: IRFunctionExpr::ApproxNUnique,
-            ..
-        } => true,
-        #[cfg(feature = "approx_quantile")]
-        AExpr::Function {
-            function: IRFunctionExpr::ApproxQuantileSketch { .. },
             ..
         } => true,
         _ => false,
@@ -5034,6 +5030,8 @@ impl Collector {
             flags.push(&df);
         }
         if self.is_small() {
+            // Appending columns that are stored as codes loses the sorted flags.
+            df.materialize_dictionary_columns();
             df = without_unused_bytes(df);
             self.bytes += df.estimated_size(false);
             self.heights.push(df.height());
@@ -5097,6 +5095,7 @@ fn without_unused_bytes(df: DataFrame) -> DataFrame {
             return column;
         }
         let mut series = column.take_materialized_series();
+        let sorted = series.is_sorted_flag();
         // SAFETY: the values stay the same.
         for chunk in unsafe { series.chunks_mut() } {
             let array = chunk.as_any_mut();
@@ -5108,6 +5107,7 @@ fn without_unused_bytes(df: DataFrame) -> DataFrame {
                 *array = std::mem::replace(array, empty).maybe_gc();
             }
         }
+        series.set_sorted_flag(sorted);
         series.into_column()
     });
     // SAFETY: only the bytes of strings are elsewhere.

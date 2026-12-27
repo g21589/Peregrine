@@ -258,4 +258,5 @@ def call_on_frame(ldf: PyLazyFrame, engine: EngineType) -> DataFrame | None:
         ):
             return result
     # Raises the usual error.
-    return _deferred.collect_query(ldf.with_frame_function(recorded.again()), engine)
+    again = ldf.with_frame_function(df._lazy()._ldf, recorded.again())
+    return _deferred.collect_query(again, engine, call_functions=False)

@@ -81,6 +81,8 @@ pub(super) fn fails_only_by_parameters(
                 F::HexDecode(strict) | F::Base64Decode(strict) => !strict,
                 #[cfg(feature = "binary_encoding")]
                 F::Reinterpret(dtype, _) => is_plain(dtype),
+                // Whether there are others depends on the features.
+                #[allow(unreachable_patterns)]
                 _ => false,
             }
         },
