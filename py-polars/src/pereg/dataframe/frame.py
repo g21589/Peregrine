@@ -10676,7 +10676,8 @@ class DataFrame(PolarsObject):
         if self._deferred is not None:
             if (mask := _deferred.is_unique(self)) is not None:
                 return ~mask
-            return self.select((F.len().over(self.columns) > 1).alias("")).to_series()
+            keys = by_name(self.columns)
+            return self.select((F.len().over(keys) > 1).alias("")).to_series()
         return wrap_s(self._df.is_duplicated())
 
     def is_unique(self) -> Series:
@@ -10723,7 +10724,8 @@ class DataFrame(PolarsObject):
         if self._deferred is not None:
             if (mask := _deferred.is_unique(self)) is not None:
                 return mask
-            return self.select((F.len().over(self.columns) == 1).alias("")).to_series()
+            keys = by_name(self.columns)
+            return self.select((F.len().over(keys) == 1).alias("")).to_series()
         return wrap_s(self._df.is_unique())
 
     def lazy(self) -> LazyFrame:

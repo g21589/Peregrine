@@ -319,9 +319,7 @@ def column(source: Deferred, name: str) -> Series:
         or dtype == Object
         or isinstance(source, _deferred.Part)
         or source._contents is not None
-        # These names have a meaning in expressions.
-        or name == "*"
-        or (name.startswith("^") and name.endswith("$"))
+        or _deferred._is_pattern(name)
     ):
         return source.column(name)
     return series(DeferredSeries(source, F.col(name), name, dtype, column=name))
