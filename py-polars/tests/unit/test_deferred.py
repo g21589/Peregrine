@@ -1193,6 +1193,273 @@ def test_results_with_many_columns(tmp_path: Path) -> None:
         assert_frame_equal(actual, expected)
 
 
+# These stand for other columns if some are left out, or if they are in another order.
+SELECTIONS: list[Callable[[pl.DataFrame], pl.DataFrame]] = [
+    lambda df: df.select(pl.nth(1).alias("second"), "c"),
+    lambda df: df.select(pl.nth(-1).alias("x"), pl.nth(0, 2)),
+    lambda df: df.select(pl.last().alias("x"), "b"),
+    lambda df: df.select(pl.first().alias("x"), "b"),
+    lambda df: df.select(pl.col("c").alias("x"), pl.all()),
+    lambda df: df.select(pl.col("d").alias("x"), pl.exclude("a", "d")),
+    lambda df: df.select(pl.col("c").alias("x"), pl.col("^[bc]$")),
+    lambda df: df.select(pl.col("d").alias("x"), cs.integer()),
+    lambda df: df.select(cs.by_index(1, 2).name.suffix("_"), "a"),
+    lambda df: df.select((cs.last() | cs.by_name("b")).name.suffix("_"), "a"),
+    lambda df: df.select(pl.col("d").alias("x"), pl.struct(pl.all()).alias("y")),
+    lambda df: df.select(x="d", y=pl.concat_str(pl.all().cast(pl.String))),
+    lambda df: df.select(x=pl.col("d").sum().over("b"), y=pl.nth(1)),
+    lambda df: df.select(pl.col("d").rank("ordinal").over("b"), cs.integer()),
+    lambda df: df.select(pl.when(pl.lit(value=True)).then("b").otherwise("c"), "a"),
+    lambda df: df.drop("b"),
+    lambda df: df.drop(cs.first()),
+    lambda df: df.drop("x", strict=False).drop("d"),
+    lambda df: df.with_columns(pl.col("d") + pl.col("b")).drop("b"),
+    lambda df: df.with_columns(pl.nth(1).alias("x")),
+    lambda df: df.with_columns(pl.col("d").sum().over("b")).select(pl.nth(3), "a"),
+    lambda df: df.with_columns(pl.nth(0).cum_sum().alias("x")),
+    lambda df: df.rename({"a": "b", "b": "a"}).select(pl.nth(1).alias("x"), "c"),
+    lambda df: df.select("d", "c", "b", "a").select(pl.nth(1).alias("x"), "a"),
+    lambda df: df.group_by(pl.nth(1), maintain_order=True).agg(pl.last().sum()),
+    lambda df: df.sort(pl.nth(1), maintain_order=True).select(pl.nth(3)),
+]
+
+
+# A result is computed once it would take more than 32 operations.
+@pytest.mark.parametrize("n_operations", [1, 29, 30, 31, 32, 63])
+@pytest.mark.parametrize("compress", [False, True])
+def test_selections_after_many_operations(
+    path: Path,
+    df: pl.DataFrame,
+    n_operations: int,
+    compress: bool,
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if compress:
+        plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", "0")
+    deferred = pl.read_parquet(path)
+    for _ in range(n_operations):
+        deferred = deferred.filter(pl.col("a") > 5)
+    df = df.filter(pl.col("a") > 5)
+    for operation in SELECTIONS:
+        assert_frame_equal(operation(deferred.clone()), operation(df))
+
+
+def test_selections_from_joins_and_windows(path: Path, df: pl.DataFrame) -> None:
+    other = df.select("a", e=pl.col("d") + 1, f="b").filter(pl.col("a") % 3 > 0)
+    for prepare in [
+        lambda df: df.filter(pl.col("a") > 5).join(
+            other, on="a", how="left", maintain_order="left"
+        ),
+        lambda df: df.join(other, on="a", maintain_order="left").select(
+            "e", *df.columns
+        ),
+        lambda df: df.filter(pl.col("a") > 5).select(
+            "c", "a", e=pl.col("d").sum().over("b"), b="d", d=pl.nth(1).cum_sum()
+        ),
+        lambda df: df.group_by("b", maintain_order=True).agg(pl.all().last()),
+    ]:
+        expected = prepare(df)
+        for operation in SELECTIONS:
+            deferred = prepare(pl.read_parquet(path))
+            try:
+                result = operation(expected)
+            except PolarsError as exc:
+                # Some do not fit these columns.
+                with pytest.raises(type(exc)):
+                    operation(deferred)
+            else:
+                assert_frame_equal(operation(deferred), result)
+
+
+@pytest.mark.parametrize("how", ["left", "inner"])
+def test_join_and_drop_in_a_loop(
+    tmp_path: Path, how: JoinStrategy, plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", "0")
+    n = 101
+    path = tmp_path / "data.parquet"
+    pl.DataFrame({"i": range(n), "k": range(n), "v": [0] * n}).write_parquet(path)
+    right = pl.DataFrame({"k": range(n), "w": range(n)})
+    df = pl.read_parquet(path)
+    for _ in range(40):
+        df = (
+            df.join(right, on="k", how=how, maintain_order="left")
+            .filter(pl.col("i") >= 0)
+            .with_columns(pl.col("v") + pl.col("w"))
+            .drop("w")
+        )
+    expected = {"i": range(n), "k": range(n), "v": range(0, 40 * n, 40)}
+    assert_frame_equal(df, pl.DataFrame(expected))
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_random_operations(path: Path, df: pl.DataFrame, seed: int) -> None:
+    rng = np.random.default_rng(seed)
+
+    def pick(names: list[str]) -> str:
+        return names[rng.integers(len(names))]
+
+    def value(df: pl.DataFrame) -> pl.Expr:
+        name, other = pick(df.columns), pick(df.columns)
+        numbers = pick(df.select(cs.numeric()).columns or [name])
+        exprs = [
+            pl.nth(int(rng.integers(df.width))),
+            pl.nth(-int(rng.integers(1, df.width + 1))),
+            pl.first(),
+            pl.last(),
+            pl.col(name).is_null(),
+            pl.col(name).is_duplicated(),
+            pl.col(name).shift(1),
+            pl.col(numbers).max().over(other),
+            pl.col(numbers) == pl.col(numbers).max(),
+            pl.sum_horizontal(cs.integer()),
+            pl.concat_str(pl.all().cast(pl.String)),
+        ]
+        return exprs[rng.integers(len(exprs))]
+
+    def selection(df: pl.DataFrame) -> pl.Expr:
+        name = pick(df.columns)
+        exprs = [
+            pl.all(),
+            pl.exclude(name),
+            cs.numeric() | cs.by_name(name),
+            cs.first() | cs.last(),
+            pl.col("^[a-c].*$"),
+        ]
+        return exprs[rng.integers(len(exprs))]
+
+    def operation(df: pl.DataFrame) -> Callable[[pl.DataFrame], pl.DataFrame]:
+        name = pick(df.columns)
+        kind = rng.integers(14)
+        if kind < 6 or df.width > 12:
+            return lambda df: df.filter(pl.col(name).is_not_null())
+        if kind == 6:
+            new, expr = pick(["a", "b", "c", "x", "y"]), value(df)
+            return lambda df: df.with_columns(expr.alias(new))
+        if kind == 7:
+            exprs = [value(df).alias("v0"), selection(df), value(df).alias("v1")]
+            order = rng.permutation(3)[: rng.integers(1, 4)]
+            names = {"v0": f"b{rng.integers(99)}", "v1": f"d{rng.integers(99)}"}
+            return lambda df: df.select(exprs[i] for i in order).rename(
+                names, strict=False
+            )
+        if kind == 8 and df.width > 2:
+            return lambda df: df.drop(name)
+        if kind == 9:
+            other = pick(df.columns)
+            return lambda df: df.rename({name: other, other: name})
+        if kind == 10:
+            columns = rng.permutation(df.columns).tolist()
+            return lambda df: df.select(columns)
+        if kind == 11:
+            n = int(rng.integers(N // 2, N))
+            return lambda df: df.head(n)
+        if kind == 12:
+            return lambda df: df.sort(name, maintain_order=True)
+        return lambda df: df.with_columns(
+            df.select(pl.nth(0)).to_series().alias("series")
+        )
+
+    actual, expected = [pl.read_parquet(path)], [df]
+    for _ in range(50):
+        i = len(actual) - 1 if rng.random() < 0.9 else int(rng.integers(len(actual)))
+        run = operation(expected[i])
+        try:
+            result = run(expected[i])
+        except PolarsError as exc:
+            with pytest.raises(type(exc)):
+                run(actual[i])
+        else:
+            expected.append(result)
+            actual.append(run(actual[i]))
+            assert actual[-1].schema == result.schema
+    for i in rng.permutation(len(actual)):
+        assert_frame_equal(actual[i], expected[i])
+
+
+def test_types_without_rows(tmp_path: Path) -> None:
+    df = pl.DataFrame(
+        {"a": [1, 2], "f": [1.0, 2.0], "u": [1, 2], "b": [True, False]},
+        schema={"a": pl.Int32, "f": pl.Float32, "u": pl.UInt8, "b": pl.Boolean},
+    )
+    df.write_parquet(tmp_path / "data.parquet")
+
+    def prepare(df: pl.DataFrame) -> pl.DataFrame:
+        # The second operation has to be computed, which finds that there are no rows.
+        rows = df.filter(pl.col("a") > 5)
+        return rows.with_columns(pl.col("a", "u").rank("ordinal").name.suffix("_rank"))
+
+    for expr in [
+        pl.col("f") * 2.5,
+        pl.col("a") // 2,
+        pl.col("u") + 3,
+        pl.col("u_rank") + 3,
+        pl.col("b") + pl.col("u"),
+        pl.col("u") / 2,
+        pl.when("b").then("u").otherwise(1),
+        pl.col("u").sum().over("a") + 1,
+        pl.col("f") > pl.col("a"),
+    ]:
+        for operation in [
+            lambda df: df.select(x=expr),  # noqa: B023
+            lambda df: df.with_columns(x=expr),  # noqa: B023
+        ]:
+            expected = operation(prepare(df))
+            actual = operation(prepare(pl.read_parquet(tmp_path / "data.parquet")))
+            assert actual.schema == expected.schema
+            assert_frame_equal(actual.lazy().collect(), expected)
+            assert_frame_equal(actual, expected)
+
+
+# `pl.col` takes these for patterns.
+@pytest.mark.parametrize("n_operations", [0, 30, 31, 32])
+def test_names_like_patterns(tmp_path: Path, n_operations: int) -> None:
+    data = {
+        "a": [1, 2, 3, 3],
+        "*": [10, 11, 13, 13],
+        "^.*$": [20, 21, 22, 22],
+        "^a$": [7, 7, 5, 5],
+    }
+    df = pl.DataFrame(data)
+    df.write_parquet(tmp_path / "data.parquet")
+
+    def column(name: str) -> pl.Expr:
+        return cs.by_name(name).as_expr()
+
+    for operation in [
+        lambda df: df.select(column("*").sum().over("a").alias("x"), pl.nth(2)),
+        lambda df: df.select(column("^a$").rank("ordinal"), "a"),
+        lambda df: df.select(column("^.*$").alias("^x$")).with_columns(
+            column("^x$") + 1
+        ),
+        lambda df: df.with_columns(column("^a$").is_duplicated().alias("*")),
+        lambda df: df.filter(column("*").is_duplicated()),
+        lambda df: df.filter(column("^a$") == column("^a$").max().over("a")),
+        lambda df: df.drop(cs.by_name("*")),
+        lambda df: df.select(pl.all().n_unique()),
+        lambda df: df.unique(cs.by_name("^a$"), maintain_order=True),
+        lambda df: df.unique(maintain_order=True),
+        lambda df: df.is_unique().to_frame(),
+        lambda df: df.is_duplicated().to_frame(),
+        lambda df: df.shift(1),
+        lambda df: df.reverse(),
+        lambda df: df.to_dummies("a"),
+        lambda df: df.to_dummies(cs.by_name("*")),
+        lambda df: df.unpivot(index=cs.by_name("*")),
+        lambda df: df.join(
+            df.select("a", column("*").alias("^b$")).unique("a", maintain_order=True),
+            on="a",
+            how="left",
+            maintain_order="left",
+        ),
+        lambda df: pl.concat(df.partition_by(cs.by_name("^a$"), maintain_order=True)),
+    ]:
+        deferred = pl.read_parquet(tmp_path / "data.parquet")
+        for _ in range(n_operations):
+            deferred = deferred.filter(pl.col("a") > 0)
+        assert_frame_equal(operation(deferred), operation(df))
+
+
 def test_operations_that_can_fail_run_at_once(path: Path) -> None:
     df = pl.read_parquet(path)
     with pytest.raises(InvalidOperationError):

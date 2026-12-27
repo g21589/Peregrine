@@ -17,6 +17,7 @@ use polars_expr::hash_keys::KeyEncoder;
 use polars_plan::prelude::*;
 use rayon::prelude::*;
 
+use super::deferred::column;
 use crate::prelude::*;
 
 polars_utils::define_unique_column_name!("LAZY");
@@ -54,7 +55,7 @@ impl LazyFrame {
         keep: UniqueKeepStrategy,
         height: usize,
     ) -> PolarsResult<Option<DistinctRows>> {
-        let mut plan = self.select(keys.iter().cloned().map(col).collect::<Vec<_>>());
+        let mut plan = self.select(keys.iter().cloned().map(column).collect::<Vec<_>>());
         let schema = plan.collect_schema()?;
         if schema.is_empty()
             || schema.iter_values().any(|dtype| dtype.contains_objects())
@@ -104,7 +105,7 @@ impl LazyFrame {
         if keep == UniqueKeepStrategy::None {
             aggs.push(len().alias(n_rows.clone()));
         }
-        let keys: Vec<_> = keys.into_iter().map(col).collect();
+        let keys: Vec<_> = keys.into_iter().map(column).collect();
         let mut groups = rows.group_by(keys).agg(aggs);
         if keep == UniqueKeepStrategy::None {
             groups = groups.filter(col(n_rows).eq(lit(1)));

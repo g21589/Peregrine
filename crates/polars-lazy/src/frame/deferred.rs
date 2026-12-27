@@ -28,7 +28,7 @@ use polars_defs::time::group_by::ClosedWindow;
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::prelude::*;
-use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
+use polars_plan::utils::{aexpr_to_leaf_names_iter, expr_to_leaf_column_names_iter, has_aexpr};
 use polars_stream::adds_floats;
 use polars_stream::compressed_table::{
     CompressedFrame, CompressedScan, CompressedTable, CompressedTableBuilder, RowOrder,
@@ -1016,12 +1016,12 @@ impl LazyFrame {
                 // Without rows, the streaming engine returns the types of the plan, which can
                 // differ from those that the in-memory engine computes.
                 let schema = input.collect_schema()?;
-                let columns: Vec<_> = names.into_iter().map(col).collect();
+                let columns: Vec<_> = names.into_iter().map(column).collect();
                 let empty = DataFrame::empty_with_schema(&schema).lazy();
                 let empty = self.with_projection_input(empty).select(columns);
-                computed.push(Collected::Plain(
-                    empty.with_optimizations(OptFlags::EAGER).collect()?,
-                ));
+                // As Python does for an operation on a DataFrame in memory.
+                let flags = OptFlags::schema_only() | OptFlags::EAGER | OptFlags::SIMPLIFY_EXPR;
+                computed.push(Collected::Plain(empty.with_optimizations(flags).collect()?));
                 return self.with_computed_columns(computed);
             }
         }
@@ -1032,7 +1032,7 @@ impl LazyFrame {
             computed.push(rows.collect_compressed(None)?);
         }
         for names in self.columns_to_compute_together(names)? {
-            let columns: Vec<_> = names.into_iter().map(col).collect();
+            let columns: Vec<_> = names.into_iter().map(column).collect();
             let rows = self.clone().select(columns).collect_compressed(None)?;
             // Series can have any length.
             polars_ensure!(
@@ -1181,7 +1181,7 @@ impl LazyFrame {
         let mut n_together = 0;
         let mut passes = passes.into_iter().peekable();
         while let Some((names, n_columns)) = passes.next() {
-            together.extend(names.into_iter().map(col));
+            together.extend(names.into_iter().map(column));
             n_together += n_columns;
             if let Some((_, n_next)) = passes.peek()
                 && n_together + n_next <= max_columns
@@ -1234,13 +1234,20 @@ impl LazyFrame {
             return Ok(None);
         }
         let schema = input.collect_schema()?;
-        let needed: PlIndexSet<PlSmallStr> = (plan.lp_arena.get(plan.lp_top).exprs())
+        let mut needed: PlIndexSet<PlSmallStr> = (plan.lp_arena.get(plan.lp_top).exprs())
             .flat_map(|e| aexpr_to_leaf_names_iter(e.node(), &plan.expr_arena).cloned())
-            .filter(|name| schema.contains(name))
             .collect();
+        let mut operation = last_node(&self.logical_plan).clone();
+        if let DslPlan::Select { expr, .. } = &mut operation {
+            // `nth(1)` or `all()` would stand for others of the columns that are needed. An
+            // expression can also name columns that the engine does not read.
+            *expr = expand_columns(std::mem::take(expr), &schema)?;
+            needed.extend(expr.iter().flat_map(expr_to_leaf_column_names_iter));
+        }
+        needed.retain(|name| schema.contains(name));
         let n_needed = needed.len();
-        if matches!(plan.lp_arena.get(plan.lp_top), IR::Select { .. }) && n_needed > 0 {
-            input = input.select(needed.iter().cloned().map(col).collect::<Vec<_>>());
+        if matches!(operation, DslPlan::Select { .. }) && n_needed > 0 {
+            input = input.select(needed.iter().cloned().map(column).collect::<Vec<_>>());
         }
         let is_cheap = input.height_if_cheap()?.is_some();
         let schema = input.collect_schema()?;
@@ -1261,7 +1268,9 @@ impl LazyFrame {
             // Computing its columns one after another would take long.
             input.collect_compressed(None)?.into_lazy()?
         };
-        Ok(Some(self.with_projection_input(input)))
+        Ok(Some(
+            LazyFrame::from(operation).with_projection_input(input),
+        ))
     }
 
     /// If the last operation uses aggregates of whole columns, as in `col("x") > col("x").mean()`,
@@ -1370,7 +1379,7 @@ impl LazyFrame {
         };
         if !matches!(self.logical_plan, DslPlan::Select { .. }) {
             let schema = self.clone().collect_schema()?;
-            new = new.select(schema.iter_names_cloned().map(col).collect::<Vec<_>>());
+            new = new.select(schema.iter_names_cloned().map(column).collect::<Vec<_>>());
         }
         Ok(Some(new))
     }
@@ -1415,10 +1424,10 @@ impl LazyFrame {
         let name = super::distinct_rows::unique_column_name();
         let input = (input.with_column(predicate.alias(name.clone())))
             .store_computed_columns(vec![name.clone()])?;
-        let rows = input.filter(col(name));
-        Ok(Some(
-            rows.select(columns.into_iter().map(col).collect::<Vec<_>>()),
-        ))
+        let rows = input.filter(column(name));
+        Ok(Some(rows.select(
+            columns.into_iter().map(column).collect::<Vec<_>>(),
+        )))
     }
 
     /// The last operation if it evaluates expressions on all rows.
@@ -1608,7 +1617,7 @@ impl LazyFrame {
             && height.is_none_or(|height| height == left_height)
         {
             let n_left = left.collect_schema()?.len();
-            let new = schema.iter_names_cloned().skip(n_left).map(col);
+            let new = schema.iter_names_cloned().skip(n_left).map(column);
             let new = self.clone().select(new.collect::<Vec<_>>());
             let new = new.collect_compressed(None)?;
             if new.height() == left_height {
@@ -2964,12 +2973,15 @@ fn read_parts(plan: &mut DslPlan, needed: Option<&PlHashSet<PlSmallStr>>) -> Pol
 }
 
 /// The column with this name. In [`col`], names like `*` and `^x$` stand for other columns.
-fn column(name: PlSmallStr) -> Expr {
-    let names = Arc::new([name]);
-    Expr::Selector(Selector::ByName {
-        names,
-        strict: true,
-    })
+pub(super) fn column(name: PlSmallStr) -> Expr {
+    Expr::Column(name)
+}
+
+/// Replaces everything that stands for columns of a DataFrame with this schema, such as selectors
+/// and positions, by the names of these columns.
+fn expand_columns(exprs: Vec<Expr>, schema: &Schema) -> PolarsResult<Vec<Expr>> {
+    let mut flags = deferred_opt_flags(false);
+    Ok(prepare_projection(exprs, schema, &mut flags)?.0)
 }
 
 /// The columns that expressions read, or `None` if they can read others too.

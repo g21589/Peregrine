@@ -794,6 +794,8 @@ def shift(df: DataFrame, n: int) -> DataFrame | None:
         or deferred._contents is not None
         or not isinstance(n, int)
         or not 0 < abs(n) < df.height
+        # `clear` can fail for these.
+        or any(_is_pattern(name) for name in df.columns)
     ):
         return None
     nulls = df.clear(abs(n))
@@ -1001,8 +1003,7 @@ def map_groups(
 
     Returns `None` if the caller has to do this.
     """
-    if any(name == "*" or name.startswith("^") for name in by):
-        # `F.col` takes these for patterns.
+    if any(_is_pattern(name) for name in by):
         return None
     groups = sort_by_group(
         df, [F.col(name) for name in by], keep_flags="of sorted groups"
@@ -1205,6 +1206,16 @@ def pivot_cells(
     return cells.select(names), on, index, values, "sum" if is_sum else "first"
 
 
+def _is_pattern(name: str) -> bool:
+    """Return whether `F.col` takes the name of a column for that of others too."""
+    return name == "*" or (name.startswith("^") and name.endswith("$"))
+
+
+def _column(name: str) -> Expr:
+    """Return the column with this name, whatever it is."""
+    return cs.by_name(name).as_expr().alias(name) if _is_pattern(name) else F.col(name)
+
+
 def _names(df: DataFrame, columns: Any) -> list[str]:
     selector = parse_list_into_selector(columns)
     return list(expand_selector(df, selector))
@@ -1240,10 +1251,10 @@ def unpivot(
     plan = deferred.reusable_plan()
     plans = [
         plan.select(
-            *index,
+            *map(_column, index),
             F.lit(name, dtype=String).alias(variable),
             (
-                F.col(name) if df.schema[name] == dtype else F.col(name).cast(dtype)
+                _column(name) if df.schema[name] == dtype else _column(name).cast(dtype)
             ).alias(value),
         )
         for name in on
@@ -1270,17 +1281,20 @@ def to_dummies(
     exprs = []
     for name, dtype in df.schema.items():
         if name not in columns:
-            exprs.append(F.col(name))
+            exprs.append(_column(name))
             continue
         if not (dtype.is_integer() or dtype in (Boolean, Date, String)):
             return None
         # Every value has a column. These are the same for the rows without duplicates.
-        values = run(deferred.reusable_plan().select(name).unique(maintain_order=True))
+        column = _column(name)
+        values = run(
+            deferred.reusable_plan().select(column).unique(maintain_order=True)
+        )
         if len(exprs) + values.height > MAX_DUMMIES:
             return None
         for dummies in to_dummies(values):
             value = F.lit(values.item(dummies.arg_max(), 0), dtype=dtype)
-            is_value = F.col(name).eq_missing(value)
+            is_value = column.eq_missing(value)
             exprs.append(is_value.cast(UInt8).alias(dummies.name))
     if not exprs or len({expr.meta.output_name() for expr in exprs}) < len(exprs):
         return None
