@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo/icon.svg" width="160" height="160" alt="Icon: the head of a peregrine falcon. The bars on its breast are filled to a fifth.">
+  <img src="docs/logo/icon.svg" width="160" height="160" alt="Icon: the head of a peregrine falcon, made of the columns of a table, with a cog as its eye.">
 </p>
 
 <h1 align="center">Peregrine</h1>

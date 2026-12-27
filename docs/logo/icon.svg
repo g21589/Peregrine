@@ -1,20 +1,171 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title desc">
 <title id="title">Peregrine</title>
-<desc id="desc">The head of a peregrine falcon on white. The bars on its breast are filled to a fifth.</desc>
-<rect x="3" y="3" width="506" height="506" rx="112" fill="#ffffff" stroke="#d9dee5" stroke-width="6"/>
-<!-- The bars on the breast: all rows, and the fifth of the memory that they should take. -->
-<g fill="none" stroke-width="24" stroke-linecap="round">
-<path stroke="#cfe2fb" d="M196 358H352M178 396H378M150 434H390"/>
-<path stroke="#257de0" d="M196 358H208M178 396H198.8M150 434H178.8"/>
+<desc id="desc">The head of a peregrine falcon, made of the columns of a table, with a cog as its eye.</desc>
+<clipPath id="brow"><path d="M256 142L345 157V240H240V160Z"/></clipPath>
+<rect width="512" height="512" rx="112" fill="#ffffff"/>
+<!-- Hood, nape and moustache -->
+<g fill="#16283f">
+<rect x="65" y="376.5" width="11" height="64.5" rx="3"/>
+<rect x="80" y="169" width="11" height="41.2" rx="3"/>
+<rect x="80" y="325.6" width="11" height="59.6" rx="3"/>
+<rect x="80" y="389.4" width="11" height="58.1" rx="3"/>
+<rect x="95" y="232.3" width="11" height="72.7" rx="3"/>
+<rect x="95" y="309.2" width="11" height="40.3" rx="3"/>
+<rect x="110" y="168.8" width="11" height="74.4" rx="3"/>
+<rect x="110" y="247.4" width="11" height="29.4" rx="3"/>
+<rect x="110" y="281" width="11" height="42.6" rx="3"/>
+<rect x="110" y="384.3" width="11" height="73.2" rx="3"/>
+<rect x="125" y="94.5" width="11" height="50" rx="3"/>
+<rect x="125" y="148.7" width="11" height="70.7" rx="3"/>
+<rect x="125" y="223.6" width="11" height="78.2" rx="3"/>
+<rect x="125" y="341.4" width="11" height="80" rx="3"/>
+<rect x="155" y="144.7" width="11" height="34.9" rx="3"/>
+<rect x="155" y="267.8" width="11" height="80.6" rx="3"/>
+<rect x="170" y="69" width="11" height="39.7" rx="3"/>
+<rect x="170" y="112.9" width="11" height="41.8" rx="3"/>
+<rect x="170" y="236.7" width="11" height="36.7" rx="3"/>
+<rect x="215" y="95" width="11" height="43.4" rx="3"/>
+<rect x="215" y="193.7" width="11" height="43.7" rx="3"/>
+<rect x="230" y="120.5" width="11" height="49.9" rx="3"/>
+<rect x="245" y="61" width="11" height="28.5" rx="3"/>
+<rect x="245" y="93.7" width="11" height="49.1" rx="3"/>
+<rect x="260" y="64" width="11" height="54" rx="3"/>
+<rect x="260" y="122.2" width="11" height="63.8" rx="3"/>
+<rect x="260" y="309.6" width="11" height="36.8" rx="3"/>
+<rect x="275" y="101.3" width="11" height="63.7" rx="3"/>
+<rect x="275" y="253.1" width="11" height="69.1" rx="3"/>
+<rect x="275" y="326.4" width="11" height="39.5" rx="3"/>
+<rect x="290" y="283.7" width="11" height="64.2" rx="3"/>
+<rect x="305" y="81" width="11" height="33.6" rx="3"/>
+<rect x="305" y="118.8" width="11" height="43.8" rx="3"/>
+<rect x="320" y="132.6" width="11" height="44.6" rx="3"/>
+<rect x="320" y="181.4" width="11" height="75.4" rx="3"/>
+<rect x="335" y="103.5" width="11" height="38.6" rx="3"/>
+<rect x="335" y="146.3" width="11" height="47.6" rx="3"/>
+<rect x="350" y="120" width="11" height="45.4" rx="3"/>
 </g>
-<!-- Hood, nape and moustache. The cheek and the throat are the white of the background. -->
-<path fill="#16283f" d="M366 158C334 100 284 66 224 66C142 66 86 126 86 208C86 288 92 356 60 424C116 412 152 370 160 310C165 274 172 246 197 237C221 229 240 243 244 272C248 302 250 330 268 356C300 330 318 298 322 258C340 200 352 180 366 158Z"/>
+<g fill="#1d3657">
+<rect x="80" y="214.4" width="11" height="56.3" rx="3"/>
+<rect x="95" y="198.6" width="11" height="29.5" rx="3"/>
+<rect x="125" y="306" width="11" height="31.2" rx="3"/>
+<rect x="140" y="83.5" width="11" height="35.5" rx="3"/>
+<rect x="155" y="183.8" width="11" height="79.8" rx="3"/>
+<rect x="185" y="64.5" width="11" height="71" rx="3"/>
+<rect x="185" y="218.5" width="11" height="29.4" rx="3"/>
+<rect x="200" y="174.5" width="11" height="64.9" rx="3"/>
+<rect x="215" y="142.6" width="11" height="46.9" rx="3"/>
+<rect x="230" y="60" width="11" height="56.3" rx="3"/>
+<rect x="230" y="174.6" width="11" height="68.8" rx="3"/>
+<rect x="245" y="147" width="11" height="58.3" rx="3"/>
+<rect x="245" y="209.5" width="11" height="64" rx="3"/>
+<rect x="275" y="68" width="11" height="29.1" rx="3"/>
+<rect x="290" y="73.5" width="11" height="59.8" rx="3"/>
+<rect x="305" y="243.5" width="11" height="80.9" rx="3"/>
+<rect x="320" y="91" width="11" height="37.4" rx="3"/>
+<rect x="320" y="261" width="11" height="21.9" rx="3"/>
+</g>
+<g fill="#284b78">
+<rect x="80" y="274.9" width="11" height="46.5" rx="3"/>
+<rect x="95" y="131.5" width="11" height="62.9" rx="3"/>
+<rect x="95" y="353.7" width="11" height="52.2" rx="3"/>
+<rect x="95" y="410.1" width="11" height="42.9" rx="3"/>
+<rect x="110" y="110" width="11" height="54.6" rx="3"/>
+<rect x="110" y="327.8" width="11" height="52.3" rx="3"/>
+<rect x="140" y="123.2" width="11" height="38" rx="3"/>
+<rect x="140" y="165.4" width="11" height="79.8" rx="3"/>
+<rect x="140" y="249.4" width="11" height="73.8" rx="3"/>
+<rect x="140" y="327.4" width="11" height="65.5" rx="3"/>
+<rect x="155" y="75" width="11" height="65.5" rx="3"/>
+<rect x="170" y="158.9" width="11" height="73.6" rx="3"/>
+<rect x="185" y="139.7" width="11" height="74.6" rx="3"/>
+<rect x="200" y="61.5" width="11" height="45.2" rx="3"/>
+<rect x="200" y="110.9" width="11" height="59.4" rx="3"/>
+<rect x="215" y="60.5" width="11" height="30.3" rx="3"/>
+<rect x="260" y="190.2" width="11" height="45.6" rx="3"/>
+<rect x="260" y="240" width="11" height="65.4" rx="3"/>
+<rect x="275" y="169.2" width="11" height="79.7" rx="3"/>
+<rect x="290" y="137.5" width="11" height="66.9" rx="3"/>
+<rect x="290" y="208.6" width="11" height="70.9" rx="3"/>
+<rect x="305" y="166.8" width="11" height="72.5" rx="3"/>
+</g>
 <!-- Beak -->
-<path fill="#ffb21a" d="M358 145C374 146 384 148 397 153C384 176 381 210 388 242C362 238 341 246 321 262C322 214 333 176 358 145Z"/>
-<path fill="#16283f" d="M396 153C428 164 446 188 448 220C449 243 444 262 434 278C427 258 411 245 387 242C380 210 383 176 396 153Z"/>
-<!-- Eye, under the brow -->
-<circle cx="282" cy="176" r="36" fill="#ffb21a"/>
-<circle cx="282" cy="176" r="25" fill="#0b1420"/>
-<circle cx="292" cy="172" r="7.5" fill="#ffffff"/>
-<path fill="#16283f" d="M236 143L330 162L324 126L250 116Z"/>
+<g fill="#ffb21a">
+<rect x="335" y="199.1" width="11" height="53.8" rx="3"/>
+<rect x="350" y="170.6" width="11" height="76.4" rx="3"/>
+<rect x="365" y="142.5" width="11" height="47.2" rx="3"/>
+<rect x="365" y="193.9" width="11" height="48.6" rx="3"/>
+<rect x="380" y="145" width="11" height="28.2" rx="3"/>
+<rect x="380" y="177.4" width="11" height="62.6" rx="3"/>
+<rect x="395" y="148.5" width="11" height="52.2" rx="3"/>
+<rect x="395" y="204.9" width="11" height="34.6" rx="3"/>
+</g>
+<!-- Tip of the beak -->
+<g fill="#16283f">
+<rect x="410" y="155" width="11" height="86.5" rx="3"/>
+<rect x="425" y="161" width="11" height="38.4" rx="3"/>
+<rect x="425" y="203.6" width="11" height="53.9" rx="3"/>
+<rect x="440" y="173.5" width="11" height="54.6" rx="3"/>
+<rect x="440" y="232.3" width="11" height="76.2" rx="3"/>
+<rect x="455" y="198" width="11" height="87" rx="3"/>
+</g>
+<!-- Cheek and breast -->
+<g fill="#e4eefb">
+<rect x="125" y="426.1" width="11" height="34.9" rx="3"/>
+<rect x="155" y="354.6" width="11" height="76.5" rx="3"/>
+<rect x="155" y="435.3" width="11" height="30.2" rx="3"/>
+<rect x="170" y="279.6" width="11" height="30.8" rx="3"/>
+<rect x="170" y="314.6" width="11" height="70.6" rx="3"/>
+<rect x="185" y="252.6" width="11" height="44.3" rx="3"/>
+<rect x="185" y="301.1" width="11" height="54.1" rx="3"/>
+<rect x="200" y="243.6" width="11" height="27.6" rx="3"/>
+<rect x="200" y="275.4" width="11" height="36.8" rx="3"/>
+<rect x="200" y="316.4" width="11" height="60" rx="3"/>
+<rect x="215" y="356.5" width="11" height="78.5" rx="3"/>
+<rect x="230" y="247.6" width="11" height="66.1" rx="3"/>
+<rect x="245" y="343.1" width="11" height="29.1" rx="3"/>
+<rect x="260" y="423.4" width="11" height="45.6" rx="3"/>
+<rect x="275" y="370.6" width="11" height="27.3" rx="3"/>
+<rect x="275" y="402.1" width="11" height="65.9" rx="3"/>
+<rect x="305" y="329.6" width="11" height="50.4" rx="3"/>
+<rect x="305" y="384.2" width="11" height="79.8" rx="3"/>
+<rect x="335" y="259.6" width="11" height="41.4" rx="3"/>
+<rect x="335" y="380.4" width="11" height="77.6" rx="3"/>
+<rect x="350" y="272.5" width="11" height="63.8" rx="3"/>
+<rect x="350" y="415.7" width="11" height="38.3" rx="3"/>
+<rect x="365" y="399.7" width="11" height="50.3" rx="3"/>
+<rect x="380" y="423.9" width="11" height="21.1" rx="3"/>
+</g>
+<g fill="#c3d9f5">
+<rect x="140" y="398.1" width="11" height="65.4" rx="3"/>
+<rect x="185" y="359.4" width="11" height="81.8" rx="3"/>
+<rect x="185" y="445.4" width="11" height="23.1" rx="3"/>
+<rect x="200" y="419.3" width="11" height="50.2" rx="3"/>
+<rect x="215" y="241.6" width="11" height="51.6" rx="3"/>
+<rect x="215" y="297.4" width="11" height="54.9" rx="3"/>
+<rect x="215" y="439.2" width="11" height="30.8" rx="3"/>
+<rect x="230" y="317.9" width="11" height="80.6" rx="3"/>
+<rect x="245" y="276.5" width="11" height="62.4" rx="3"/>
+<rect x="245" y="376.4" width="11" height="61" rx="3"/>
+<rect x="260" y="352.1" width="11" height="67.1" rx="3"/>
+<rect x="320" y="289.1" width="11" height="51.1" rx="3"/>
+<rect x="320" y="344.4" width="11" height="55.4" rx="3"/>
+<rect x="320" y="404" width="11" height="57" rx="3"/>
+<rect x="335" y="305.2" width="11" height="71" rx="3"/>
+<rect x="350" y="340.5" width="11" height="71" rx="3"/>
+<rect x="365" y="312.5" width="11" height="44.2" rx="3"/>
+<rect x="410" y="401.5" width="11" height="32.5" rx="3"/>
+</g>
+<g fill="#d6e5f8">
+<rect x="170" y="389.4" width="11" height="78.1" rx="3"/>
+<rect x="200" y="380.6" width="11" height="34.5" rx="3"/>
+<rect x="230" y="402.7" width="11" height="67.3" rx="3"/>
+<rect x="245" y="441.6" width="11" height="27.9" rx="3"/>
+<rect x="290" y="353.1" width="11" height="64.9" rx="3"/>
+<rect x="290" y="422.2" width="11" height="43.8" rx="3"/>
+<rect x="365" y="360.9" width="11" height="34.6" rx="3"/>
+<rect x="380" y="339" width="11" height="80.7" rx="3"/>
+<rect x="395" y="364.5" width="11" height="75.5" rx="3"/>
+</g>
+<!-- Eye: a cog with 16 teeth, cut off by the brow -->
+<g clip-path="url(#brow)"><circle cx="297" cy="174" r="42.5" fill="#fff"/><path fill="#ffb21a" fill-rule="evenodd" stroke="#ffb21a" stroke-width="2" stroke-linejoin="round" d="M293.4 142.7L294.7 137.1L299.3 137.1L300.6 142.7L305.7 143.7L309 139L313.3 140.8L312.3 146.5L316.6 149.3L321.5 146.2L324.8 149.5L321.7 154.4L324.5 158.7L330.2 157.7L332 162L327.3 165.3L328.3 170.4L333.9 171.7L333.9 176.3L328.3 177.6L327.3 182.7L332 186L330.2 190.3L324.5 189.3L321.7 193.6L324.8 198.5L321.5 201.8L316.6 198.7L312.3 201.5L313.3 207.2L309 209L305.7 204.3L300.6 205.3L299.3 210.9L294.7 210.9L293.4 205.3L288.3 204.3L285 209L280.7 207.2L281.7 201.5L277.4 198.7L272.5 201.8L269.2 198.5L272.3 193.6L269.5 189.3L263.8 190.3L262 186L266.7 182.7L265.7 177.6L260.1 176.3L260.1 171.7L265.7 170.4L266.7 165.3L262 162L263.8 157.7L269.5 158.7L272.3 154.4L269.2 149.5L272.5 146.2L277.4 149.3L281.7 146.5L280.7 140.8L285 139L288.3 143.7ZM314 174A17 17 0 1 0 280 174A17 17 0 1 0 314 174Z"/><circle cx="297" cy="174" r="17.5" fill="#0b1420"/><circle cx="303.5" cy="170" r="4.5" fill="#fff"/></g>
 </svg>
