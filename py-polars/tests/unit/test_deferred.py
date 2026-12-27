@@ -3385,6 +3385,12 @@ SAME_AS_IN_MEMORY: dict[str, Callable[[pl.DataFrame], Any]] = {
             ("computed", pl.col("few") * 0, lambda df: df.sort("k", "row")),
         ]
     },
+    # The product of a part of the column overflows.
+    "cum_prod after zero": lambda df: df.with_columns(
+        x=(pl.col("few").cast(pl.Float64) * 2.5).cum_prod(),
+        y=pl.col("row").cast(pl.Float64).cum_prod(),
+        z=(pl.col("few") + 2).cast(pl.Float32).cum_prod(),
+    ),
     "top_k": lambda df: df.select(pl.col("value").top_k(3)),
     "bottom_k": lambda df: df.select(pl.col("value").bottom_k(3)),
     "top_k of sorted values": lambda df: [

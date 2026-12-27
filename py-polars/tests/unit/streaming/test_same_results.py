@@ -54,6 +54,15 @@ OPERATIONS: dict[str, Callable[[Any], Any]] = {
     "cum_prod": lambda df: df.with_columns(
         x=pl.lit(1.5).cum_prod(), y=pl.lit(2).cum_prod()
     ),
+    # The product of a part of the column overflows.
+    "cum_prod after zero": lambda df: df.select(
+        (pl.col("price").cast(pl.Float64).fill_null(1).abs() + 5).cum_prod(),
+        x=pl.when(pl.int_range(pl.len()) != 5).then(9.0).otherwise(0.0).cum_prod(),
+        y=pl.when(pl.int_range(pl.len()) > 9)
+        .then(pl.lit(1e20, dtype=pl.Float32))
+        .otherwise(pl.lit(1e-20, dtype=pl.Float32))
+        .cum_prod(),
+    ),
     "top_k": lambda df: df.select(pl.col("value").top_k(3)),
     "bottom_k": lambda df: df.select(pl.col("value").bottom_k(3)),
     "reverse nulls": lambda df: df.select(

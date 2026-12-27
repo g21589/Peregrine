@@ -1429,8 +1429,8 @@ sums of floats and what is computed from them (see
   that have matching rows. Peregrine reads them.
 - The streaming engine of Polars stops with an error or gives other values or types than the other
   engine for some operations: `peak_max` of a decimal or enum, `shift` with a fill value of another
-  type, `interpolate` of a boolean column, and `cum_prod` of a literal. In Peregrine, both engines
-  give the same.
+  type, `interpolate` of a boolean column, and `cum_prod` of a literal, or of a column with a zero
+  before large numbers. In Peregrine, both engines give the same.
 - Polars takes a sorted column for sorted after `cast(..., wrap_numerical=True)`, even if values
   wrapped around, so that a later sort does nothing. Peregrine sorts it.
 - `group_by` with a Series of one row as the only key and `len()` as the only result counts one
