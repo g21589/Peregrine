@@ -216,9 +216,9 @@ a buffer, where Peregrine cannot leave the data in a file, a process holds 1,302
 Peak memory and run time of every operation in the public API that works on data, with Polars 2.2.0
 and `pereg` 2.2.0, which has the same engine as 0.0.1. The tables on groups, statistics of groups,
 text, lists, structs and the whole programs without TPC-H are newer, as is the row of `partition_by`.
-They are of the `main` branch after 0.0.1, which is faster at `all`, `head`, `tail` and `n_unique`
-after a `group_by`, and at going through the groups. Each operation is one line of code, measured on
-its own together with reading the table that it uses:
+They are of 0.0.2, which is faster at `all`, `head`, `tail` and `n_unique` after a `group_by`, and at
+going through the groups. Each operation is one line of code, measured on its own together with
+reading the table that it uses:
 
 ```python
 df = pl.read_parquet("fact.parquet")
@@ -1442,7 +1442,7 @@ the run. To release a version:
 
 1. Change it in `py-polars/pyproject.toml`, in a pull request. PyPI does not take a version twice.
 2. Start [Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) on `main` with
-   `release`, or push the tag: `git tag 0.0.2 && git push origin 0.0.2`.
+   `release`, or push the tag: `git tag 0.0.3 && git push origin 0.0.3`.
 
 This builds and tests the wheels, installs them on every version of Python, tags the commit, uploads
 the wheels to PyPI, installs them again from there, and adds them to a
