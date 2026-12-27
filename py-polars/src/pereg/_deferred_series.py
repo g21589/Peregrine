@@ -343,21 +343,23 @@ def bind(
     """Replace Series that depend on the source by expressions on its columns."""
     if source is None:
         return exprs, named
-
-    def bind_one(value: Any) -> Any:
-        if isinstance(value, pl.Series):
-            deferred = value._deferred
-            if deferred is not None and deferred.source is source:
-                expr = deferred.inline()
-                return value if expr is None else expr
-        elif type(value) in (list, tuple):
-            return type(value)(bind_one(v) for v in value)
-        return value
-
     return (
-        tuple(bind_one(expr) for expr in exprs),
-        {name: bind_one(expr) for name, expr in named.items()},
+        tuple(_bind_one(source, expr) for expr in exprs),
+        {name: _bind_one(source, expr) for name, expr in named.items()},
     )
+
+
+# Not a function inside of `bind`: that would refer to itself and to the source, and so
+# keep the contents of the source in memory until the garbage collector finds the cycle.
+def _bind_one(source: Deferred, value: Any) -> Any:
+    if isinstance(value, pl.Series):
+        deferred = value._deferred
+        if deferred is not None and deferred.source is source:
+            expr = deferred.inline()
+            return value if expr is None else expr
+    elif type(value) in (list, tuple):
+        return type(value)(_bind_one(source, v) for v in value)
+    return value
 
 
 def _scalar(value: Any, dtype: DataType) -> Expr | None:
