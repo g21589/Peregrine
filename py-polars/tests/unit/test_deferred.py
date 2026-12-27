@@ -704,7 +704,10 @@ GROUP_OPERATIONS: dict[str, Callable[[pl.DataFrame], Any]] = {
     "sums": lambda g: (g["x"].sum(), g["price"].mean(), g["x"].std()),
     "filter": lambda g: g.filter(pl.col("x") > 0),
     "filter by series": lambda g: g.filter(g["x"] > 0),
-    "select": lambda g: g.select(pl.col("x").sum(), pl.col("text").first(), pl.len()),
+    # The last digit of a sum of floats would vary from run to run in Polars too.
+    "select": lambda g: g.select(
+        pl.col("x").max(), pl.col("id").sum(), pl.col("text").first(), pl.len()
+    ),
     "select all": lambda g: g.select(pl.all().last()),
     "with_columns": lambda g: g.with_columns(y=pl.col("x").cum_sum()),
     "sort": lambda g: g.sort("x", descending=True),
