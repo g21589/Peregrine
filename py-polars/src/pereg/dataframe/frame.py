@@ -10476,9 +10476,7 @@ class DataFrame(PolarsObject):
             keys = [F.col(name) for name in by_parsed]
             by_names = set(by_parsed)
             columns = [c for c in self.columns if include_key or c not in by_names]
-            groups = _deferred.sort_by_group(
-                self, keys, columns, keep_flags="always"
-            )
+            groups = _deferred.sort_by_group(self, keys, columns, keep_flags="always")
         if groups is not None:
             rows, group_keys = groups
             partitions = list(_deferred.parts(rows, group_keys.to_series(-1)))
