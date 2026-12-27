@@ -123,6 +123,9 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   one bit each, and reads them when they are needed.
 - A left join, `update` and `join_asof` leave the columns of the first table where they are, and
   store only the new ones, if none of its rows appears more than once in the result.
+- Joins that keep the order of the rows hold one of their two tables in memory. After three joins
+  with tables that are not much smaller than the DataFrame, the result is stored, so that many
+  joins in a row do not hold all of these tables at once.
 - A pivot first aggregates the rows of each cell, and then moves the few values into columns.
 - Values that need a whole column, such as a median or the number of unique values, are computed
   one column at a time. `describe()` does this too.

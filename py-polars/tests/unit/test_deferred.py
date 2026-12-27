@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import gc
 import io
 import math
 import os
 import pickle
 import shutil
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -1290,6 +1292,79 @@ def test_join_and_drop_in_a_loop(
         )
     expected = {"i": range(n), "k": range(n), "v": range(0, 40 * n, 40)}
     assert_frame_equal(df, pl.DataFrame(expected))
+
+
+@pytest.mark.parametrize("how", ["left", "inner", "semi"])
+def test_joins_with_large_tables_do_not_add_up(path: Path, how: JoinStrategy) -> None:
+    def n_joins(n_rows: int) -> list[int]:
+        right = pl.DataFrame({"a": range(n_rows)})
+        df = pl.read_parquet(path)
+        counts = []
+        for i in range(8):
+            other = (
+                right if how == "semi" else right.with_columns(pl.lit(i).alias(f"x{i}"))
+            )
+            df = df.join(other, on="a", how=how, maintain_order="left")
+            deferred = df._deferred
+            assert deferred is not None
+            plan = deferred._plan.explain(optimized=False)
+            counts.append(plan.count(f"END {how.upper()} JOIN"))
+        assert df.height == (N if how == "left" else n_rows)
+        return counts
+
+    # Each join holds the table on the right in memory while it runs.
+    assert max(n_joins(N)) == 2
+    assert max(n_joins(N // 2)) == 2
+    assert max(n_joins(N // 10)) == 8
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda df: df.filter(pl.col("a") > 5),
+        lambda df: df.filter(df["a"] > 5),
+        lambda df: df.with_columns(x=pl.col("a") + 1),
+        lambda df: df.with_columns([df["a"].alias("x"), df["d"] * 2]),
+        lambda df: df.select(pl.col("a").shift(1), (df["b"] + df["a"]).alias("x")),
+        lambda df: df.join(df.select("a", x="b"), on="a", how="left"),
+        lambda df: df.join(df.head(5), on="a", how="semi"),
+        lambda df: df.drop("c").rename({"a": "x"}).sort("d"),
+        lambda df: df.group_by("b").agg(pl.col("a").sum()),
+        lambda df: [group for _, group in df.group_by("b", maintain_order=True)],
+        lambda df: df.partition_by("b"),
+        lambda df: pl.concat([df, df.head(5)]),
+        lambda df: (df["a"].sum(), df["c"].value_counts(), df["b"].unique()),
+    ],
+)
+@pytest.mark.parametrize("compress_min_mb", ["0", "1000"])
+def test_results_are_freed_at_once(
+    path: Path,
+    operation: Callable[[pl.DataFrame], Any],
+    compress_min_mb: str,
+    plmonkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A result in a reference cycle stays in memory until the garbage collector runs,
+    # which can take many operations on large DataFrames.
+    plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", compress_min_mb)
+    results = []
+    init = _deferred.Deferred.__init__
+
+    def recording_init(self: _deferred.Deferred, *args: Any, **kwargs: Any) -> None:
+        init(self, *args, **kwargs)
+        results.append(weakref.ref(self))
+
+    plmonkeypatch.setattr(_deferred.Deferred, "__init__", recording_init)
+    gc.collect()
+    gc.disable()
+    try:
+        df = pl.read_parquet(path)
+        for _ in range(3):
+            result = operation(df)
+        del df, result
+        assert len(results) > 0
+        assert [ref for ref in results if ref() is not None] == []
+    finally:
+        gc.enable()
 
 
 @pytest.mark.parametrize("seed", range(40))

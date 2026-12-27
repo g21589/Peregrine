@@ -849,6 +849,10 @@ const MAX_CONCATENATED: usize = 4096;
 /// loop.
 const MAX_DEFERRED_NODES: usize = 32;
 
+/// Joins that keep the order of the rows hold one side in memory, and those of a plan do so at the
+/// same time. Plans with more joins with large sides are run, see [`large_joins`].
+const MAX_LARGE_JOINS: usize = 2;
+
 /// How often a plan that takes long runs for some of its columns before it runs for all others, if
 /// these are more or less than a quarter of all columns.
 const MAX_RUNS_FOR_MOST_COLUMNS: usize = 2;
@@ -996,7 +1000,9 @@ impl LazyFrame {
         let columns = stored_columns(plan.lp_top, ir, exprs);
         Ok(Some(Deferral {
             height: height.flatten(),
-            can_defer: height.is_some() && n_nodes <= MAX_DEFERRED_NODES,
+            can_defer: height.is_some()
+                && n_nodes <= MAX_DEFERRED_NODES
+                && large_joins(plan.lp_top, ir, exprs) <= MAX_LARGE_JOINS,
             computed_columns: columns.map(|columns| {
                 let computed = columns.into_iter().filter(|c| c.1.is_none());
                 computed.map(|c| c.0).collect()
@@ -3187,6 +3193,48 @@ fn with_chunk_lengths(mut s: Series, lengths: &[usize]) -> PolarsResult<Series> 
     let mut s = unsafe { Series::from_chunks_and_dtype_unchecked(name, output, &dtype) };
     s.set_sorted_flag(is_sorted);
     Ok(s)
+}
+
+/// The number of joins that run at the same time and hold a side with at least half as many rows as
+/// the largest DataFrame that the plan reads. Tables that are small next to it take little memory.
+fn large_joins(top: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> usize {
+    use polars_defs::join::MaintainOrderJoin;
+
+    fn count(node: Node, is_large: &dyn Fn(Node) -> bool, ir: &Arena<IR>) -> usize {
+        let node = ir.get(node);
+        let inputs = node.inputs().map(|input| count(input, is_large, ir));
+        match node {
+            IR::Union { .. } => inputs.max().unwrap_or(0),
+            IR::Join {
+                input_left,
+                input_right,
+                options,
+                ..
+            } => {
+                let held = match options.args.maintain_order {
+                    MaintainOrderJoin::Right | MaintainOrderJoin::RightLeft => *input_left,
+                    _ => *input_right,
+                };
+                inputs.sum::<usize>() + usize::from(is_large(held))
+            },
+            _ => inputs.sum(),
+        }
+    }
+
+    let nodes = || ir.iter(top);
+    let n_joins = nodes().filter(|(_, node)| matches!(node, IR::Join { .. }));
+    if n_joins.count() <= MAX_LARGE_JOINS {
+        return 0;
+    }
+    let largest = nodes()
+        .filter(|(_, node)| matches!(node, IR::Scan { .. } | IR::DataFrameScan { .. }))
+        .filter_map(|(node, _)| max_height(node, ir, exprs))
+        .max()
+        .unwrap_or(0);
+    let is_large = |node: Node| {
+        max_height(node, ir, exprs).is_some_and(|height| height >= largest.div_ceil(2))
+    };
+    count(top, &is_large, ir)
 }
 
 /// The height of a plan whose last operation can add columns that cannot be deferred.
