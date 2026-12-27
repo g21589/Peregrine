@@ -73,6 +73,22 @@ fn ensure_shape(n: usize, len: usize, with_replacement: bool) -> PolarsResult<()
     Ok(())
 }
 
+/// The rows of a random sample of `n` of `len` rows.
+pub fn sample_rows(
+    n: usize,
+    len: usize,
+    with_replacement: bool,
+    shuffle: Option<bool>,
+    seed: Option<u64>,
+) -> PolarsResult<IdxCa> {
+    ensure_shape(n, len, with_replacement)?;
+    Ok(if with_replacement {
+        create_rand_index_with_replacement(n, len, seed, shuffle)
+    } else {
+        create_rand_index_no_replacement(n, len, seed, shuffle)
+    })
+}
+
 impl Series {
     pub fn sample_n(
         &self,

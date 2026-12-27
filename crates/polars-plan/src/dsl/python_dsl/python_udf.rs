@@ -49,6 +49,18 @@ impl PythonUdfExpression {
         }
     }
 
+    pub fn function(&self) -> &Py<PyAny> {
+        &self.python_function
+    }
+
+    pub fn is_elementwise(&self) -> bool {
+        self.is_elementwise
+    }
+
+    pub fn returns_scalar(&self) -> bool {
+        self.returns_scalar
+    }
+
     #[cfg(feature = "serde")]
     pub(crate) fn try_deserialize(buf: &[u8]) -> PolarsResult<Arc<dyn AnonymousColumnsUdf>> {
         use polars_utils::pl_serialize;
@@ -131,6 +143,10 @@ impl ColumnsUdf for PythonUdfExpression {
 }
 
 impl AnonymousColumnsUdf for PythonUdfExpression {
+    fn as_python(&self) -> Option<&PythonUdfExpression> {
+        Some(self)
+    }
+
     fn as_column_udf(self: Arc<Self>) -> Arc<dyn ColumnsUdf> {
         self as _
     }

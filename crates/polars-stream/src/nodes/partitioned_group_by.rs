@@ -7,28 +7,29 @@
 //!
 //! The rows of a group keep their order. The groups are returned in any order. A small input is
 //! aggregated at once.
+//!
+//! Dynamic and rolling windows of groups are aggregated in the same way. The windows of a group
+//! follow each other in the output.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use polars_arrow::array::builder::ShareStrategy;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_core::frame::DataFrame;
-use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::{Column, PlRandomState};
 use polars_core::runtime::RAYON;
 use polars_core::schema::SchemaRef;
-use polars_core::series::builder::SeriesBuilder;
-use polars_core::series::{IsSorted, Series};
+use polars_core::series::IsSorted;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_error::PolarsResult;
-use polars_expr::hash_keys::{HashKeys, KeyEncoder};
+use polars_expr::hash_keys::{HashKeys, KeyEncoder, KeyRange};
 use polars_expr::prelude::{ExecutionState, PhysicalExpr};
 use polars_mem_engine::group_by_helper;
-use polars_ooc::{CompressedFrame, memory_manager};
-use polars_plan::plans::options::InMemoryAggregation;
-use polars_utils::hashing::HashPartitioner;
+#[cfg(feature = "dynamic_group_by")]
+use polars_mem_engine::{group_by_dynamic_helper, group_by_rolling_helper};
+use polars_ooc::memory_manager;
+use polars_plan::plans::options::GroupbyOptionsIR;
 use polars_utils::pl_str::PlSmallStr;
 use rayon::prelude::*;
 
@@ -37,131 +38,27 @@ use super::rows_per_group::{RowSelector, RowsPerGroup};
 use super::{ComputeNode, NodeMemoryUsage};
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
-use crate::hash_shuffle::split::{NullRows, split};
-use crate::morsel::MorselSeq;
+use crate::hash_shuffle::split::RowPartitioner;
+use crate::morsel::{InFlightLimit, MorselSeq};
 use crate::pipe::{RecvPort, SendPort};
+use crate::utils::partitioned_rows::{Partition, PartitionedRows, default_num_partitions};
 
 /// The size of the input from which on it is partitioned.
 const DEFAULT_MIN_BYTES: u64 = 32 << 20;
-
-/// The partitions buffer about this much together before they compress their rows.
-const BUFFER_BYTES: usize = 64 << 20;
-
-/// The rows that are moved to the partitions at once.
-const BLOCK_BYTES: usize = 1 << 20;
-const MIN_BLOCK_ROWS: usize = 4096;
-
-const MIN_PARTITIONS: usize = 64;
-const PARTITIONS_PER_PIPELINE: usize = 8;
 
 struct Params {
     /// The names of the keys in the input and in the output.
     keys: Vec<(PlSmallStr, PlSmallStr)>,
     aggs: Vec<Arc<dyn PhysicalExpr>>,
-    in_memory: Option<InMemoryAggregation>,
+    options: Arc<GroupbyOptionsIR>,
     input_schema: SchemaRef,
     output_schema: SchemaRef,
     key_encoder: KeyEncoder,
     random_state: PlRandomState,
-    partitioner: HashPartitioner,
+    partitioner: RowPartitioner,
     min_bytes: u64,
     /// Set if the aggregations read no other rows.
     rows_per_group: Option<RowsPerGroup>,
-}
-
-/// Rows of one partition from several morsels.
-struct Frame {
-    rows: FrameRows,
-    /// The size before compression.
-    bytes: usize,
-    /// The morsels that the rows come from, with the number of rows from each.
-    morsels: Vec<(MorselSeq, usize)>,
-}
-
-enum FrameRows {
-    /// The rows are being compressed.
-    Pending,
-    Plain(DataFrame),
-    Compressed(CompressedFrame),
-}
-
-#[derive(Default)]
-struct Partition {
-    builder: Option<DataFrameBuilder>,
-    /// The estimated size of the rows in `builder`.
-    builder_bytes: usize,
-    /// The morsels of the rows in `builder`.
-    morsels: Vec<(MorselSeq, usize)>,
-    /// In the order in which their rows arrived.
-    frames: Vec<Frame>,
-}
-
-impl Partition {
-    /// Moves the buffered rows to a new frame.
-    fn freeze(&mut self) -> Option<DataFrame> {
-        let builder = self.builder.as_mut().filter(|b| !b.is_empty())?;
-        let df = builder.freeze_reset();
-        self.frames.push(Frame {
-            rows: FrameRows::Pending,
-            bytes: std::mem::take(&mut self.builder_bytes),
-            morsels: std::mem::take(&mut self.morsels),
-        });
-        Some(df)
-    }
-
-    fn bytes(&self) -> usize {
-        self.frames.iter().map(|frame| frame.bytes).sum()
-    }
-
-    /// All rows in the order of the input.
-    fn into_df(self, num_columns: usize) -> DataFrame {
-        let mut parts = Vec::new();
-        let mut frames = Vec::with_capacity(self.frames.len());
-        let mut num_rows = 0;
-        for (i, frame) in self.frames.into_iter().enumerate() {
-            let mut offset = 0;
-            for (seq, height) in frame.morsels {
-                parts.push((seq, i, offset, height));
-                offset += height;
-            }
-            num_rows += offset;
-            frames.push(frame.rows);
-        }
-        // Parts of the same morsel sequence number are in the order in which they arrived.
-        if parts.is_sorted() && frames.len() == 1 {
-            return match frames.pop().unwrap() {
-                FrameRows::Plain(df) => df,
-                FrameRows::Compressed(df) => df.decompress(),
-                FrameRows::Pending => unreachable!(),
-            };
-        }
-        parts.sort_unstable();
-        // One column after the other, so that the parts are still in the cache when they are
-        // copied.
-        let columns = (0..num_columns)
-            .map(|i| {
-                let parts_of_column: Vec<Series> = frames
-                    .iter()
-                    .map(|rows| match rows {
-                        FrameRows::Plain(df) => df.columns()[i].as_materialized_series().clone(),
-                        FrameRows::Compressed(df) => {
-                            df.decompress_column_at(i).take_materialized_series()
-                        },
-                        FrameRows::Pending => unreachable!(),
-                    })
-                    .collect();
-                let mut builder = SeriesBuilder::new(parts_of_column[0].dtype().clone());
-                builder.reserve(num_rows);
-                for (_, i, offset, height) in &parts {
-                    let part = &parts_of_column[*i];
-                    builder.subslice_extend(part, *offset, *height, ShareStrategy::Always);
-                }
-                builder.freeze(parts_of_column[0].name().clone()).into()
-            })
-            .collect();
-        // SAFETY: the columns have all rows, and their names are those of the input.
-        unsafe { DataFrame::new_unchecked(num_rows, columns) }
-    }
 }
 
 struct Sink {
@@ -169,7 +66,7 @@ struct Sink {
     bytes: AtomicU64,
     /// Morsels that are not partitioned.
     whole: Mutex<Vec<(MorselSeq, DataFrame)>>,
-    partitions: Vec<Mutex<Partition>>,
+    partitions: PartitionedRows,
 }
 
 impl Sink {
@@ -177,7 +74,7 @@ impl Sink {
         Self {
             bytes: AtomicU64::new(0),
             whole: Mutex::default(),
-            partitions: (0..num_partitions).map(|_| Mutex::default()).collect(),
+            partitions: PartitionedRows::new(num_partitions),
         }
     }
 
@@ -185,73 +82,17 @@ impl Sink {
     fn insert(&self, seq: MorselSeq, mut df: DataFrame, params: &Params) -> PolarsResult<()> {
         // Gathering rows by index needs single-chunk columns.
         df.rechunk_mut();
-        let row_bytes = df.estimated_size(false) as f64 / df.height() as f64;
-        let keys = params.hash_keys(&df)?;
-        let split = split(&keys, None, &params.partitioner, NullRows::FirstPartition);
-        let split = split.expect("there are several partitions");
-        drop(keys);
-
-        let num_partitions = self.partitions.len();
-        let frame_bytes = BUFFER_BYTES / num_partitions;
-        // The partitions take the rows of one block after the other, which stays in the cache.
-        let block_rows = ((BLOCK_BYTES as f64 / row_bytes.max(1.0)) as usize).max(MIN_BLOCK_ROWS);
-        // With room for the last of these blocks.
-        let frame_rows = (frame_bytes as f64 / row_bytes.max(1.0)) as usize * 9 / 8;
-        let mut done = vec![0; num_partitions];
-        // Threads that work at the same time start at different partitions, to not wait for locks.
-        let first = seq.to_u64() as usize;
-        for end in (0..df.height())
-            .step_by(block_rows)
-            .map(|start| start + block_rows)
-        {
-            for p in (0..num_partitions).map(|p| (first + p) % num_partitions) {
-                let rows = &split.partition(p)[done[p]..];
-                let rows = &rows[..rows.partition_point(|row| (*row as usize) < end)];
-                if rows.is_empty() {
-                    continue;
-                }
-                done[p] += rows.len();
-                let (frame, df) = {
-                    let mut partition = self.partitions[p].lock();
-                    let builder = partition
-                        .builder
-                        .get_or_insert_with(|| DataFrameBuilder::new(df.schema().clone()));
-                    if builder.is_empty() {
-                        builder.reserve(frame_rows);
-                    }
-                    // SAFETY: the rows were split from `df`.
-                    unsafe { builder.gather_extend(&df, rows, ShareStrategy::Never) };
-                    match partition.morsels.last_mut() {
-                        Some((last, height)) if *last == seq => *height += rows.len(),
-                        _ => partition.morsels.push((seq, rows.len())),
-                    }
-                    partition.builder_bytes += (rows.len() as f64 * row_bytes) as usize;
-                    if partition.builder_bytes < frame_bytes {
-                        continue;
-                    }
-                    let df = partition.freeze().unwrap();
-                    (partition.frames.len() - 1, df)
-                };
-                let rows = FrameRows::Compressed(CompressedFrame::new(&df));
-                self.partitions[p].lock().frames[frame].rows = rows;
-            }
-        }
+        let keys = df.select(params.keys.iter().map(|(name, _)| name.clone()))?;
+        let hash_keys = || params.hash_keys(&df);
+        let split = params.partitioner.split(keys.columns(), hash_keys)?;
+        self.partitions.insert(seq, &df, &split);
         Ok(())
     }
 
     /// The partitions that have rows, the largest first.
     fn into_partitions(self) -> Vec<Partition> {
-        let mut partitions: Vec<_> = self
-            .partitions
-            .into_iter()
-            .filter_map(|partition| {
-                let mut partition = partition.into_inner();
-                if let Some(df) = partition.freeze() {
-                    partition.frames.last_mut().unwrap().rows = FrameRows::Plain(df);
-                }
-                (!partition.frames.is_empty()).then_some(partition)
-            })
-            .collect();
+        let mut partitions = self.partitions.into_partitions();
+        partitions.retain(|partition| !partition.is_empty());
         partitions.sort_by_key(|partition| std::cmp::Reverse(partition.bytes()));
         partitions
     }
@@ -294,11 +135,12 @@ impl PartitionedGroupByNode {
     pub fn new(
         keys: Vec<(PlSmallStr, PlSmallStr)>,
         aggs: Vec<Arc<dyn PhysicalExpr>>,
-        in_memory: Option<InMemoryAggregation>,
+        options: Arc<GroupbyOptionsIR>,
         input_schema: SchemaRef,
         output_schema: SchemaRef,
         num_pipelines: usize,
         rows_per_group: Option<RowsPerGroup>,
+        key_ranges: &[KeyRange],
     ) -> Self {
         const MIN_BYTES: &str = "POLARS_PARTITIONED_GROUP_BY_MIN_BYTES";
         let min_bytes = match std::env::var(MIN_BYTES) {
@@ -308,17 +150,17 @@ impl PartitionedGroupByNode {
         let key_schema = input_schema
             .try_project(keys.iter().map(|(name, _)| name))
             .expect("the input has the keys");
-        let num_partitions = (PARTITIONS_PER_PIPELINE * num_pipelines).max(MIN_PARTITIONS);
+        let num_partitions = default_num_partitions(num_pipelines);
         Self {
             params: Params {
                 keys,
                 aggs,
-                in_memory,
+                options,
                 input_schema,
                 output_schema,
                 key_encoder: KeyEncoder::new(Arc::new(key_schema), true, &[]),
                 random_state: PlRandomState::default(),
-                partitioner: HashPartitioner::new(num_partitions, 0),
+                partitioner: RowPartitioner::new(num_partitions, key_ranges),
                 min_bytes,
                 rows_per_group,
             },
@@ -334,15 +176,36 @@ impl Params {
         Ok(self.key_encoder.hash_keys(&keys, random_state, true))
     }
 
+    /// Whether the groups are windows of the rows with equal keys.
+    fn has_windows(&self) -> bool {
+        self.options.is_dynamic() || self.options.is_rolling()
+    }
+
     fn aggregate(&self, mut df: DataFrame, state: &ExecutionState) -> PolarsResult<DataFrame> {
-        if let Some(in_memory) = &self.in_memory {
-            set_sorted_flags(&mut df, &in_memory.sorted);
+        match &self.options.in_memory {
+            Some(in_memory) => set_sorted_flags(&mut df, &in_memory.sorted),
+            None if self.has_windows() => set_sorted_flags(&mut df, &[]),
+            None => {},
         }
         let keys: Vec<Column> = self
             .keys
             .iter()
             .map(|(name, output_name)| Ok(df.column(name)?.clone().with_name(output_name.clone())))
             .collect::<PolarsResult<_>>()?;
+
+        #[cfg(feature = "dynamic_group_by")]
+        if let Some(windows) = &self.options.dynamic {
+            let schema = &self.output_schema;
+            return group_by_dynamic_helper(
+                df, keys, &self.aggs, windows, None, state, schema, None,
+            );
+        } else if let Some(windows) = &self.options.rolling {
+            let schema = &self.output_schema;
+            return group_by_rolling_helper(
+                df, keys, &self.aggs, windows, None, state, schema, None,
+            );
+        }
+
         group_by_helper(
             df,
             keys,
@@ -382,7 +245,7 @@ impl Params {
             }));
         }
 
-        if whole.is_empty() && (self.in_memory.as_ref()).is_some_and(|m| !m.is_required) {
+        if whole.is_empty() && (self.options.in_memory.as_ref()).is_some_and(|m| !m.is_required) {
             // Another node has the rows, see `group_by_choice`.
             let empty = DataFrame::empty_with_schema(&self.output_schema);
             let source = InMemorySourceNode::new(Arc::new(empty), MorselSeq::default());
@@ -414,9 +277,7 @@ impl Partitions {
         let partition = partition.lock().take().unwrap();
         // The rows and what the in-memory engine needs to aggregate them.
         let _reservation = memory_manager().reserve(2 * partition.bytes() as u64).await;
-        params
-            .aggregate(partition.into_df(params.input_schema.len()), state)
-            .map(Some)
+        params.aggregate(partition.into_df(), state).map(Some)
     }
 }
 
@@ -545,11 +406,13 @@ impl ComputeNode for PartitionedGroupByNode {
                 assert!(recv_ports[0].is_none());
                 let partitions = &*partitions;
                 let senders = send_ports[0].take().unwrap().parallel();
+                let limit = InFlightLimit::default_size(senders.len());
                 spawn_in_memory_senders(
                     scope,
                     senders,
                     &partitions.next,
                     MorselSeq::default(),
+                    limit,
                     move |i| partitions.aggregate(i, params, &state.in_memory_exec_state),
                     join_handles,
                 );

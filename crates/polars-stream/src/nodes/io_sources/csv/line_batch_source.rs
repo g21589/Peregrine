@@ -15,6 +15,7 @@ use polars_utils::mem::prefetch::prefetch_l2;
 use polars_utils::slice_enum::Slice;
 
 use super::{NO_SLICE, SLICE_ENDED};
+use crate::morsel::{InFlightLimit, InFlightPermit};
 use crate::nodes::{MorselSeq, TaskPriority};
 use crate::utils::tokio_handle_ext;
 
@@ -38,6 +39,8 @@ pub(super) struct LineBatch {
     /// Position of this chunk relative to the start of the file according to CountLines.
     pub(super) row_offset: usize,
     pub(super) morsel_seq: MorselSeq,
+    /// For the rows, which take more memory than the lines.
+    pub(super) in_flight: Option<InFlightPermit>,
 }
 
 pub(super) struct LineBatchSource {
@@ -144,6 +147,7 @@ impl LineBatchSource {
             }));
 
         let mut slicer = BatchSlicer::new(pre_slice, needs_full_row_count);
+        let mut limit = InFlightLimit::new(InFlightLimit::default_size(num_pipelines));
 
         // Ramp up the lookahead so that small slices don't analyze far beyond what they need.
         let max_blocks_in_flight = 2 * num_pipelines.max(1);
@@ -231,6 +235,7 @@ impl LineBatchSource {
 
             if !send_batch(
                 &mut slicer,
+                &mut limit,
                 &mut line_batch_tx,
                 batch_slice,
                 std::mem::take(&mut batch_lines),
@@ -249,7 +254,7 @@ impl LineBatchSource {
             let tail = take_rows(&mut carry, &segment, prev_cut..segment.len());
             if !tail.is_empty() {
                 let (n_lines, _) = line_counter.count_rows(&tail, true);
-                send_batch(&mut slicer, &mut line_batch_tx, tail, n_lines).await;
+                send_batch(&mut slicer, &mut limit, &mut line_batch_tx, tail, n_lines).await;
             }
         }
 
@@ -281,9 +286,14 @@ impl LineBatchSource {
                     max_wide_batch_size(self.num_projected_columns),
                 );
 
-                while let Some(batch) = producer.next_batch()? {
+                let mut limit = InFlightLimit::new(InFlightLimit::default_size(self.num_pipelines));
+                while let Some(mut batch) = producer.next_batch()? {
                     // Effectively, this is `blocking_send`.
-                    if ASYNC.block_on(line_batch_tx.send(batch)).is_err() {
+                    let send = async {
+                        batch.in_flight = limit.acquire().await;
+                        line_batch_tx.send(batch).await
+                    };
+                    if ASYNC.block_on(send).is_err() {
                         break;
                     }
                 }
@@ -310,12 +320,16 @@ fn take_rows(carry: &mut Vec<u8>, segment: &Buffer<u8>, range: Range<usize>) -> 
 /// Returns false if no more batches should be sent.
 async fn send_batch(
     slicer: &mut BatchSlicer,
+    limit: &mut InFlightLimit,
     line_batch_tx: &mut distributor_channel::Sender<LineBatch>,
     mem_slice: Buffer<u8>,
     n_lines: usize,
 ) -> bool {
     match slicer.make_batch(mem_slice, n_lines) {
-        BatchAction::Send(batch) => line_batch_tx.send(batch).await.is_ok(),
+        BatchAction::Send(mut batch) => {
+            batch.in_flight = limit.acquire().await;
+            line_batch_tx.send(batch).await.is_ok()
+        },
         BatchAction::Skip => true,
         BatchAction::Stop => false,
     }
@@ -387,6 +401,7 @@ impl BatchSlicer {
             slice,
             row_offset: self.row_offset,
             morsel_seq: self.morsel_seq,
+            in_flight: None,
         })
     }
 }

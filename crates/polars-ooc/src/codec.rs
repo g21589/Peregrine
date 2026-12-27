@@ -9,6 +9,7 @@
 
 use std::hash::BuildHasher;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 
 use fsst::{Compressor, Decompressor, Symbol};
 use polars_arrow::array::{Array, BinaryViewArray, PrimitiveArray, View};
@@ -278,13 +279,17 @@ impl Ints {
         prefetch_l1(self.data.as_ptr().wrapping_add(block.start + bit / 8));
     }
 
-    /// Calls `f` with the values of each block.
-    fn for_each(&self, mut f: impl FnMut(&[u64], u8)) {
+    /// Calls `f` with these values, block by block.
+    fn for_each(&self, rows: Range<usize>, mut f: impl FnMut(&[u64], u8)) {
+        assert!(rows.start <= rows.end && rows.end <= self.len);
+        if rows.is_empty() {
+            return;
+        }
         let mut values = [0u64; BLOCK];
-        let mut remaining = self.len;
-        for block in &self.blocks {
-            let len = remaining.min(BLOCK);
-            remaining -= len;
+        for i in rows.start / BLOCK..rows.end.div_ceil(BLOCK) {
+            let block = &self.blocks[i];
+            let first = i * BLOCK;
+            let len = (rows.end - first).min(BLOCK);
             let num_bits = block.num_bits as usize;
             if num_bits == 0 {
                 values = [0; BLOCK];
@@ -304,7 +309,10 @@ impl Ints {
                     *value = value.wrapping_add(block.line(i));
                 }
             }
-            f(&values[..len], block.num_decimals);
+            f(
+                &values[rows.start.saturating_sub(first)..len],
+                block.num_decimals,
+            );
         }
     }
 }
@@ -449,9 +457,9 @@ impl Ints {
         out.finish()
     }
 
-    fn decompress<T: Packable>(&self) -> Vec<T> {
-        let mut out = Vec::with_capacity(self.len);
-        self.for_each(|values, num_decimals| {
+    fn decompress<T: Packable>(&self, rows: Range<usize>) -> Vec<T> {
+        let mut out = Vec::with_capacity(rows.len());
+        self.for_each(rows, |values, num_decimals| {
             if num_decimals == NOT_DECIMAL {
                 out.extend(values.iter().map(|v| T::from_bits(*v)))
             } else {
@@ -476,25 +484,127 @@ unsafe fn prefetch<'a>(rows: &[RowRef], i: usize, ints: impl Fn(usize) -> &'a In
     }
 }
 
+/// The values that tell whether they repeat.
+const SAMPLED_NUMBERS: usize = 1024;
+/// With random values from a set, more different ones in the sample are from too large a set.
+const MAX_DIFFERENT_NUMBERS: usize = 1000;
+
 pub struct CompressedPrimitive {
+    /// The values, or their numbers in `dictionary`.
     values: Ints,
+    /// The bits of different values, if they repeat and are hard to pack, such as the mean of its
+    /// group in every row.
+    dictionary: Option<Box<[u64]>>,
     validity: Option<Bitmap>,
 }
 
 impl CompressedPrimitive {
     pub fn new<T: Packable>(array: &PrimitiveArray<T>) -> Self {
         let validity = array.validity().filter(|v| v.unset_bits() > 0);
+        let mut values = Ints::compress(array.values(), validity);
+        let mut dictionary = None;
+        // Few bits for a value cannot get much fewer.
+        if size_of::<T>() >= 4
+            && values.size() > 2 * array.len()
+            && let Some((numbers, different)) = Self::to_dictionary(array.values(), validity)
+            && numbers.size() + size_of_val(&*different) < values.size() / 4 * 3
+        {
+            values = numbers;
+            dictionary = Some(different);
+        }
         Self {
-            values: Ints::compress(array.values(), validity),
+            values,
+            dictionary,
             validity: validity.map(compact),
         }
     }
 
-    pub fn decompress<T: Packable>(&self, dtype: ArrowDataType) -> PrimitiveArray<T> {
+    /// Finds the numbers of the values if they repeat. Nulls get any number.
+    fn to_dictionary<T: Packable>(
+        values: &[T],
+        validity: Option<&Bitmap>,
+    ) -> Option<(Ints, Box<[u64]>)> {
+        if values.len() < 4 * SAMPLED_NUMBERS {
+            return None;
+        }
+        let sample = values.iter().step_by(values.len() / SAMPLED_NUMBERS);
+        let mut sample: Vec<u64> = sample
+            .take(SAMPLED_NUMBERS)
+            .map(|value| value.to_bits())
+            .collect();
+        sample.sort_unstable();
+        sample.dedup();
+        if sample.len() > MAX_DIFFERENT_NUMBERS {
+            return None;
+        }
+
+        let hash = |bits: u64| {
+            folded_multiply(bits ^ 0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F) as usize
+        };
+        let mut different = Vec::new();
+        // The numbers of the values from the place on where their hash points to. At least half of
+        // the slots are free.
+        let mut slots = vec![NO_VALUE; 4 * SAMPLED_NUMBERS];
+        let mut numbers = Vec::with_capacity(values.len());
+        for (i, value) in values.iter().enumerate() {
+            if validity.is_some_and(|validity| !validity.get_bit(i)) {
+                numbers.push(numbers.last().copied().unwrap_or(0));
+                continue;
+            }
+            let bits = value.to_bits();
+            let mut slot = hash(bits) & (slots.len() - 1);
+            let number = loop {
+                let number = slots[slot];
+                if number == NO_VALUE {
+                    break different.len() as u32;
+                }
+                if different[number as usize] == bits {
+                    break number;
+                }
+                slot = (slot + 1) & (slots.len() - 1);
+            };
+            if number as usize == different.len() {
+                different.push(bits);
+                slots[slot] = number;
+                if different.len() > values.len() / 4 {
+                    return None;
+                }
+                if slots.len() < 2 * different.len() {
+                    slots = vec![NO_VALUE; 2 * slots.len()];
+                    for (number, bits) in different.iter().enumerate() {
+                        let mut slot = hash(*bits) & (slots.len() - 1);
+                        while slots[slot] != NO_VALUE {
+                            slot = (slot + 1) & (slots.len() - 1);
+                        }
+                        slots[slot] = number as u32;
+                    }
+                }
+            }
+            numbers.push(number as u64);
+        }
+        (!different.is_empty()).then(|| (Ints::from_values(numbers), different.into()))
+    }
+
+    pub fn decompress<T: Packable>(
+        &self,
+        dtype: ArrowDataType,
+        rows: Range<usize>,
+    ) -> PrimitiveArray<T> {
+        let values: Vec<T> = match &self.dictionary {
+            None => self.values.decompress(rows.clone()),
+            Some(different) => {
+                let mut out = Vec::with_capacity(rows.len());
+                self.values.for_each(rows.clone(), |numbers, _| {
+                    let values = numbers.iter().map(|number| different[*number as usize]);
+                    out.extend(values.map(T::from_bits));
+                });
+                out
+            },
+        };
         PrimitiveArray::new(
             dtype,
-            self.values.decompress().into(),
-            self.validity.clone(),
+            values.into(),
+            slice_validity(self.validity.as_ref(), rows),
         )
     }
 
@@ -514,7 +624,13 @@ impl CompressedPrimitive {
                 |chunk| &chunk.values,
                 |_, chunk, row| {
                     let (bits, num_decimals) = chunk.values.get_unchecked(row);
-                    values.push_unchecked(T::decode(bits, num_decimals));
+                    values.push_unchecked(match &chunk.dictionary {
+                        None => T::decode(bits, num_decimals),
+                        // The values of nulls are in the dictionary too, if there is any.
+                        Some(different) => {
+                            T::from_bits(different.get(bits as usize).copied().unwrap_or(0))
+                        },
+                    });
                 },
             )
         };
@@ -522,8 +638,21 @@ impl CompressedPrimitive {
         PrimitiveArray::new(dtype, values.into(), validity)
     }
 
+    /// The bits of the last value. Panics if there is none.
+    pub fn last(&self) -> u64 {
+        // SAFETY: it is in-bounds, as this checks.
+        let last = self.values.len.checked_sub(1).unwrap();
+        let (bits, _) = unsafe { self.values.get_unchecked(last) };
+        match &self.dictionary {
+            None => bits,
+            Some(different) => different[bits as usize],
+        }
+    }
+
     pub fn size(&self) -> usize {
-        self.values.size() + validity_size(self.validity.as_ref())
+        self.values.size()
+            + self.dictionary.as_deref().map_or(0, size_of_val)
+            + validity_size(self.validity.as_ref())
     }
 }
 
@@ -532,6 +661,12 @@ pub fn compact(bitmap: &Bitmap) -> Bitmap {
     let mut out = BitmapBuilder::with_capacity(bitmap.len());
     out.extend_from_bitmap(bitmap);
     out.freeze()
+}
+
+/// The validity of some of the rows.
+pub fn slice_validity(validity: Option<&Bitmap>, rows: Range<usize>) -> Option<Bitmap> {
+    let validity = validity?.clone().sliced(rows.start, rows.len());
+    (validity.unset_bits() > 0).then_some(validity)
 }
 
 pub fn validity_size(validity: Option<&Bitmap>) -> usize {
@@ -784,24 +919,25 @@ impl Template {
     }
 
     /// All values together must fit in a buffer.
-    fn decompress(&self, numbers: &Ints) -> ViewBuilder {
-        let mut out = ViewBuilder::new(numbers.len);
+    fn decompress(&self, numbers: &Ints, rows: Range<usize>) -> ViewBuilder {
+        let num_rows = rows.len();
+        let mut out = ViewBuilder::new(num_rows);
         let len = self.bytes.len();
         if self.is_inline() {
-            numbers.for_each(|numbers, _| {
+            numbers.for_each(rows, |numbers, _| {
                 let views = numbers.iter().map(|number| self.inline_view(*number));
                 out.views.extend(views);
             });
-        } else {
-            let mut bytes = Vec::with_capacity(numbers.len * len);
+        } else if num_rows > 0 {
+            let mut bytes = Vec::with_capacity(num_rows * len);
             bytes.extend_from_slice(&self.bytes);
-            while bytes.len() < numbers.len * len {
-                let missing = numbers.len * len - bytes.len();
+            while bytes.len() < num_rows * len {
+                let missing = num_rows * len - bytes.len();
                 bytes.extend_from_within(..missing.min(bytes.len()));
             }
             let mut values = bytes.chunks_exact_mut(len);
             let mut offset = 0;
-            numbers.for_each(|numbers, _| {
+            numbers.for_each(rows, |numbers, _| {
                 out.views.extend(numbers.iter().map(|number| {
                     let value = values.next().unwrap();
                     self.write_digits(*number, value);
@@ -812,7 +948,7 @@ impl Template {
             });
             out.buffers.push(bytes.into());
         }
-        out.total_len = numbers.len * len;
+        out.total_len = num_rows * len;
         out
     }
 }
@@ -1115,13 +1251,15 @@ impl CompressedBinary {
         BinaryValues::Bytes(Ints::compress(&offsets, None), bytes, None)
     }
 
-    pub fn decompress(&self) -> BinaryViewArray {
+    pub fn decompress(&self, rows: Range<usize>) -> BinaryViewArray {
+        assert!(rows.start <= rows.end && rows.end <= self.len);
+        let validity = slice_validity(self.validity.as_ref(), rows.clone());
         let out = match &self.values {
             BinaryValues::Dictionary(codes, dictionary) => {
-                let mut out = ViewBuilder::new(self.len);
+                let mut out = ViewBuilder::new(rows.len());
                 out.push_buffers(dictionary.data_buffers());
                 let values = dictionary.views();
-                codes.for_each(|codes, _| {
+                codes.for_each(rows, |codes, _| {
                     out.views.extend(codes.iter().map(|code| {
                         let view = values[*code as usize];
                         out.total_len += view.length as usize;
@@ -1131,22 +1269,23 @@ impl CompressedBinary {
                 out
             },
             BinaryValues::Numbers(template, numbers) => {
-                if self.len * template.bytes.len() > MAX_BUFFER_LEN {
+                if rows.len() * template.bytes.len() > MAX_BUFFER_LEN {
                     // This is the way that can use several buffers.
-                    let rows = (0..self.len as u32).map(|row| RowRef { chunk: 0, row });
+                    let rows =
+                        (rows.start as u32..rows.end as u32).map(|row| RowRef { chunk: 0, row });
                     // SAFETY: these are all rows.
                     let rows: Vec<_> = rows.collect();
                     return unsafe { Self::take(&[self], Rows::Single(&rows)) };
                 }
-                template.decompress(numbers)
+                template.decompress(numbers, rows)
             },
             BinaryValues::Bytes(offsets, bytes, symbols) => {
-                let mut out = ViewBuilder::new(self.len);
-                let mut start = 0;
-                // The first offset is where the first value starts.
-                let mut is_first = true;
-                offsets.for_each(|offsets, _| {
-                    for end in &offsets[is_first as usize..] {
+                let mut out = ViewBuilder::new(rows.len());
+                // SAFETY: there is an offset for the end of the last row.
+                let (start, _) = unsafe { offsets.get_unchecked(rows.start) };
+                let mut start = start as usize;
+                offsets.for_each(rows.start + 1..rows.end + 1, |offsets, _| {
+                    for end in offsets {
                         let value = &bytes[start..*end as usize];
                         start = *end as usize;
                         match symbols {
@@ -1154,12 +1293,11 @@ impl CompressedBinary {
                             Some(symbols) => symbols.decompress(value, &mut out),
                         }
                     }
-                    is_first = false;
                 });
                 out
             },
         };
-        out.finish(self.validity.clone())
+        out.finish(validity)
     }
 
     /// Reads rows from chunks.
@@ -1221,6 +1359,21 @@ impl CompressedBinary {
             },
         };
         values + validity_size(self.validity.as_ref())
+    }
+
+    /// About how many bytes the values take up when they are not compressed.
+    pub fn decompressed_size(&self) -> usize {
+        let views = self.len * size_of::<View>();
+        match &self.values {
+            // The values that are the same share their bytes.
+            BinaryValues::Dictionary(..) => views,
+            BinaryValues::Numbers(template, _) if template.is_inline() => views,
+            BinaryValues::Numbers(template, _) => views + self.len * template.bytes.len(),
+            // Symbols usually make text half as long.
+            BinaryValues::Bytes(_, bytes, symbols) => {
+                views + bytes.len() * (1 + symbols.is_some() as usize)
+            },
+        }
     }
 }
 
@@ -1373,16 +1526,36 @@ mod tests {
         (rows, numbers, runs)
     }
 
+    /// Ranges that start and end within blocks and between them.
+    fn some_ranges(len: usize) -> impl Iterator<Item = Range<usize>> {
+        let places = [0, 1, 7, 1000, 1023, 1024, 1025, 2048, 2500, 4999, len];
+        let mut places: Vec<_> = places.into_iter().filter(|i| *i <= len).collect();
+        places.sort();
+        (0..places.len()).flat_map(move |i| {
+            let places = places.clone();
+            (i..places.len()).map(move |j| places[i]..places[j])
+        })
+    }
+
     fn roundtrip<T: Packable>(values: Vec<Option<T>>) -> usize {
         let array = PrimitiveArray::from_iter(values);
         let compressed = CompressedPrimitive::new(&array);
-        let result: PrimitiveArray<T> = compressed.decompress(array.dtype().clone());
+        let result: PrimitiveArray<T> =
+            compressed.decompress(array.dtype().clone(), 0..array.len());
         // Compares the bits of floats.
         let bits =
             |array: &PrimitiveArray<T>, i| (!array.is_null(i)).then(|| array.value(i).to_bits());
         assert_eq!(result.len(), array.len());
         for i in 0..array.len() {
             assert_eq!(bits(&result, i), bits(&array, i));
+        }
+        for rows in some_ranges(array.len()) {
+            let part: PrimitiveArray<T> =
+                compressed.decompress(array.dtype().clone(), rows.clone());
+            assert_eq!(part.len(), rows.len());
+            for (i, row) in rows.enumerate() {
+                assert_eq!(bits(&part, i), bits(&array, row));
+            }
         }
 
         let other = array.clone().sliced(array.len() / 3, array.len() / 2);
@@ -1464,10 +1637,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeated_numbers() {
+        let mean = |i: usize| (i * 7919 % 1000) as f64 / 7.0;
+        let len = 50_000;
+        let size = roundtrip((0..len).map(|i| Some(mean(i))).collect());
+        // Ten bits and a dictionary.
+        assert!(size < len * 10 / 8 + 1000 * 8 + 4096, "{size}");
+        let with_nulls = (0..len).map(|i| (i % 7 != 0).then(|| mean(i)));
+        assert!(roundtrip(with_nulls.collect()) < len * 11 / 8 + 1000 * 8 + 8192);
+        // Nulls before all values.
+        roundtrip((0..len).map(|i| (i > 9000).then(|| mean(i))).collect());
+        let large = |i: usize| (i % 3000) as i64 * 0x1234_5678_9ABC;
+        assert!(roundtrip((0..len).map(|i| Some(large(i))).collect()) < len * 3);
+        let hash = |i: usize| (i as u32).wrapping_mul(0x9E37_79B9);
+        roundtrip((0..len).map(|i| Some(hash(i % 500))).collect());
+        // These do not repeat, or more and more the later they come.
+        roundtrip((0..len).map(|i| Some(i as f64 / 7.0)).collect());
+        roundtrip((0..len).map(|i| Some(mean(i % (i / 9 + 1)))).collect());
+        roundtrip(
+            (0..len)
+                .map(|i| Some(i.max(len / 2) as f64 / 7.0))
+                .collect(),
+        );
+        roundtrip::<f64>(
+            (0..len)
+                .map(|i| (i % 9 == 0).then_some(1e300 / 3.0))
+                .collect(),
+        );
+    }
+
     fn roundtrip_binary(values: Vec<Option<String>>) -> (usize, CompressedBinary) {
         let array = BinaryViewArray::from_slice(&values);
         let compressed = CompressedBinary::new(&array);
-        assert_eq!(compressed.decompress(), array);
+        assert_eq!(compressed.decompress(0..array.len()), array);
+        for rows in some_ranges(array.len()) {
+            let part = array.clone().sliced(rows.start, rows.len());
+            assert_eq!(compressed.decompress(rows), part);
+        }
         let other = array.clone().sliced(array.len() / 3, array.len() / 2);
         let chunks = [&compressed, &CompressedBinary::new(&other)];
         let lens = [array.len(), other.len()];
@@ -1506,7 +1713,7 @@ mod tests {
         let array = BinaryViewArray::from_slice(values);
         let compressed = CompressedBinary::new(&array);
         assert!(matches!(compressed.values, BinaryValues::Bytes(_, _, None)));
-        assert_eq!(compressed.decompress(), array);
+        assert_eq!(compressed.decompress(0..array.len()), array);
     }
 
     #[test]

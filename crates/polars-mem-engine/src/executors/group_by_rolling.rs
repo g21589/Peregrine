@@ -60,6 +60,58 @@ pub(super) fn sort_and_groups(
     Ok(groups)
 }
 
+/// Aggregates the window of every row, among the rows with equal keys if there are keys. The rows are
+/// returned in the order of their encoded keys.
+#[cfg(feature = "dynamic_group_by")]
+#[allow(clippy::too_many_arguments)]
+pub fn group_by_rolling_helper(
+    mut df: DataFrame,
+    mut keys: Vec<Column>,
+    aggs: &[Arc<dyn PhysicalExpr>],
+    options: &RollingGroupOptionsIR,
+    apply: Option<&PlanCallback<DataFrame, DataFrame>>,
+    state: &ExecutionState,
+    output_schema: &SchemaRef,
+    slice: Option<Slice>,
+) -> PolarsResult<DataFrame> {
+    let group_by = if !keys.is_empty() {
+        Some(sort_and_groups(&mut df, &mut keys)?)
+    } else {
+        None
+    };
+
+    let (mut time_key, groups) = df.rolling(group_by, options)?;
+
+    if let Some(f) = apply {
+        let gb = GroupBy::new(&df, vec![], groups, None);
+        return gb.apply_sliced(slice, move |df| f.call(df), Some(output_schema));
+    }
+
+    let mut groups = &groups;
+    #[allow(unused_assignments)]
+    // it is unused because we only use it to keep the lifetime of sliced_group valid
+    let mut sliced_groups = None;
+
+    if let Some(slice) = slice {
+        sliced_groups = Some(groups.slice(slice));
+        groups = sliced_groups.as_ref().unwrap();
+
+        time_key = time_key.slice(slice);
+        for k in &mut keys {
+            *k = k.slice(slice);
+        }
+    }
+
+    let agg_columns = evaluate_aggs(&df, aggs, groups, state)?;
+
+    let mut columns = Vec::with_capacity(agg_columns.len() + 1 + keys.len());
+    columns.extend_from_slice(&keys);
+    columns.push(time_key);
+    columns.extend(agg_columns);
+
+    DataFrame::new_infer_height(columns)
+}
+
 impl GroupByRollingExec {
     #[cfg(feature = "dynamic_group_by")]
     fn execute_impl(
@@ -69,48 +121,21 @@ impl GroupByRollingExec {
     ) -> PolarsResult<DataFrame> {
         df.rechunk_mut_par();
 
-        let mut keys = self
+        let keys = self
             .keys
             .iter()
             .map(|e| e.evaluate(&df, state))
             .collect::<PolarsResult<Vec<_>>>()?;
-
-        let group_by = if !self.keys.is_empty() {
-            Some(sort_and_groups(&mut df, &mut keys)?)
-        } else {
-            None
-        };
-
-        let (mut time_key, groups) = df.rolling(group_by, &self.options)?;
-
-        if let Some(f) = &self.apply {
-            let gb = GroupBy::new(&df, vec![], groups, None);
-            return gb.apply_sliced(self.slice, move |df| f.call(df), Some(&self.output_schema));
-        }
-
-        let mut groups = &groups;
-        #[allow(unused_assignments)]
-        // it is unused because we only use it to keep the lifetime of sliced_group valid
-        let mut sliced_groups = None;
-
-        if let Some(slice) = self.slice {
-            sliced_groups = Some(groups.slice(slice));
-            groups = sliced_groups.as_ref().unwrap();
-
-            time_key = time_key.slice(slice);
-            for k in &mut keys {
-                *k = k.slice(slice);
-            }
-        }
-
-        let agg_columns = evaluate_aggs(&df, &self.aggs, groups, state)?;
-
-        let mut columns = Vec::with_capacity(agg_columns.len() + 1 + keys.len());
-        columns.extend_from_slice(&keys);
-        columns.push(time_key);
-        columns.extend(agg_columns);
-
-        DataFrame::new_infer_height(columns)
+        group_by_rolling_helper(
+            df,
+            keys,
+            &self.aggs,
+            &self.options,
+            self.apply.as_ref(),
+            state,
+            &self.output_schema,
+            self.slice,
+        )
     }
 }
 

@@ -10,6 +10,8 @@ pub(crate) mod append;
 mod apply;
 #[cfg(feature = "approx_unique")]
 mod approx_n_unique;
+#[cfg(feature = "approx_unique")]
+pub use approx_n_unique::ApproxNUniqueSketch;
 pub mod arity;
 pub mod binning;
 mod bit_repr;

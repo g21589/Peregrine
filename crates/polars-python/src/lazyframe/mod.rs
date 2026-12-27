@@ -1,4 +1,8 @@
+#[cfg(all(feature = "pymethods", feature = "streaming"))]
+pub mod blocks;
 mod exitable;
+#[cfg(all(feature = "pymethods", feature = "streaming"))]
+pub mod function_calls;
 #[cfg(feature = "pymethods")]
 mod general;
 mod optflags;

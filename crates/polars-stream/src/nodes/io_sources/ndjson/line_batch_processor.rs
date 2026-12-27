@@ -7,7 +7,7 @@ use polars_error::PolarsResult;
 use polars_utils::priority::Priority;
 
 use super::chunk_reader::ChunkReader;
-use crate::morsel::SourceToken;
+use crate::morsel::{InFlightPermit, SourceToken};
 use crate::nodes::MorselSeq;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::io_sources::multi_scan::reader_interface::output::FileReaderOutputSend;
@@ -56,14 +56,19 @@ impl LineBatchProcessor {
         let mut n_rows_processed: usize = 0;
 
         if !matches!(output_port, LineBatchProcessorOutputPort::Closed) {
-            while let Ok(LineBatch { bytes, chunk_idx }) = line_batch_rx.recv().await {
+            while let Ok(LineBatch {
+                bytes,
+                chunk_idx,
+                in_flight,
+            }) = line_batch_rx.recv().await
+            {
                 let df = chunk_reader.read_chunk(bytes)?;
 
                 n_rows_processed = n_rows_processed.saturating_add(df.height());
 
                 let morsel_seq = MorselSeq::new(chunk_idx as u64);
 
-                if output_port.send(morsel_seq, df).await.is_err() {
+                if output_port.send(morsel_seq, df, in_flight).await.is_err() {
                     break;
                 }
             }
@@ -77,6 +82,7 @@ impl LineBatchProcessor {
             while let Ok(LineBatch {
                 bytes,
                 chunk_idx: _,
+                in_flight: _,
             }) = line_batch_rx.recv().await
             {
                 n_rows_processed = n_rows_processed.saturating_add(count_rows_fn(&bytes));
@@ -96,6 +102,8 @@ pub(super) struct LineBatch {
     /// Safety: This is sent between 2 places that both hold a reference to the underlying Buffer.
     pub(super) bytes: Buffer<u8>,
     pub(super) chunk_idx: usize,
+    /// For the rows, which take more memory than the lines.
+    pub(super) in_flight: Option<InFlightPermit>,
 }
 
 /// We are connected to different outputs depending on query.
@@ -124,13 +132,19 @@ impl LineBatchProcessorOutputPort {
         }
     }
 
-    async fn send(&mut self, morsel_seq: MorselSeq, df: DataFrame) -> Result<(), ()> {
+    async fn send(
+        &mut self,
+        morsel_seq: MorselSeq,
+        df: DataFrame,
+        in_flight: Option<InFlightPermit>,
+    ) -> Result<(), ()> {
         use LineBatchProcessorOutputPort::*;
 
         let result = async {
             match self {
                 Direct { tx, source_token } => {
-                    let morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
+                    let mut morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
+                    morsel.set_source_permit(in_flight);
                     tx.send_morsel(morsel).await.map_err(|_| ())?;
                     Ok(())
                 },

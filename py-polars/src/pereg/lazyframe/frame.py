@@ -2234,6 +2234,10 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         engine_ = _select_engine(engine)
         post_opt_callback = _kwargs.get("post_opt_callback")
 
+        if not background and post_opt_callback is None:
+            df = engine_._collect_query(self, optimizations=optimizations)
+            if df is not None:
+                return df
         return engine_.collect(
             self,
             optimizations=optimizations,

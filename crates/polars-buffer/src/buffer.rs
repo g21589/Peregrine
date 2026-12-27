@@ -1,3 +1,4 @@
+use std::cell::UnsafeCell;
 use std::ops::{Deref, Range, RangeBounds};
 use std::sync::LazyLock;
 
@@ -363,16 +364,24 @@ impl<T: Clone> Buffer<T> {
 #[derive(Copy, Clone)]
 struct Aligned([u8; 4096]);
 
-// We intentionally leak 8MiB of zeroed memory once so we don't have to
-// refcount it.
 const GLOBAL_ZERO_SIZE: usize = 8 * 1024 * 1024;
-static GLOBAL_ZEROES: LazyLock<SharedStorage<Aligned>> = LazyLock::new(|| {
+const GLOBAL_ZERO_CHUNKS: usize = GLOBAL_ZERO_SIZE / size_of::<Aligned>();
+
+/// Nothing writes to these. They are in an `UnsafeCell` only to be in the part of the binary for
+/// writable zeroes. Unlike a constant or an allocation, that takes no memory until it is written.
+struct GlobalZeroes(UnsafeCell<[Aligned; GLOBAL_ZERO_CHUNKS]>);
+
+// SAFETY: they are only read.
+unsafe impl Sync for GlobalZeroes {}
+
+static GLOBAL_ZEROES: GlobalZeroes =
+    GlobalZeroes(UnsafeCell::new([Aligned([0; _]); GLOBAL_ZERO_CHUNKS]));
+
+// These don't have to be refcounted.
+static GLOBAL_ZERO_STORAGE: LazyLock<SharedStorage<Aligned>> = LazyLock::new(|| {
     const { assert!(GLOBAL_ZERO_SIZE.is_multiple_of(size_of::<Aligned>())) };
-    let chunks = GLOBAL_ZERO_SIZE / size_of::<Aligned>();
-    let v = vec![Aligned([0; _]); chunks];
-    let mut ss = SharedStorage::from_vec(v);
-    ss.leak();
-    ss
+    // SAFETY: nothing writes to them.
+    SharedStorage::from_static(unsafe { &*GLOBAL_ZEROES.0.get() })
 });
 
 impl<T: Zeroable> Buffer<T> {
@@ -381,7 +390,7 @@ impl<T: Zeroable> Buffer<T> {
         if align_of::<T>() <= align_of::<Aligned>() && bytes_needed <= GLOBAL_ZERO_SIZE {
             unsafe {
                 // SAFETY: we checked the alignment of T, that it fits, and T is zeroable.
-                let storage = GLOBAL_ZEROES.clone().transmute_unchecked::<T>();
+                let storage = GLOBAL_ZERO_STORAGE.clone().transmute_unchecked::<T>();
                 let ptr = storage.as_ptr();
                 Buffer {
                     storage,

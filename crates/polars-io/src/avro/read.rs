@@ -4,9 +4,10 @@ use polars_arrow::io::avro::{self, read};
 use polars_arrow::record_batch::RecordBatch;
 use polars_core::error::to_compute_err;
 use polars_core::prelude::*;
+use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 
 use crate::prelude::*;
-use crate::shared::{ArrowReader, finish_reader};
+use crate::shared::{ArrowReader, read_frames};
 
 /// Read [Apache Avro] format into a [`DataFrame`]
 ///
@@ -98,8 +99,24 @@ where
         self
     }
 
-    fn finish(mut self) -> PolarsResult<DataFrame> {
+    fn finish(self) -> PolarsResult<DataFrame> {
         let rechunk = self.rechunk;
+        let mut dfs = Vec::new();
+        let schema = self.read_batches(|df| dfs.push(df))?;
+        if dfs.is_empty() {
+            return Ok(DataFrame::empty_with_schema(&schema));
+        }
+        let mut df = accumulate_dataframes_vertical_unchecked(dfs);
+        if rechunk {
+            df.rechunk_mut_par();
+        }
+        Ok(df)
+    }
+}
+
+impl<R: Read + Seek> AvroReader<R> {
+    /// Calls `push` with one block of the file after another. Returns the schema of the file.
+    pub fn read_batches(mut self, push: impl FnMut(DataFrame)) -> PolarsResult<Schema> {
         let metadata = read::read_metadata(&mut self.reader)?;
         let schema = read::infer_schema(&metadata.record)?;
 
@@ -119,13 +136,7 @@ where
 
         let avro_reader = avro::read::Reader::new(&mut self.reader, metadata, schema, projection);
 
-        finish_reader(
-            avro_reader,
-            rechunk,
-            self.n_rows,
-            None,
-            &projected_schema,
-            None,
-        )
+        read_frames(avro_reader, self.n_rows, None, None, push)?;
+        Ok(Schema::from_arrow_schema(&projected_schema))
     }
 }

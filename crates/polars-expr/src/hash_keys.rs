@@ -14,7 +14,7 @@ use polars_core::frame::column::{DictionaryColumn, SharedDictionary};
 use polars_core::prelude::row_encode::_get_rows_encoded_unordered;
 use polars_core::prelude::{ChunkedArray, DataType, PlRandomState, PolarsDataType, *};
 use polars_core::series::Series;
-use polars_ooc::Spillable;
+use polars_ooc::{CompressedFrame, Spillable};
 use polars_utils::IdxSize;
 use polars_utils::cardinality_sketch::CardinalitySketch;
 use polars_utils::f2_sketch::F2Sketch;
@@ -32,6 +32,12 @@ use crate::packed_keys::{PackedKeys, PackedLayout};
 pub const BLOCK_SIZE: usize = 256;
 /// Smaller tables fit in the cache and aren't prefetched.
 pub(crate) const MIN_PREFETCH_BUCKETS: usize = 1 << 15;
+
+/// A key in a hash table, aligned to at most 4 bytes: an 8-byte key and an index of 4 bytes then
+/// take 12 bytes instead of 16.
+#[derive(Clone, Copy)]
+#[repr(Rust, packed(4))]
+pub(crate) struct UnalignedKey<K: Copy>(pub K);
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub enum HashKeysVariant {
@@ -692,6 +698,20 @@ impl HashKeys {
         }
     }
 
+    /// Whether [`Self::compress`] can make these keys smaller.
+    pub fn is_compressible(&self) -> bool {
+        !matches!(self, HashKeys::RowEncoded(_))
+    }
+
+    /// Compresses the key data and the stored hashes.
+    pub fn compress(&self) -> CompressedHashKeys {
+        let (frame, kind) = self.to_frame();
+        CompressedHashKeys {
+            frame: CompressedFrame::new(&frame),
+            kind,
+        }
+    }
+
     fn from_frame(df: &DataFrame, kind: &FrameKind) -> Self {
         match kind {
             FrameKind::RowEncoded => Self::RowEncoded(RowEncodedKeys {
@@ -735,6 +755,23 @@ enum FrameKind {
     Binview {
         null_is_valid: bool,
     },
+}
+
+/// `HashKeys` that take less memory until they are needed again.
+pub struct CompressedHashKeys {
+    frame: CompressedFrame,
+    kind: FrameKind,
+}
+
+impl CompressedHashKeys {
+    pub fn decompress(&self) -> HashKeys {
+        HashKeys::from_frame(&self.frame.decompress(), &self.kind)
+    }
+
+    /// The memory that these keys take, in bytes.
+    pub fn size(&self) -> usize {
+        self.frame.size()
+    }
 }
 
 /// Spilled `HashKeys`: the key data and stored hashes as one spilled frame, plus what is needed

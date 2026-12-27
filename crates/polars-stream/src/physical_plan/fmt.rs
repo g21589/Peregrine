@@ -42,11 +42,14 @@ impl NodeStyle {
             | K::NegativeSlice { .. }
             | K::InMemorySink { .. }
             | K::Sort { .. }
+            | K::Quantile { .. }
             | K::GroupBy { .. }
             | K::PartitionedGroupBy { .. }
+            | K::PartitionedDistinct { .. }
             | K::EquiJoin { .. }
             | K::SemiAntiJoin { .. }
             | K::CrossJoin { .. }
+            | K::PartitionedAsOfJoin { .. }
             | K::Multiplexer { .. }
             | K::Window { .. }
             | K::Gather { .. } => Self::MemoryIntensive,
@@ -274,6 +277,7 @@ fn visualize_plan_rec(
             (format!("slice\\n{slice}"), from_ref(input))
         },
         PhysNodeKind::Reverse { input } => ("reverse".to_owned(), from_ref(input)),
+        PhysNodeKind::IntoOneRow { input, kind } => (kind.name().to_owned(), from_ref(input)),
         PhysNodeKind::NegativeSlice {
             input,
             offset_from_end,
@@ -472,6 +476,19 @@ fn visualize_plan_rec(
             write!(f, "{format_str}\nwindow: {window}").unwrap();
             (label, from_ref(input))
         },
+        PhysNodeKind::FunctionBy {
+            input,
+            func: _,
+            needed,
+            output_name: _,
+            format_str,
+        } => {
+            let mut label = String::new();
+            label.push_str("function-by\\n");
+            let mut f = EscapeLabel(&mut label);
+            write!(f, "{format_str}\nneeds: {needed}").unwrap();
+            (label, from_ref(input))
+        },
         PhysNodeKind::SortedGroupBy {
             input,
             key,
@@ -500,6 +517,7 @@ fn visualize_plan_rec(
             slice: _,
             sort_options: _,
             projection,
+            output: _,
         } => {
             let mut projection_fmt = String::new();
 
@@ -563,6 +581,10 @@ fn visualize_plan_rec(
                 &[*input][..],
             )
         },
+        #[cfg(feature = "random")]
+        PhysNodeKind::Sample { input, options } => {
+            (format!("sample\\n{:?}", options.size), from_ref(input))
+        },
         PhysNodeKind::GatherEvery { input, n, offset } => (
             format!("gather_every\\nn: {n}, offset: {offset}"),
             &[*input][..],
@@ -590,6 +612,18 @@ fn visualize_plan_rec(
         },
         PhysNodeKind::Rle(input) => ("rle".to_owned(), &[*input][..]),
         PhysNodeKind::RleId(input) => ("rle_id".to_owned(), &[*input][..]),
+        #[cfg(feature = "rank")]
+        PhysNodeKind::Rank { input, options } => {
+            (format!("rank\\n{:?}", options.method), from_ref(input))
+        },
+        #[cfg(feature = "range")]
+        PhysNodeKind::Range {
+            input, function, ..
+        } => (format!("range\\n{function}"), from_ref(input)),
+        PhysNodeKind::Quantile { input, quantiles } => (
+            format!("quantile\\n{:?}", quantiles.fractions),
+            from_ref(input),
+        ),
         PhysNodeKind::SortedUnique { input, keys } => {
             let mut out = String::from("sorted-unique\n");
             for key in keys.iter() {
@@ -850,6 +884,19 @@ fn visualize_plan_rec(
             (s, from_ref(input))
         },
 
+        PhysNodeKind::PartitionedDistinct {
+            input,
+            keys,
+            output,
+        } => {
+            let mut s = String::new();
+            let mut f = EscapeLabel(&mut s);
+            writeln!(f, "partitioned-distinct").unwrap();
+            writeln!(f, "key: {}", keys.join(", ")).unwrap();
+            write!(f, "out: {output}").unwrap();
+            (s, from_ref(input))
+        },
+
         #[cfg(feature = "is_first_distinct")]
         PhysNodeKind::IsFirstDistinct {
             input,
@@ -1019,9 +1066,20 @@ fn visualize_plan_rec(
             right_on,
             args,
             ..
+        }
+        | PhysNodeKind::PartitionedAsOfJoin {
+            input_left,
+            input_right,
+            left_on,
+            right_on,
+            args,
+            ..
         } => {
             let label = fmt_join_label(
-                "asof-join",
+                match kind {
+                    PhysNodeKind::AsOfJoin { .. } => "asof-join",
+                    _ => "partitioned-asof-join",
+                },
                 &escape_graphviz(&left_on[..]),
                 &escape_graphviz(&right_on[..]),
                 args,

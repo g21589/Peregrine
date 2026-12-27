@@ -180,6 +180,13 @@ impl PackedLayout {
         ranges: &[KeyRange],
     ) -> Option<Self> {
         let physicals: Vec<DataType> = dtypes.into_iter().map(|dt| dt.to_physical()).collect();
+        if let [physical] = physicals.as_slice()
+            && physical_bits(physical).is_some_and(|bits| bits >= 64)
+        {
+            // Tables of these keys take half the memory.
+            let ranged = Self::with_ranges(&physicals, nulls_in_key, ranges)?;
+            return (ranged.word_bits <= 32).then_some(ranged);
+        }
         if !(physicals.len() >= 2
             || matches!(physicals.as_slice(), [DataType::Boolean | DataType::Null]))
         {

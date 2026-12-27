@@ -90,10 +90,10 @@ fn post_opt_callback(
 
 /// A result in memory, or a plan that reads it and its height.
 #[cfg(feature = "streaming")]
-type PyCollected = (Option<PyDataFrame>, Option<(PyLazyFrame, usize)>);
+pub(super) type PyCollected = (Option<PyDataFrame>, Option<(PyLazyFrame, usize)>);
 
 #[cfg(feature = "streaming")]
-fn collected(rows: Collected) -> PolarsResult<PyCollected> {
+pub(super) fn collected(rows: Collected) -> PolarsResult<PyCollected> {
     Ok(match rows {
         Collected::Plain(df) => (Some(df.into()), None),
         Collected::Compressed(table) => {
@@ -757,10 +757,24 @@ impl PyLazyFrame {
         Ok(ldf.map(Into::into))
     }
 
+    /// See [`LazyFrame::with_input_in_memory`].
+    #[cfg(feature = "streaming")]
+    fn with_input_in_memory(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_input_in_memory())?;
+        Ok(ldf.map(Into::into))
+    }
+
     /// See [`LazyFrame::with_computed_scalars`].
     #[cfg(feature = "streaming")]
     fn with_computed_scalars(&self, py: Python<'_>) -> PyResult<Option<Self>> {
         let ldf = py.enter_polars(|| self.ldf.read().with_computed_scalars())?;
+        Ok(ldf.map(Into::into))
+    }
+
+    /// See [`LazyFrame::with_streamable_functions`].
+    #[cfg(feature = "streaming")]
+    fn with_streamable_functions(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_streamable_functions())?;
         Ok(ldf.map(Into::into))
     }
 
@@ -828,6 +842,18 @@ impl PyLazyFrame {
     fn collect_compressed(&self, py: Python<'_>, min_bytes: usize) -> PyResult<PyCollected> {
         let ldf = self.ldf.read().clone();
         py.enter_polars(|| ldf.collect_compressed(Some(min_bytes)).and_then(collected))
+    }
+
+    /// Runs a query of the user. See [`LazyFrame::collect_query`].
+    #[cfg(feature = "streaming")]
+    fn collect_query(
+        &self,
+        py: Python<'_>,
+        engine: Wrap<Engine>,
+        min_bytes: usize,
+    ) -> PyResult<PyCollected> {
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.collect_query(engine.0, min_bytes).and_then(collected))
     }
 
     /// Like `collect_compressed`, for the rows at some positions. See [`LazyFrame::gather_rows`].

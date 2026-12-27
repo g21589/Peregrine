@@ -299,7 +299,7 @@ impl PartitionEval {
 }
 
 /// The estimated bytes per row of the window columns.
-fn window_bytes_per_row(params: &WindowParams) -> usize {
+pub(super) fn window_bytes_per_row(params: &WindowParams) -> usize {
     params
         .exprs
         .iter()
@@ -704,28 +704,32 @@ fn evaluate_whole_rows(
         gathered_row_for_sorted_row,
     } = evaluate_partition(params, read, random_state, state)?;
     drop(sorted);
-    let windows = match gathered_row_for_sorted_row {
-        None => windows,
-        Some(gathered_rows) => {
-            let gathered_rows = gathered_rows.downcast_as_array().values();
-            let mut sorted_row_for_row = vec![0 as IdxSize; gathered_rows.len()];
-            for (sorted_row, row) in gathered_rows.iter().enumerate() {
-                // SAFETY: `gathered_rows` is a permutation of the rows of `df`.
-                unsafe {
-                    *sorted_row_for_row.get_unchecked_mut(*row as usize) = sorted_row as IdxSize
-                };
-            }
-            let sorted_row_for_row = IdxCa::from_vec(PlSmallStr::EMPTY, sorted_row_for_row);
-            windows
-                .iter()
-                // SAFETY: the indices are below the height of the window columns.
-                .map(|c| unsafe { c.take_unchecked(&sorted_row_for_row) })
-                .collect()
-        },
-    };
+    let windows = in_row_order(windows, gathered_row_for_sorted_row);
     // SAFETY: the window columns have the height of `df` and new names.
     unsafe { df.hstack_mut_unchecked(&windows) };
     Ok(params.drop_read_columns(df))
+}
+
+/// Puts the window columns of a [`SortedPartition`] back in the order that its rows had.
+pub(super) fn in_row_order(
+    windows: Vec<Column>,
+    gathered_row_for_sorted_row: Option<IdxCa>,
+) -> Vec<Column> {
+    let Some(gathered_rows) = gathered_row_for_sorted_row else {
+        return windows;
+    };
+    let gathered_rows = gathered_rows.downcast_as_array().values();
+    let mut sorted_row_for_row = vec![0 as IdxSize; gathered_rows.len()];
+    for (sorted_row, row) in gathered_rows.iter().enumerate() {
+        // SAFETY: `gathered_rows` is a permutation of the rows of the partition.
+        unsafe { *sorted_row_for_row.get_unchecked_mut(*row as usize) = sorted_row as IdxSize };
+    }
+    let sorted_row_for_row = IdxCa::from_vec(PlSmallStr::EMPTY, sorted_row_for_row);
+    windows
+        .iter()
+        // SAFETY: the indices are below the height of the window columns.
+        .map(|c| unsafe { c.take_unchecked(&sorted_row_for_row) })
+        .collect()
 }
 
 fn columns_size(columns: &[Column]) -> usize {
@@ -772,18 +776,18 @@ fn write_ranges(
 }
 
 /// The windows of one partition, evaluated on its rows sorted by partition and order key.
-struct SortedPartition {
+pub(super) struct SortedPartition {
     /// The sorted rows.
-    df: DataFrame,
+    pub(super) df: DataFrame,
     /// The window columns for the rows of `df`.
-    windows: Vec<Column>,
+    pub(super) windows: Vec<Column>,
     /// The row of the gathered partition for each row of `df`. `None` if the order did not
     /// change.
-    gathered_row_for_sorted_row: Option<IdxCa>,
+    pub(super) gathered_row_for_sorted_row: Option<IdxCa>,
 }
 
 /// Sorts the rows of one partition by partition and order key and evaluates the windows on them.
-fn evaluate_partition(
+pub(super) fn evaluate_partition(
     params: &WindowParams,
     df: DataFrame,
     random_state: &PlRandomState,

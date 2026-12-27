@@ -63,11 +63,13 @@
 //! ```
 //!
 pub(crate) mod infer;
+mod parts;
 
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 
+use polars_arrow::Either;
 use polars_arrow::legacy::conversion::chunk_to_struct;
 use polars_core::error::to_compute_err;
 use polars_core::prelude::*;
@@ -145,16 +147,30 @@ where
 
     fn finish(&mut self, df: &mut DataFrame) -> PolarsResult<()> {
         df.align_chunks_par();
-        let fields = df
-            .columns()
-            .iter()
-            .map(|s| {
-                ensure_json_writable(s.dtype())?;
-                Ok(s.field().to_arrow(CompatLevel::newest()))
+        let schema = df.schema().clone();
+        self.finish_blocks(&schema, std::iter::once(Ok(df.clone())))
+    }
+}
+
+impl<W: Write> JsonWriter<W> {
+    /// Writes a DataFrame that arrives in blocks of rows, whose chunks have to be aligned.
+    pub fn finish_blocks(
+        &mut self,
+        schema: &Schema,
+        blocks: impl Iterator<Item = PolarsResult<DataFrame>>,
+    ) -> PolarsResult<()> {
+        let fields = schema
+            .iter_fields()
+            .map(|field| {
+                ensure_json_writable(field.dtype())?;
+                Ok(field.to_arrow(CompatLevel::newest()))
             })
             .collect::<PolarsResult<Vec<_>>>()?;
-        let batches = df
-            .try_iter_chunks(CompatLevel::newest(), false)
+        let batches = blocks
+            .flat_map(|df| match df {
+                Ok(df) => Either::Left(df.into_try_iter_chunks(CompatLevel::newest(), false)),
+                Err(error) => Either::Right(std::iter::once(Err(error))),
+            })
             .map(|chunk| Ok(Box::new(chunk_to_struct(chunk?, fields.clone())) as ArrayRef));
 
         match self.json_format {

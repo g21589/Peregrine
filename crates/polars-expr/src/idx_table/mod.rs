@@ -75,6 +75,9 @@ pub trait IdxTable: Any + Send + Sync {
     fn unmarked_keys(&self, out: &mut Vec<IdxSize>, offset: IdxSize, limit: IdxSize) -> IdxSize;
 }
 
+/// The most rows that an [`IdxTable`] can hold.
+pub const MAX_TABLE_ROWS: usize = single_key::MAX_ROWS;
+
 pub fn new_idx_table(encoder: &KeyEncoder) -> Box<dyn IdxTable> {
     match encoder.kind() {
         KeyKind::Packed(packed) => single_key_idx_table(&packed.layout().word_dtype()),

@@ -9,19 +9,36 @@ use polars_utils::relaxed_cell::RelaxedCell;
 use polars_utils::total_ord::{BuildHasherTotalExt, TotalEq, TotalHash};
 
 use super::*;
-use crate::hash_keys::{BLOCK_SIZE, HashKeys, MIN_PREFETCH_BUCKETS};
+use crate::hash_keys::{BLOCK_SIZE, HashKeys, MIN_PREFETCH_BUCKETS, UnalignedKey};
 
-struct Slot<K> {
-    key: K,
-    /// The first build row with this key, combined with the MARKED flag.
-    first: RelaxedCell<IdxSize>,
-    last: IdxSize,
+/// Set on the row of a slot if there are several rows with its key.
+const SEVERAL: IdxSize = MARKED >> 1;
+/// The bits of a slot that hold a row.
+const ROW: IdxSize = SEVERAL - 1;
+/// The most rows of one table, as two bits of each index are flags.
+pub(crate) const MAX_ROWS: usize = SEVERAL as usize;
+
+struct Slot<K: Copy> {
+    key: UnalignedKey<K>,
+    /// The last build row with this key, combined with the flags MARKED and SEVERAL.
+    last: RelaxedCell<IdxSize>,
 }
 
-pub struct SingleKeyIdxTable<T: PolarsDataType> {
+impl<K: Copy> Slot<K> {
+    #[inline(always)]
+    fn key(&self) -> K {
+        self.key.0
+    }
+}
+
+pub struct SingleKeyIdxTable<T>
+where
+    T: PolarsDataType,
+    T::Physical<'static>: Copy,
+{
     table: HashTable<Slot<T::Physical<'static>>>,
-    /// For each build row that is not the last of its key, the next build row
-    /// with that key. Empty if all keys are unique.
+    /// For each build row of a key with several rows, the next build row with that key, and for
+    /// the last one the first. Empty if all keys are unique.
     next: Vec<IdxSize>,
     random_state: PlRandomState,
     idx_offset: IdxSize,
@@ -30,7 +47,11 @@ pub struct SingleKeyIdxTable<T: PolarsDataType> {
     matched: MatchedRows,
 }
 
-impl<T: PolarsDataType> SingleKeyIdxTable<T> {
+impl<T> SingleKeyIdxTable<T>
+where
+    T: PolarsDataType,
+    T::Physical<'static>: Copy,
+{
     pub fn new() -> Self {
         Self {
             table: HashTable::new(),
@@ -54,13 +75,18 @@ where
         self.table.num_buckets() >= MIN_PREFETCH_BUCKETS
     }
 
-    /// Calls `f` on each build row of a slot, in insertion order.
+    /// Calls `f` on each build row of a slot, in insertion order, given its last row with the flags.
     #[inline(always)]
-    fn for_each_row(&self, first: IdxSize, last: IdxSize, mut f: impl FnMut(IdxSize)) {
-        let mut idx = first & !MARKED;
-        while idx != last {
-            f(idx);
-            idx = unsafe { *self.next.get_unchecked(idx as usize) };
+    fn for_each_row(&self, last: IdxSize, mut f: impl FnMut(IdxSize)) {
+        let is_single = last & SEVERAL == 0;
+        let last = last & ROW;
+        if !is_single {
+            let next = |idx: IdxSize| unsafe { *self.next.get_unchecked(idx as usize) };
+            let mut idx = next(last);
+            while idx != last {
+                f(idx);
+                idx = next(idx);
+            }
         }
         f(last);
     }
@@ -74,16 +100,16 @@ where
         table_match: &mut Vec<IdxSize>,
         probe_match: &mut Vec<IdxSize>,
     ) -> bool {
-        if let Some(slot) = self.table.find(hash, |s| s.key.tot_eq(key)) {
-            let first = slot.first.load();
-            self.for_each_row(first, slot.last, |idx| {
+        if let Some(slot) = self.table.find(hash, |s| s.key().tot_eq(key)) {
+            let last = slot.last.load();
+            self.for_each_row(last, |idx| {
                 table_match.push(idx);
                 probe_match.push(key_idx);
             });
 
-            if MARK_MATCHES && first & MARKED == 0 {
-                slot.first.store(first | MARKED);
-                self.for_each_row(first, slot.last, |idx| self.matched.mark(idx));
+            if MARK_MATCHES && last & MARKED == 0 {
+                slot.last.store(last | MARKED);
+                self.for_each_row(last, |idx| self.matched.mark(idx));
             }
             true
         } else {
@@ -203,7 +229,7 @@ where
     fn reserve(&mut self, additional: usize) {
         let random_state = &self.random_state;
         self.table
-            .reserve(additional, |s| random_state.tot_hash_one(s.key));
+            .reserve(additional, |s| random_state.tot_hash_one(s.key()));
     }
 
     fn num_keys(&self) -> IdxSize {
@@ -227,8 +253,7 @@ where
         let new_idx_offset = (self.idx_offset as usize)
             .checked_add(subset.len())
             .unwrap();
-        // The top bit of each index is reserved for MARKED.
-        assert!(new_idx_offset <= MARKED as usize, "{}", LENGTH_LIMIT_MSG);
+        assert!(new_idx_offset <= MAX_ROWS, "{}", LENGTH_LIMIT_MSG);
 
         if track_unmatchable {
             self.matched.grow(new_idx_offset);
@@ -238,7 +263,7 @@ where
         let arr = keys.downcast_as_array();
         let validity = arr.validity();
         let random_state = &self.random_state;
-        let hasher = |s: &Slot<K>| random_state.tot_hash_one(s.key);
+        let hasher = |s: &Slot<K>| random_state.tot_hash_one(s.key());
         let mut hashes = [0; BLOCK_SIZE];
         let mut idx = self.idx_offset;
         for block in subset.chunks(BLOCK_SIZE) {
@@ -260,20 +285,23 @@ where
                     }
                 } else {
                     let key = arr.value_unchecked(subset_idx);
-                    match self.table.entry(*hash, |s| s.key.tot_eq(&key), hasher) {
+                    match self.table.entry(*hash, |s| s.key().tot_eq(&key), hasher) {
                         Entry::Occupied(o) => {
                             let slot = o.into_mut();
                             if self.next.len() < new_idx_offset {
                                 self.next.resize(new_idx_offset, 0);
                             }
-                            *self.next.get_unchecked_mut(slot.last as usize) = idx;
-                            slot.last = idx;
+                            let last = slot.last.load();
+                            let next = self.next.get_unchecked_mut((last & ROW) as usize);
+                            let first = if last & SEVERAL == 0 { last } else { *next };
+                            *next = idx;
+                            *self.next.get_unchecked_mut(idx as usize) = first;
+                            slot.last.store(idx | SEVERAL);
                         },
                         Entry::Vacant(v) => {
                             v.insert(Slot {
-                                key,
-                                first: RelaxedCell::from(idx),
-                                last: idx,
+                                key: UnalignedKey(key),
+                                last: RelaxedCell::from(idx),
                             });
                         },
                     }

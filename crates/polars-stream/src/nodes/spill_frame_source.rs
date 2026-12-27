@@ -6,6 +6,7 @@ use polars_ooc::SpillFrame;
 
 use super::compute_node_prelude::*;
 use super::in_memory_source::{in_memory_morsel_size, spawn_in_memory_senders};
+use crate::morsel::InFlightLimit;
 
 /// Sends the rows of frames that can be spilled. A frame is only pinned while it is sliced into a
 /// morsel, so it can be spilled again while the node runs.
@@ -87,11 +88,13 @@ impl ComputeNode for SpillFrameSourceNode {
         assert!(recv_ports.is_empty() && send_ports.len() == 1);
         let senders = send_ports[0].take().unwrap().parallel();
         let slf = &*self;
+        let limit = InFlightLimit::default_size(senders.len());
         spawn_in_memory_senders(
             scope,
             senders,
             &slf.next_morsel,
             MorselSeq::default(),
+            limit,
             move |i| async move {
                 let i = i as usize;
                 if i >= slf.num_morsels() {

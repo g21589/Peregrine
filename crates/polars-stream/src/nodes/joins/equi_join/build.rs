@@ -280,7 +280,7 @@ impl BuildState {
             }
         }
         let frames = frames.into_iter().map(|(_, f)| (0, f)).collect();
-        let batch_bytes = tuning.batch_bytes();
+        let batch_bytes = tuning.batch_bytes(stored_partitions.is_some());
         let batches = if params.preserve_order_build {
             make_ordered_batches(frames, batch_bytes)
         } else {

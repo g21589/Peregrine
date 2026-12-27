@@ -684,3 +684,166 @@ def test_special_names(tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch) -> Non
         ):
             actual = outcome(lambda: function(df[name]))  # noqa: B023
             assert_same(actual, outcome(lambda: function(expected[name])))  # noqa: B023
+
+
+QUANTILE_METHODS = ("nearest", "higher", "lower", "midpoint", "linear", "equiprobable")
+
+
+def in_place(name: str, *args: Any) -> Callable[[pl.DataFrame], Any]:
+    """Return what a method that changes a Series returns, and leaves behind."""
+
+    def operation(df: pl.DataFrame) -> Any:
+        values = [arg(df) if callable(arg) else arg for arg in args]
+        result = []
+        for column in ("y", "i", "s", "a", "date", "t", "Int8", "decimal", "cat"):
+            s = df[column]
+            result.append(outcome(lambda: getattr(s, name)(*values)))  # noqa: B023
+            result.extend([s, s.n_chunks(), s.flags, df[column]])
+        return result
+
+    return operation
+
+
+# These go through the values one block after another, or have to put them together.
+WHOLE_COLUMN_OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
+    lambda df: [outcome(s.median) for s in df],
+    lambda df: [outcome(s.arg_min) for s in df],
+    lambda df: [outcome(s.arg_max) for s in df],
+    lambda df: [outcome(s.approx_n_unique) for s in df],
+    lambda df: [outcome(s.bitwise_and) for s in df],
+    lambda df: [outcome(s.bitwise_or) for s in df],
+    lambda df: [outcome(s.bitwise_xor) for s in df],
+    lambda df: [outcome(s.is_sorted) for s in df],
+    lambda df: [outcome(lambda: s.is_sorted(descending=True)) for s in df],  # noqa: B023
+    lambda df: [outcome(lambda: s.is_sorted(nulls_last=True)) for s in df],  # noqa: B023
+    lambda df: [
+        outcome(lambda: s.quantile(q, method))  # noqa: B023  # type: ignore[arg-type]
+        for s in df
+        for q in (0, 0.3, 1.0, None, 1.5, [0.1, 0.9])
+        for method in QUANTILE_METHODS
+    ],
+    lambda df: [outcome(s.sort) for s in df],
+    lambda df: [
+        outcome(lambda: s.sort(descending=True, nulls_last=True)).flags  # noqa: B023
+        for s in df
+        if not s.dtype.is_nested()
+    ],
+    in_place("sort"),
+    lambda df: [
+        outcome(
+            lambda: s.equals(  # noqa: B023
+                other,  # noqa: B023
+                check_dtypes=check_dtypes,  # noqa: B023
+                check_names=check_names,  # noqa: B023
+                null_equal=null_equal,  # noqa: B023
+            )
+        )
+        for s in df
+        for other in (s, s.alias("other"), df["x"], df["i"], df["Int64"], s.head(5))
+        for check_dtypes in (False, True)
+        for check_names in (False, True)
+        for null_equal in (False, True)
+    ],
+    lambda df: df["y"].drop_nulls().equals(df["y"].drop_nulls(), null_equal=False),
+    lambda df: [
+        outcome(lambda: s.set(df["t"], value))  # noqa: B023
+        for s in df
+        for value in (0, 2.5, "new", None, date(2020, 1, 1), 10**30, True)
+    ],
+    lambda df: (df["y"] * 2).set(df["y"] > df["x"], 0.0),
+    lambda df: df["y"].set(df["i"], 0.0),
+    in_place("scatter", [5, 999, 5, 0, 301], [1, 2, 3, 4, 5]),
+    in_place("scatter", [5, 999, 5], 7),
+    in_place("scatter", [5, 999, 5], None),
+    in_place("scatter", [5, 999, 5], [None, 3, None]),
+    in_place("scatter", [5, 999], ["12", "x"]),
+    in_place("scatter", [-1, 3], 7),
+    in_place("scatter", [3, 1000], 7),
+    in_place("scatter", [3, None], 7),
+    in_place("scatter", [3, 4], [1, 2, 3]),
+    in_place("scatter", [], []),
+    in_place("scatter", ["3"], 7),
+    in_place("scatter", lambda df: df["i"].abs(), 7),
+    in_place("append", lambda df: df["y"]),
+    in_place("append", lambda df: df["a"]),
+    in_place("append", lambda df: df["s"].head(3)),
+    in_place("extend", lambda df: df["y"]),
+    in_place("extend", lambda df: df["a"] + 1000),
+    in_place("extend", lambda df: df["date"]),
+    in_place("extend", [1]),
+    lambda df: [
+        outcome(lambda: s.new_from_index(i, n))  # noqa: B023
+        for s in df
+        for i in (0, 7, 999, 1000, -1)
+        for n in (0, 1, 1500)
+    ],
+    lambda df: [s.new_from_index(3, 200_000).flags for s in df],
+    lambda df: [outcome(s.shrink_dtype) for s in df],
+    lambda df: [
+        s.shrink_dtype() for s in (df["i"] * 200, df["a"] * 10**7, df["x"] * 2)
+    ],
+    lambda df: [s.to_list() for s in df],
+    lambda df: [s.to_numpy() for s in df],
+    lambda df: [s.to_numpy().flags.writeable for s in df],
+    lambda df: [s.to_numpy(writable=True).flags.writeable for s in df],
+    lambda df: [outcome(lambda: s.to_numpy(allow_copy=False)) for s in df],  # noqa: B023
+    lambda df: [s.to_arrow() for s in df],
+    lambda df: [s.to_pandas() for s in df],
+    lambda df: df.select(pl.exclude("cat").implode()),
+    lambda df: df.select(pl.col("y").implode().list.sum()),
+    lambda df: df.filter(pl.col("a") < 0).select(pl.exclude("cat").implode()),
+    lambda df: df.select(pl.col("a").is_in(pl.col("i").implode()).sum()),
+    lambda df: df.select(pl.col("s", "c").str.join(", ")),
+    lambda df: df.select(pl.col("s", "c").str.join("", ignore_nulls=False)),
+    lambda df: df.select(pl.col("s").fill_null("").str.join("-", ignore_nulls=False)),
+    lambda df: df.filter(pl.col("a") == 5).select(pl.col("s").str.join("-")),
+    lambda df: df.filter(pl.col("a") < 0).select(pl.col("s").str.join("-")),
+    lambda df: df.select(pl.lit(None, dtype=pl.String).str.join("-")),
+]
+
+
+@pytest.mark.parametrize("operation", WHOLE_COLUMN_OPERATIONS)
+@pytest.mark.parametrize(
+    "prepare",
+    [
+        lambda df: df,
+        # Filtered rows have other chunks.
+        lambda df: df.filter(pl.col("a") % 7 != 0).rechunk(),
+        lambda df: df.with_columns(pl.col("a").set_sorted()),
+        lambda df: df.rechunk(),
+    ],
+)
+def test_whole_columns(
+    frames: tuple[pl.DataFrame, pl.DataFrame],
+    prepare: Callable[[pl.DataFrame], pl.DataFrame],
+    operation: Callable[[pl.DataFrame], Any],
+) -> None:
+    expected, actual = (outcome(lambda: operation(prepare(df))) for df in frames)  # noqa: B023
+    assert_same(actual, expected)
+
+
+@pytest.mark.parametrize("op", OPERATORS)
+def test_operators_on_a_single_value(
+    frames: tuple[pl.DataFrame, pl.DataFrame], op: Callable[[Any, Any], Any]
+) -> None:
+    expected, deferred = frames
+    values = [
+        pl.Series("one", [2], dtype=pl.Int8),
+        pl.Series("one", [-3], dtype=pl.Int64),
+        pl.Series("one", [2**40], dtype=pl.UInt64),
+        pl.Series("one", [2.5], dtype=pl.Float32),
+        pl.Series("one", [math.nan]),
+        pl.Series("one", [None], dtype=pl.Int64),
+        pl.Series("one", ["3"]),
+        pl.Series("one", [True]),
+    ]
+    for name in ("Int8", "UInt32", "Int64", "Float32", "x", "nan", "s", "t", "date"):
+        for value in values:
+            for swap in (False, True):
+                actual, wanted = (
+                    outcome(
+                        lambda: op(value, df[name]) if swap else op(df[name], value)  # noqa: B023
+                    )
+                    for df in (deferred, expected)
+                )
+                assert_same(actual, wanted)

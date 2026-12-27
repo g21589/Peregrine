@@ -188,8 +188,18 @@ fn to_graph_rec<'a>(
 
         Reverse { input } => {
             let input_key = to_graph_rec(input.node, ctx)?;
-            ctx.add_node_with_metrics(
-                |registry| nodes::reverse::ReverseNode::new(registry.task_metrics()),
+            ctx.graph.add_node(
+                nodes::reverse::ReverseNode::new(),
+                [(input_key, input.port)],
+            )
+        },
+
+        IntoOneRow { input, kind } => {
+            let schema = ctx.phys_sm[input.node].output_schema(input.port).clone();
+            let (name, dtype) = schema.get_at_index(0).unwrap();
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::into_one_row::IntoOneRowNode::new(name.clone(), dtype.clone(), kind.clone()),
                 [(input_key, input.port)],
             )
         },
@@ -642,8 +652,9 @@ fn to_graph_rec<'a>(
             input,
             keys,
             aggs,
-            in_memory,
+            options,
             rows_per_group,
+            key_ranges,
             format_str: _,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
@@ -660,11 +671,33 @@ fn to_graph_rec<'a>(
                 nodes::partitioned_group_by::PartitionedGroupByNode::new(
                     keys,
                     phys_aggs,
-                    in_memory.clone(),
+                    options.clone(),
                     input_schema,
                     output_schema,
                     ctx.num_pipelines,
                     *rows_per_group,
+                    key_ranges,
+                ),
+                [(input_key, input.port)],
+            )
+        },
+
+        PartitionedDistinct {
+            input,
+            keys,
+            output,
+        } => {
+            let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let output_schema = node.output_schema(0).clone();
+            let (keys, output) = (keys.clone(), output.clone());
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::partitioned_distinct::PartitionedDistinctNode::new(
+                    keys,
+                    output,
+                    input_schema,
+                    output_schema,
+                    ctx.num_pipelines,
                 ),
                 [(input_key, input.port)],
             )
@@ -809,6 +842,28 @@ fn to_graph_rec<'a>(
             )
         },
 
+        FunctionBy {
+            input,
+            func,
+            needed,
+            output_name,
+            format_str: _,
+        } => {
+            let input_key = to_graph_rec(input.node, ctx)?;
+            let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let output_dtype = node.output_schema(0).get(output_name).unwrap().clone();
+            ctx.graph.add_node(
+                nodes::function_by::FunctionByNode::new(
+                    func.clone(),
+                    *needed,
+                    output_name.clone(),
+                    output_dtype,
+                    input_schema,
+                ),
+                [(input_key, input.port)],
+            )
+        },
+
         #[cfg(any(
             feature = "dtype-date",
             feature = "dtype-datetime",
@@ -863,6 +918,7 @@ fn to_graph_rec<'a>(
             slice,
             sort_options,
             projection,
+            output,
         } => {
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let projection = projection.as_ref().map(|(names, _)| names.to_vec());
@@ -882,7 +938,46 @@ fn to_graph_rec<'a>(
                     projection,
                     *slice,
                     sort_options.clone(),
+                    output.clone(),
                 ),
+                [(input_key, input.port)],
+            )
+        },
+
+        #[cfg(feature = "rank")]
+        Rank { input, options } => {
+            let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let options = *options;
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::sort::rank::RankNode::new(input_schema, options),
+                [(input_key, input.port)],
+            )
+        },
+
+        #[cfg(feature = "range")]
+        Range {
+            input,
+            function,
+            expr,
+        } => {
+            let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let whole = create_stream_expr(expr, ctx, &input_schema)?;
+            let function = function.clone();
+            let output_schema = node.output_schema(0).clone();
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::range::RangeNode::new(function, whole, input_schema, output_schema),
+                [(input_key, input.port)],
+            )
+        },
+
+        Quantile { input, quantiles } => {
+            let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let quantiles = quantiles.clone();
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::sort::quantile::QuantileNode::new(input_schema, quantiles),
                 [(input_key, input.port)],
             )
         },
@@ -1887,6 +1982,43 @@ fn to_graph_rec<'a>(
             }
         },
 
+        PartitionedAsOfJoin {
+            input_left,
+            input_right,
+            left_on,
+            right_on,
+            right_names,
+            args,
+        } => {
+            let left_input_key = to_graph_rec(input_left.node, ctx)?;
+            let right_input_key = to_graph_rec(input_right.node, ctx)?;
+            let inputs = [
+                (left_input_key, input_left.port),
+                (right_input_key, input_right.port),
+            ];
+            #[cfg(feature = "asof_join")]
+            {
+                let schemas =
+                    [input_left, input_right].map(|input| input.output_schema(ctx.phys_sm).clone());
+                ctx.graph.add_node(
+                    nodes::joins::partitioned_asof_join::PartitionedAsOfJoinNode::new(
+                        schemas,
+                        [left_on.clone(), right_on.clone()],
+                        right_names,
+                        args.clone(),
+                        node.output_schema(0),
+                        ctx.num_pipelines,
+                    ),
+                    inputs,
+                )
+            }
+            #[cfg(not(feature = "asof_join"))]
+            {
+                _ = (inputs, left_on, right_on, right_names, args);
+                unreachable!("asof_join feature is disabled")
+            }
+        },
+
         #[cfg(feature = "iejoin")]
         RangeJoin {
             input_left,
@@ -1905,21 +2037,18 @@ fn to_graph_rec<'a>(
             let right_input_key = to_graph_rec(input_right.node, ctx)?;
             let left_input_schema = input_left.output_schema(ctx.phys_sm).clone();
             let right_input_schema = input_right.output_schema(ctx.phys_sm).clone();
-            ctx.add_node_with_metrics(
-                |registry| {
-                    nodes::joins::range_join::RangeJoinNode::new(
-                        left_input_schema,
-                        right_input_schema,
-                        left_on.clone(),
-                        right_on.clone(),
-                        tmp_left_key_cols.clone(),
-                        tmp_right_key_cols.clone(),
-                        *descending,
-                        args,
-                        options,
-                        registry.task_metrics(),
-                    )
-                },
+            ctx.graph.add_node(
+                nodes::joins::range_join::RangeJoinNode::new(
+                    left_input_schema,
+                    right_input_schema,
+                    left_on.clone(),
+                    right_on.clone(),
+                    tmp_left_key_cols.clone(),
+                    tmp_right_key_cols.clone(),
+                    *descending,
+                    args,
+                    options,
+                ),
                 [
                     (left_input_key, input_left.port),
                     (right_input_key, input_right.port),
@@ -1952,15 +2081,20 @@ fn to_graph_rec<'a>(
             let input_key = to_graph_rec(input.node, ctx)?;
             let input_schema = input.output_schema(ctx.phys_sm).clone();
             let idxs_key = to_graph_rec(idxs.node, ctx)?;
-            ctx.add_node_with_metrics(
-                |registry| {
-                    nodes::gather::GatherNode::new(
-                        input_schema,
-                        *null_on_oob,
-                        registry.task_metrics(),
-                    )
-                },
+            ctx.graph.add_node(
+                nodes::gather::GatherNode::new(input_schema, *null_on_oob),
                 [(input_key, input.port), (idxs_key, idxs.port)],
+            )
+        },
+
+        #[cfg(feature = "random")]
+        Sample { input, options } => {
+            let input_schema = input.output_schema(ctx.phys_sm).clone();
+            let options = *options;
+            let input_key = to_graph_rec(input.node, ctx)?;
+            ctx.graph.add_node(
+                nodes::gather::sample::SampleNode::new(input_schema, options),
+                [(input_key, input.port)],
             )
         },
 

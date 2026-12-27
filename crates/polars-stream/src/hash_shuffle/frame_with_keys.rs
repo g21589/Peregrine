@@ -6,12 +6,15 @@ use polars_core::frame::DataFrame;
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::IntoColumn;
 use polars_core::schema::SchemaRef;
-use polars_expr::hash_keys::{HashKeys, HashKeysBuilder, SpilledHashKeys};
-use polars_ooc::{ParameterFreeSpillContext, SpillToken, Spillable};
+use polars_expr::hash_keys::{CompressedHashKeys, HashKeys, HashKeysBuilder, SpilledHashKeys};
+use polars_ooc::{CompressedFrame, ParameterFreeSpillContext, SpillToken, Spillable};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::unique_column_name;
+
+/// Smaller frames are not worth compressing.
+const MIN_COMPRESSED_BYTES: usize = 256 << 10;
 
 /// Rows with their hashed keys, and an optional mask of the rows that belong to it.
 pub struct FrameWithKeys {
@@ -31,6 +34,35 @@ impl FrameWithKeys {
             + self.keys.estimated_size()
             + self.mask.as_ref().map_or(0, |m| m.len().div_ceil(8))
     }
+
+    /// The frame, with the mask as one more column of the returned name if there is one.
+    fn frame_with_mask(&self) -> (DataFrame, Option<PlSmallStr>) {
+        let mut frame = self.frame.clone();
+        let mask_column = self.mask.as_ref().map(|mask| {
+            let name = unique_column_name();
+            let column = BooleanChunked::from_bitmap(name.clone(), mask.clone()).into_column();
+            frame.with_column(column).unwrap();
+            name
+        });
+        (frame, mask_column)
+    }
+
+    /// The opposite of [`Self::frame_with_mask`].
+    fn from_frame_with_mask(
+        mut frame: DataFrame,
+        keys: HashKeys,
+        mask_column: Option<&PlSmallStr>,
+    ) -> Self {
+        let mask = mask_column.map(|name| {
+            let column = frame.drop_in_place(name).unwrap();
+            let mask = column.bool().unwrap().rechunk();
+            mask.downcast_as_array().values().clone()
+        });
+        if frame.width() == 0 {
+            frame = DataFrame::empty_with_height(keys.len());
+        }
+        Self { frame, keys, mask }
+    }
 }
 
 /// A spilled `FrameWithKeys`: the frame, with the mask as one more column if there is one, and
@@ -41,22 +73,69 @@ pub struct SpilledFrameWithKeys {
     mask_column: Option<PlSmallStr>,
 }
 
-impl Spillable for FrameWithKeys {
+/// A `FrameWithKeys` in memory. While many wait, they are compressed.
+pub enum StoredFrameWithKeys {
+    Plain(FrameWithKeys),
+    Compressed {
+        frame: CompressedFrame,
+        keys: CompressedHashKeys,
+        mask_column: Option<PlSmallStr>,
+    },
+}
+
+impl StoredFrameWithKeys {
+    fn compress(frame: &FrameWithKeys) -> Self {
+        let (with_mask, mask_column) = frame.frame_with_mask();
+        Self::Compressed {
+            frame: CompressedFrame::new(&with_mask),
+            keys: frame.keys.compress(),
+            mask_column,
+        }
+    }
+
+    fn into_frame(self) -> FrameWithKeys {
+        match self {
+            Self::Plain(frame) => frame,
+            Self::Compressed {
+                frame,
+                keys,
+                mask_column,
+            } => FrameWithKeys::from_frame_with_mask(
+                frame.decompress(),
+                keys.decompress(),
+                mask_column.as_ref(),
+            ),
+        }
+    }
+}
+
+impl Spillable for StoredFrameWithKeys {
     type Spilled = SpilledFrameWithKeys;
 
     fn estimate_byte_size(&self) -> usize {
-        self.estimated_size()
+        match self {
+            Self::Plain(frame) => frame.estimated_size(),
+            Self::Compressed { frame, keys, .. } => frame.size() + keys.size(),
+        }
     }
 
     async fn spill(&self, context_id: &str) -> SpilledFrameWithKeys {
-        let mut frame = self.frame.clone();
-        let mask_column = self.mask.as_ref().map(|mask| {
-            let name = unique_column_name();
-            let column = BooleanChunked::from_bitmap(name.clone(), mask.clone()).into_column();
-            frame.with_column(column).unwrap();
-            name
-        });
-        let (frame, keys) = join(frame.spill(context_id), self.keys.spill(context_id)).await;
+        let decompressed;
+        let (frame, keys, mask_column) = match self {
+            Self::Plain(frame) => {
+                let (with_mask, mask_column) = frame.frame_with_mask();
+                (with_mask, &frame.keys, mask_column)
+            },
+            Self::Compressed {
+                frame,
+                keys,
+                mask_column,
+            } => {
+                decompressed = keys.decompress();
+                (frame.decompress(), &decompressed, mask_column.clone())
+            },
+        };
+        let (frame, keys) = join(frame.spill(context_id), keys.spill(context_id)).await;
         SpilledFrameWithKeys {
             frame,
             keys,
@@ -65,20 +144,17 @@ impl Spillable for FrameWithKeys {
     }
 
     async fn unspill(spilled: &SpilledFrameWithKeys) -> Self {
-        let (mut frame, keys) = join(
+        let (frame, keys) = join(
             DataFrame::unspill(&spilled.frame),
             HashKeys::unspill(&spilled.keys),
         )
         .await;
-        let mask = spilled.mask_column.as_ref().map(|name| {
-            let column = frame.drop_in_place(name).unwrap();
-            let mask = column.bool().unwrap().rechunk();
-            mask.downcast_as_array().values().clone()
-        });
-        if frame.width() == 0 {
-            frame = DataFrame::empty_with_height(keys.len());
-        }
-        Self { frame, keys, mask }
+        let mask_column = spilled.mask_column.as_ref();
+        Self::Plain(FrameWithKeys::from_frame_with_mask(
+            frame,
+            keys,
+            mask_column,
+        ))
     }
 
     fn spilled_bytes(spilled: &SpilledFrameWithKeys) -> u64 {
@@ -89,13 +165,13 @@ impl Spillable for FrameWithKeys {
 /// A `FrameWithKeys` that can spill, like `SpillFrame`: one `SpillToken`, its size known while
 /// spilled.
 pub struct SpillFrameWithKeys {
-    token: SpillToken<FrameWithKeys>,
+    token: SpillToken<StoredFrameWithKeys>,
     num_rows: usize,
     estimated_size: usize,
 }
 
-impl AsRef<SpillToken<FrameWithKeys>> for SpillFrameWithKeys {
-    fn as_ref(&self) -> &SpillToken<FrameWithKeys> {
+impl AsRef<SpillToken<StoredFrameWithKeys>> for SpillFrameWithKeys {
+    fn as_ref(&self) -> &SpillToken<StoredFrameWithKeys> {
         &self.token
     }
 }
@@ -105,7 +181,20 @@ impl SpillFrameWithKeys {
         Self {
             num_rows: frame.num_rows(),
             estimated_size: frame.estimated_size(),
-            token: SpillToken::new(frame),
+            token: SpillToken::new(StoredFrameWithKeys::Plain(frame)),
+        }
+    }
+
+    /// Like [`Self::new_unregistered`], for one of many frames that wait: compresses it, unless it
+    /// is small.
+    pub fn new_compressed(frame: FrameWithKeys) -> Self {
+        if frame.estimated_size() < MIN_COMPRESSED_BYTES || !frame.keys.is_compressible() {
+            return Self::new_unregistered(frame);
+        }
+        Self {
+            num_rows: frame.num_rows(),
+            estimated_size: frame.estimated_size(),
+            token: SpillToken::new(StoredFrameWithKeys::compress(&frame)),
         }
     }
 
@@ -120,7 +209,7 @@ impl SpillFrameWithKeys {
         self.num_rows
     }
 
-    /// The estimated memory of the frame, in bytes.
+    /// The estimated memory of the frame once it is loaded, in bytes.
     pub fn estimated_size(&self) -> usize {
         self.estimated_size
     }
@@ -133,7 +222,7 @@ impl SpillFrameWithKeys {
     /// Takes the frame out of its token, unspilling it if needed, with every column in one
     /// chunk.
     pub async fn load(self) -> FrameWithKeys {
-        let mut frame = self.token.into_inner().await;
+        let mut frame = self.token.into_inner().await.into_frame();
         frame.frame.rechunk_mut();
         frame
     }

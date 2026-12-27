@@ -900,6 +900,7 @@ pub(super) fn convert_functions(
                 .expand_flags(e.len().saturating_sub(2))?;
             I::TopKBy {
                 descending: options.descending,
+                in_memory_ties: false,
             }
         },
         #[cfg(feature = "cum_agg")]

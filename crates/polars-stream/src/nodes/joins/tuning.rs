@@ -1,6 +1,7 @@
 use std::str::FromStr;
 
 use polars_expr::hash_keys::BLOCK_SIZE;
+use polars_expr::idx_table::MAX_TABLE_ROWS;
 
 use super::utils::table_bytes;
 
@@ -15,6 +16,8 @@ const MAX_PARTITIONS: u64 = 1024;
 /// takes little time, and ordered probes then don't switch between tables within a morsel.
 const DEFAULT_SINGLE_TABLE_MAX_ROWS: u64 = 1 << 16;
 const SINGLE_TABLE_MAX_BYTES: u64 = 4 << 20;
+/// The size of the build frames loaded together to add their rows to the tables.
+const MAX_BUILD_BATCH_BYTES: u64 = 16 << 20;
 
 fn budget() -> u64 {
     polars_config::config().ooc_memory_budget_bytes()
@@ -146,10 +149,15 @@ impl JoinTuning {
         }
     }
 
-    /// The size of the build frames loaded together: an eighth of the memory budget.
-    pub fn batch_bytes(&self) -> usize {
+    /// The size of the build frames loaded together: at most an eighth of the memory budget. Large
+    /// batches make large frames of stored partitions. Otherwise, small ones are freed earlier.
+    pub fn batch_bytes(&self, stores_partitions: bool) -> usize {
+        let bytes = match stores_partitions {
+            true => budget() / 8,
+            false => MAX_BUILD_BATCH_BYTES.min(budget() / 8),
+        };
         self.batch_bytes
-            .unwrap_or_else(|| usize::try_from(budget() / 8).unwrap_or(usize::MAX))
+            .unwrap_or_else(|| usize::try_from(bytes).unwrap_or(usize::MAX))
     }
 
     /// The largest memory grant, in bytes. Tables up to this size are kept in memory.
@@ -171,7 +179,10 @@ impl JoinTuning {
         if table_rows <= self.single_table_max_rows && table_bytes <= SINGLE_TABLE_MAX_BYTES {
             1
         } else {
-            (num_pipelines..=3 * num_pipelines)
+            // With room for tables that get more rows than others.
+            let min_tables = table_rows.div_ceil(MAX_TABLE_ROWS as u64 / 2) as usize;
+            let min_tables = min_tables.max(num_pipelines);
+            (min_tables..=3 * min_tables)
                 .min_by_key(|n| n * stats.table_size(table_rows, *n).slots())
                 .unwrap()
         }

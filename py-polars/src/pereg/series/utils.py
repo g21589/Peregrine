@@ -176,7 +176,17 @@ def call_expr(func: SeriesMethod) -> SeriesMethod:
             and (result := series._deferred.dispatch(apply)) is not None
         ):
             return result
-        s = wrap_s(series._values())
+        deferred = series._deferred
+        if deferred is not None and namespace is None:
+            is_missing = deferred.has_dropped(func.__name__)
+            if is_missing is False:
+                return series.clone()
+            if is_missing:
+                deferred = None
+        if deferred is not None and deferred.read_again():
+            values = deferred.to_frame()
+            return values.select(apply(F.col(values.columns[0]))).to_series()
+        s = wrap_s(series._s)
         return s.to_frame().select_seq(apply(F.col(s.name))).to_series()
 
     # note: applying explicit '__signature__' helps IDEs (especially PyCharm)

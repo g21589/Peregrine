@@ -382,6 +382,7 @@ impl FileReader for CsvFileReader {
                         slice,
                         row_offset,
                         morsel_seq,
+                        in_flight,
                     }) = line_batch_rx.recv().await
                     {
                         let (offset, len) = match slice {
@@ -402,7 +403,9 @@ impl FileReader for CsvFileReader {
                             break;
                         }
 
-                        let morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
+                        let mut morsel =
+                            Morsel::new_unregistered(df, morsel_seq, source_token.clone());
+                        morsel.set_source_permit(in_flight);
                         if morsel_tx.send_morsel(morsel).await.is_err() {
                             break;
                         }
@@ -423,6 +426,7 @@ impl FileReader for CsvFileReader {
                             slice,
                             row_offset: _,
                             morsel_seq: _,
+                            in_flight: _,
                         }) = line_batch_rx.recv().await
                         {
                             assert_eq!(slice, SLICE_ENDED);

@@ -27,7 +27,8 @@ pub const PARTITIONED: usize = 1;
 
 const DEFAULT_SAMPLE_ROWS: usize = 1 << 17;
 
-/// Inputs that take less than this are partitioned whatever the number of groups is.
+/// Inputs that take less than this are partitioned whatever the number of groups is, unless the
+/// groups have no states.
 const SMALL_INPUT_BYTES: f64 = (64 << 20) as f64;
 
 /// The memory that one state of one group takes in the hot tables, the pre-aggregates and the
@@ -91,7 +92,7 @@ pub struct Params {
     /// The keys are columns of the input.
     pub keys: Vec<PlSmallStr>,
     pub input_schema: SchemaRef,
-    /// The number of states that the streaming group-by keeps per group.
+    /// The number of states that the streaming group-by keeps per group, besides the number of rows.
     pub num_states: usize,
     /// The columns whose distinct values it also keeps per group.
     pub unique_columns: Vec<PlSmallStr>,
@@ -185,7 +186,7 @@ impl Params {
         }
         let has_large_sets =
             groups >= MIN_COUNTED_GROUPS && set_bytes >= MIN_SETS_SHARE * rows_bytes;
-        let port = if rows_bytes <= SMALL_INPUT_BYTES
+        let port = if (self.num_states > 0 && rows_bytes <= SMALL_INPUT_BYTES)
             || rows_bytes <= states_bytes
             || has_large_sets
             || ((is_random || self.is_order_sensitive) && groups > max_groups)

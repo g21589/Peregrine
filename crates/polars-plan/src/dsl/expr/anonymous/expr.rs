@@ -19,6 +19,12 @@ pub trait AnonymousColumnsUdf: ColumnsUdf {
     }
 
     fn get_field(&self, input_schema: &Schema, fields: &[Field]) -> PolarsResult<Field>;
+
+    /// The Python function that this calls, if it is one.
+    #[cfg(feature = "python")]
+    fn as_python(&self) -> Option<&crate::dsl::python_dsl::PythonUdfExpression> {
+        None
+    }
 }
 
 /// A wrapper trait for any closure `Fn(Vec<Series>) -> PolarsResult<Series>`

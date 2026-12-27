@@ -1,18 +1,23 @@
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use polars_compute::rolling::QuantileMethod;
 use polars_core::chunked_array::cast::CastOptions;
 use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
 use polars_core::datatypes::AnyValue;
 use polars_core::frame::DataFrame;
+#[cfg(feature = "rolling_window")]
+use polars_core::prelude::RollingOptionsFixedWindow;
 use polars_core::prelude::{
     DataType, Field, IDX_DTYPE, InitHashMaps, PlHashMap, PlHashSet, PlIndexMap, PlIndexSet,
-    SortMultipleOptions,
+    QuantileFractionDtypes, Series, SortMultipleOptions, extract_quantiles,
 };
-#[cfg(feature = "rolling_window")]
-use polars_core::prelude::{RollingFnParams, RollingOptionsFixedWindow, RollingRankMethod};
+#[cfg(any(feature = "rolling_window", feature = "rolling_window_by"))]
+use polars_core::prelude::{RollingFnParams, RollingRankMethod};
 use polars_core::scalar::Scalar;
 use polars_core::schema::{Schema, SchemaExt};
+#[cfg(feature = "rank")]
+use polars_defs::expr::RankMethod;
 use polars_defs::join::{JoinArgs, JoinType};
 use polars_error::{PolarsResult, feature_gated, polars_ensure};
 use polars_expr::dispatch::function_expr_to_udf;
@@ -24,6 +29,8 @@ use polars_plan::plans::expr_ir::{ExprIR, OutputName};
 use polars_plan::plans::projection_height::{ExprHeightVisitor, ExprProjectionHeight};
 use polars_plan::prelude::*;
 use polars_plan::traversal::visitor::{NodeVisitor, SubtreeVisit};
+#[cfg(feature = "top_k")]
+use polars_utils::IdxSize;
 use polars_utils::arena::{Arena, Node};
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
@@ -33,10 +40,27 @@ use slotmap::DenseSlotMap;
 
 use super::fmt::fmt_exprs;
 use super::{PhysNode, PhysNodeKey, PhysNodeKind, PhysStream, StreamingLowerIRContext};
+use crate::nodes::function_by::NeededRows;
+#[cfg(feature = "random")]
+use crate::nodes::gather::sample::{SampleOptions, SampleSize};
+use crate::nodes::into_one_row::OneRowKind;
+use crate::nodes::partitioned_distinct::{DistinctOutput, KeptRow};
+#[cfg(feature = "range")]
+use crate::nodes::range::is_range;
 #[cfg(feature = "rolling_window")]
 use crate::nodes::rolling_fixed_window::RollingFixedWindow;
-use crate::nodes::sort::is_sortable;
+use crate::nodes::sort::quantile::{Quantiles, has_quantiles};
+#[cfg(feature = "rank")]
+use crate::nodes::sort::rank::can_rank;
+use crate::nodes::sort::{SortOutput, is_sortable};
 use crate::physical_plan::ZipBehavior;
+use crate::physical_plan::lower_distinct::{
+    build_choice_by_keys, build_distinct_mask_stream, build_union_of_choice, can_partition,
+};
+#[cfg(feature = "is_first_distinct")]
+use crate::physical_plan::lower_distinct::{
+    build_first_distinct_stream, build_first_distinct_stream_of_few_keys,
+};
 use crate::physical_plan::lower_group_by::{
     GroupByLowerKind, build_group_by_stream, try_build_streaming_group_by,
 };
@@ -488,6 +512,29 @@ fn simplify_input_streams(
     Ok(input_streams)
 }
 
+/// Puts all values of an expression into one, see [`OneRowKind`].
+fn lower_into_one_row(
+    input: PhysStream,
+    values: Node,
+    kind: OneRowKind,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<(PhysStream, Node)> {
+    let schema = input.output_schema(ctx.phys_sm);
+    let key = unique_column_name();
+    let values = AExprBuilder::new_from_node(values).expr_ir(key.clone());
+    let dtype = values.dtype(schema, ctx.expr_arena)?.clone();
+    let dtype = match kind {
+        OneRowKind::List => dtype.implode(),
+        OneRowKind::Text { .. } => dtype,
+    };
+    let input = build_select_stream_with_ctx(input, &[values], ctx)?;
+    let schema = Schema::from_iter([(key.clone(), dtype)]);
+    let kind = PhysNodeKind::IntoOneRow { input, kind };
+    let node = ctx.phys_sm.insert(PhysNode::new(Arc::new(schema), kind));
+    let expr = ctx.expr_arena.add(AExpr::Column(key));
+    Ok((PhysStream::first(node), expr))
+}
+
 // Assuming that agg_node is a reduction, lowers its input recursively and
 // returns a Reduce node as well a node corresponding to the column to select
 // from the Reduce node for the aggregate.
@@ -547,7 +594,10 @@ fn lower_exprs_with_ctx(
 ) -> PolarsResult<(PhysStream, Vec<Node>)> {
     // We have to catch this case separately, in case all the input independent expressions are elementwise.
     // TODO: we shouldn't always do this when recursing, e.g. pl.col.a.sum() + 1 will still hit this in the recursion.
-    if exprs.iter().all(|e| is_input_independent_ctx(*e, ctx)) {
+    // A range can be long, so these are made by a node of their own.
+    if exprs.iter().all(|e| is_input_independent_ctx(*e, ctx))
+        && !exprs.iter().any(|e| is_range_expr(*e, ctx))
+    {
         let expr_irs = exprs
             .iter()
             .map(|e| ExprIR::new(*e, OutputName::Alias(unique_column_name())))
@@ -732,34 +782,13 @@ fn lower_exprs_with_ctx(
                 // TODO: lower through IR instead of duplicating logic here, need to pass ir_arena here.
                 if maintain_order {
                     feature_gated!("is_first_distinct", {
-                        let distinct_name = unique_column_name();
                         let tmp_expr = inner_exprs[0].with_alias(tmp_name.clone());
                         let input_stream = build_select_stream_with_ctx(
                             input,
                             std::slice::from_ref(&tmp_expr),
                             ctx,
                         )?;
-
-                        let mut distinct_out_schema =
-                            input_stream.output_schema(ctx.phys_sm).as_ref().clone();
-                        distinct_out_schema.insert(distinct_name.clone(), DataType::Boolean);
-                        let is_first_distinct_node = ctx.phys_sm.insert(PhysNode::new(
-                            Arc::new(distinct_out_schema),
-                            PhysNodeKind::IsFirstDistinct {
-                                input: input_stream,
-                                out_name: distinct_name.clone(),
-                                columns: vec![tmp_name.clone()],
-                            },
-                        ));
-
-                        let predicate =
-                            ExprIR::from_column_name(distinct_name.clone(), ctx.expr_arena);
-                        let uniq_stream = build_filter_stream_with_ctx(
-                            PhysStream::first(is_first_distinct_node),
-                            predicate,
-                            ctx,
-                        )?;
-                        input_streams.insert(uniq_stream);
+                        input_streams.insert(build_unique_stream(input_stream, &tmp_name, ctx)?);
                     });
                 } else {
                     // Lower to no-aggregate group-by with unique name.
@@ -778,7 +807,7 @@ fn lower_exprs_with_ctx(
                         &[],
                         group_by_output_schema,
                         maintain_order,
-                        Arc::new(GroupbyOptionsIR::default()),
+                        choose_by_memory(),
                         None,
                         ctx.expr_arena,
                         ctx.phys_sm,
@@ -831,7 +860,7 @@ fn lower_exprs_with_ctx(
                     &aggs,
                     group_by_output_schema,
                     true,
-                    Default::default(),
+                    choose_by_memory(),
                     None,
                     ctx.expr_arena,
                     ctx.phys_sm,
@@ -900,7 +929,7 @@ fn lower_exprs_with_ctx(
                     // As in the in-memory engine, so that values with the same count have the
                     // same order.
                     sort,
-                    Default::default(),
+                    choose_by_memory(),
                     None,
                     ctx.expr_arena,
                     ctx.phys_sm,
@@ -1003,7 +1032,7 @@ fn lower_exprs_with_ctx(
                     &aggs,
                     Arc::new(group_by_output_schema),
                     maintain_order,
-                    Default::default(),
+                    choose_by_memory(),
                     None,
                     ctx.expr_arena,
                     ctx.phys_sm,
@@ -1059,6 +1088,7 @@ fn lower_exprs_with_ctx(
                 transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(value_key)));
             },
 
+            #[cfg(feature = "is_first_distinct")]
             AExpr::Function {
                 input: ref inner_exprs,
                 function: IRFunctionExpr::ArgUnique,
@@ -1067,52 +1097,31 @@ fn lower_exprs_with_ctx(
                 // Transform:
                 //    expr.arg_unique()
                 //      ->
-                //    .with_row_index(IDX)
-                //    .group_by(expr)
-                //    .agg(IDX = IDX.first())
-                //    .select(IDX.sort())
+                //    .select(expr).with_row_index(IDX)
+                //    .filter(expr.is_first_distinct())
+                //    .select(IDX)
 
                 assert_eq!(inner_exprs.len(), 1);
 
                 let expr_name = unique_column_name();
                 let idx_name = unique_column_name();
+                let distinct_name = unique_column_name();
 
                 let stream = build_select_stream_with_ctx(
                     input,
                     &[inner_exprs[0].with_alias(expr_name.clone())],
                     ctx,
                 )?;
-
-                let mut group_by_output_schema = stream.output_schema(ctx.phys_sm).as_ref().clone();
-                group_by_output_schema.insert(idx_name.clone(), IDX_DTYPE);
-
                 let stream = build_row_idx_stream(stream, idx_name.clone(), None, ctx.phys_sm);
-
-                let keys =
-                    [AExprBuilder::col(expr_name.clone(), ctx.expr_arena).expr_ir(expr_name)];
-                let aggs = [AExprBuilder::col(idx_name.clone(), ctx.expr_arena)
-                    .first(ctx.expr_arena)
-                    .expr_ir(idx_name.clone())];
-
-                let stream = build_group_by_stream(
+                let stream = build_first_distinct_stream(
                     stream,
-                    &keys,
-                    &aggs,
-                    Arc::new(group_by_output_schema),
-                    false,
-                    Default::default(),
-                    None,
-                    ctx.expr_arena,
+                    vec![expr_name],
+                    std::slice::from_ref(&idx_name),
+                    distinct_name.clone(),
                     ctx.phys_sm,
-                    ctx.cache,
-                    StreamingLowerIRContext::from(&*ctx),
-                    false,
-                )?;
-
-                let expr = AExprBuilder::col(idx_name.clone(), ctx.expr_arena)
-                    .sort(Default::default(), ctx.expr_arena)
-                    .expr_ir(idx_name.clone());
-                let stream = build_select_stream_with_ctx(stream, &[expr], ctx)?;
+                );
+                let predicate = ExprIR::from_column_name(distinct_name, ctx.expr_arena);
+                let stream = build_filter_stream_with_ctx(stream, predicate, ctx)?;
 
                 transformed_exprs.push(AExprBuilder::col(idx_name.clone(), ctx.expr_arena).node());
                 input_streams.insert(stream);
@@ -1244,6 +1253,35 @@ fn lower_exprs_with_ctx(
                 transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(value_key)));
             },
 
+            // The values are multiplied one after another, as by the in-memory engine.
+            #[cfg(feature = "cum_agg")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::Product,
+                options: _,
+            } if is_numeric_expr(inner_exprs[0].node(), input, ctx)? => {
+                let products = AExprBuilder::function(
+                    vec![inner_exprs[0].clone()],
+                    IRFunctionExpr::CumProd { reverse: false },
+                    ctx.expr_arena,
+                );
+                let product = products.last_non_null(ctx.expr_arena).node();
+                let (stream, product) = lower_reduce_node(input, product, ctx)?;
+                input_streams.insert(stream);
+                let dtype = &stream.output_schema(ctx.phys_sm).get_at_index(0).unwrap().1;
+                let one = Scalar::from(1i64).cast_with_options(dtype, CastOptions::Strict)?;
+                let one = AExprBuilder::lit_scalar(one, ctx.expr_arena);
+                let product = AExprBuilder::function(
+                    vec![
+                        AExprBuilder::new_from_node(product).expr_ir_unnamed(),
+                        one.expr_ir_unnamed(),
+                    ],
+                    IRFunctionExpr::FillNull,
+                    ctx.expr_arena,
+                );
+                transformed_exprs.push(product.node());
+            },
+
             AExpr::Function {
                 input: ref inner_exprs,
                 function:
@@ -1308,6 +1346,42 @@ fn lower_exprs_with_ctx(
                     .insert(PhysNode::new(Arc::new(output_schema), node_kind));
                 input_streams.insert(PhysStream::first(node_key));
                 transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(value_key)));
+            },
+
+            #[cfg(feature = "pct_change")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::PctChange,
+                options: _,
+            } if is_literal_number(inner_exprs[1].node(), ctx.expr_arena)
+                && inner_exprs[0]
+                    .dtype(input.output_schema(ctx.phys_sm), ctx.expr_arena)?
+                    .is_primitive_numeric() =>
+            {
+                // Transform:
+                //    expr.pct_change(n)
+                //      ->
+                //    (expr - expr.shift(n)) / expr.shift(n)
+
+                let base_dtype =
+                    inner_exprs[0].dtype(input.output_schema(ctx.phys_sm), ctx.expr_arena)?;
+                let is_float = base_dtype.is_float();
+                let mut base = AExprBuilder::new_from_node(inner_exprs[0].node());
+                if !is_float {
+                    base = base.cast(DataType::Float64, ctx.expr_arena);
+                }
+                let n = AExprBuilder::new_from_node(inner_exprs[1].node())
+                    .cast(DataType::Int64, ctx.expr_arena);
+                let shifted = base.shift(n.node(), ctx.expr_arena);
+                let output = base
+                    .minus(shifted.node(), ctx.expr_arena)
+                    .true_divide(shifted.node(), ctx.expr_arena);
+
+                let out_name = unique_column_name();
+                let stream =
+                    build_select_stream_with_ctx(input, &[output.expr_ir(out_name.clone())], ctx)?;
+                input_streams.insert(stream);
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
             },
 
             #[cfg(feature = "diff")]
@@ -1959,25 +2033,10 @@ fn lower_exprs_with_ctx(
                 sort_options,
             } => {
                 // Select our inputs (if we don't do this we'll waste time sorting irrelevant columns).
-                let sorted_name = unique_column_name();
-                let by_names = by.iter().map(|_| unique_column_name()).collect_vec();
-                let all_inner_expr_irs = [(&sorted_name, inner)]
-                    .into_iter()
-                    .chain(by_names.iter().zip(by.iter().copied()))
-                    .map(|(name, inner)| ExprIR::new(inner, OutputName::Alias(name.clone())))
-                    .collect_vec();
-                let select_stream = build_select_stream_with_ctx(input, &all_inner_expr_irs, ctx)?;
+                let (select_stream, sorted_name, by_column) =
+                    build_values_and_keys_stream(input, inner, &by, ctx)?;
 
                 // Sort the inputs.
-                let by_column = by_names
-                    .into_iter()
-                    .map(|name| {
-                        ExprIR::new(
-                            ctx.expr_arena.add(AExpr::Column(name.clone())),
-                            OutputName::Alias(name),
-                        )
-                    })
-                    .collect();
                 let sort_stream = build_limited_sort_stream_with_ctx(
                     select_stream,
                     by_column,
@@ -1988,6 +2047,158 @@ fn lower_exprs_with_ctx(
                 let sorted_col_expr = ctx.expr_arena.add(AExpr::Column(sorted_name.clone()));
                 input_streams.insert(sort_stream);
                 transformed_exprs.push(sorted_col_expr);
+            },
+
+            AExpr::Function {
+                input: ref inner_exprs,
+                function:
+                    IRFunctionExpr::ArgSort {
+                        descending,
+                        nulls_last,
+                    },
+                options: _,
+            } => {
+                let key_name = unique_column_name();
+                let key = inner_exprs[0].with_alias(key_name.clone());
+                let stream = build_select_stream_with_ctx(input, &[key], ctx)?;
+                let key = AExprBuilder::col(key_name.clone(), ctx.expr_arena).expr_ir(key_name);
+                let row_numbers = unique_column_name();
+                // The function keeps rows with equal values in their order.
+                let sort_options = SortMultipleOptions::default()
+                    .with_order_descending(descending)
+                    .with_nulls_last(nulls_last)
+                    .with_maintain_order(true);
+                let output = SortOutput::RowNumbers(row_numbers.clone());
+                let stream =
+                    build_sort_stream_for(stream, vec![key], None, sort_options, output, ctx)?;
+                input_streams.insert(stream);
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(row_numbers)));
+            },
+
+            #[cfg(feature = "random")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::Random { method, seed },
+                options: _,
+            } if let Some(options) = sample_options(inner_exprs, method, seed, ctx.expr_arena) => {
+                let out_name = unique_column_name();
+                let values = inner_exprs[0].with_alias(out_name.clone());
+                let stream = build_select_stream_with_ctx(input, &[values], ctx)?;
+                let output_schema = stream.output_schema(ctx.phys_sm).clone();
+                let kind = PhysNodeKind::Sample {
+                    input: stream,
+                    options,
+                };
+                let node = PhysNode::new(output_schema, kind);
+                input_streams.insert(PhysStream::first(ctx.phys_sm.insert(node)));
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+            },
+
+            #[cfg(feature = "rank")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::Rank { options, .. },
+                options: _,
+            } if can_rank(options.method)
+                && is_sortable_expr(inner_exprs[0].node(), input, ctx)? =>
+            {
+                let out_name = unique_column_name();
+                let values = inner_exprs[0].with_alias(out_name.clone());
+                let stream = build_select_stream_with_ctx(input, &[values], ctx)?;
+                let dtype = match options.method {
+                    RankMethod::Average => DataType::Float64,
+                    _ => IDX_DTYPE,
+                };
+                let output_schema = Schema::from_iter([(out_name.clone(), dtype)]);
+                let kind = PhysNodeKind::Rank {
+                    input: stream,
+                    options,
+                };
+                let node = PhysNode::new(Arc::new(output_schema), kind);
+                input_streams.insert(PhysStream::first(ctx.phys_sm.insert(node)));
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+            },
+
+            #[cfg(feature = "range")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::Range(ref function),
+                options,
+            } if is_range(function) => {
+                let args = inner_exprs
+                    .iter()
+                    .map(|arg| arg.with_alias(unique_column_name()))
+                    .collect_vec();
+                let stream = build_select_stream_with_ctx(input, &args, ctx)?;
+                let out_name = unique_column_name();
+                let columns = args
+                    .iter()
+                    .map(|arg| ExprIR::from_column_name(arg.output_name().clone(), ctx.expr_arena))
+                    .collect();
+                let whole = ctx.expr_arena.add(AExpr::Function {
+                    input: columns,
+                    function: IRFunctionExpr::Range(function.clone()),
+                    options,
+                });
+                let whole = ExprIR::new(whole, OutputName::Alias(out_name.clone()));
+                let output_schema = schema_for_select(stream, std::slice::from_ref(&whole), ctx)?;
+                let kind = PhysNodeKind::Range {
+                    input: stream,
+                    function: function.clone(),
+                    expr: whole,
+                };
+                let node = ctx.phys_sm.insert(PhysNode::new(output_schema, kind));
+                input_streams.insert(PhysStream::first(node));
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+            },
+
+            AExpr::Function {
+                input: ref inner_exprs,
+                function: IRFunctionExpr::Quantile { method },
+                options: _,
+            } if let Some(quantiles) = constant_quantiles(&inner_exprs[1], method, ctx)
+                && is_quantile_node_input(inner_exprs[0].node(), input, ctx)? =>
+            {
+                let inner = inner_exprs[0].node();
+                let (stream, column) = build_quantile_stream(input, inner, quantiles, expr, ctx)?;
+                input_streams.insert(stream);
+                transformed_exprs.push(column);
+            },
+
+            AExpr::Agg(IRAggExpr::Median(inner)) if is_quantile_node_input(inner, input, ctx)? => {
+                let quantiles = Quantiles {
+                    fractions: vec![0.5],
+                    method: QuantileMethod::Linear,
+                    is_list: false,
+                };
+                let (stream, column) = build_quantile_stream(input, inner, quantiles, expr, ctx)?;
+                input_streams.insert(stream);
+                transformed_exprs.push(column);
+            },
+
+            #[cfg(feature = "top_k")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function:
+                    IRFunctionExpr::TopKBy {
+                        ref descending,
+                        in_memory_ties: true,
+                    },
+                options: _,
+            } if let Some(k) = constant_idx(&inner_exprs[1], ctx) => {
+                let by = inner_exprs[2..].iter().map(|e| e.node()).collect_vec();
+                let (stream, out_name, by_column) =
+                    build_values_and_keys_stream(input, inner_exprs[0].node(), &by, ctx)?;
+                // As in the in-memory function.
+                let sort_options = SortMultipleOptions::default()
+                    .with_order_descending_multi(descending.iter().map(|x| !x))
+                    .with_nulls_last_multi(by.iter().map(|_| true))
+                    .with_multithreaded(k >= 10_000);
+                let output = SortOutput::TopK(k);
+                let stream =
+                    build_sort_stream_for(stream, by_column, None, sort_options, output, ctx)?;
+                input_streams.insert(stream);
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
             },
 
             #[cfg(feature = "top_k")]
@@ -2027,6 +2238,7 @@ fn lower_exprs_with_ctx(
                     },
                     IRFunctionExpr::TopKBy {
                         descending: reverse,
+                        ..
                     } => {
                         let by_column = by_names
                             .into_iter()
@@ -2113,8 +2325,19 @@ fn lower_exprs_with_ctx(
             } => {
                 let out_name = unique_column_name();
                 let input_expr_ir = ExprIR::new(input_expr, OutputName::Alias(out_name.clone()));
-                let idx_expr_ir = ExprIR::from_node(idx_expr, ctx.expr_arena);
-                let input_stream = build_select_stream_with_ctx(input, &[input_expr_ir], ctx)?;
+                let mut idx_expr_ir = ExprIR::from_node(idx_expr, ctx.expr_arena);
+                let mut input_stream = build_select_stream_with_ctx(input, &[input_expr_ir], ctx)?;
+                // For a single constant index, the node does not have to keep the other rows.
+                if let AExpr::Literal(idx) = ctx.expr_arena.get(idx_expr)
+                    && idx.is_scalar()
+                    && let Ok(idx) = idx.extract_i64()
+                {
+                    let slice = Slice::from((idx, 1));
+                    input_stream = build_slice_stream(input_stream, slice, ctx.phys_sm);
+                    let first = LiteralValue::new_idxsize(0);
+                    idx_expr_ir = AExprBuilder::lit(first, ctx.expr_arena)
+                        .expr_ir(idx_expr_ir.output_name().clone());
+                }
                 let idx_stream = build_select_stream_with_ctx(input, &[idx_expr_ir], ctx)?;
                 let kind = PhysNodeKind::Gather {
                     input: input_stream,
@@ -2127,33 +2350,53 @@ fn lower_exprs_with_ctx(
                 transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
             },
 
-            #[cfg(feature = "is_first_distinct")]
             AExpr::Function {
                 input: ref inner_exprs,
-                function: IRFunctionExpr::Boolean(IRBooleanFunction::IsFirstDistinct),
+                function: IRFunctionExpr::Boolean(ref function),
                 ..
-            } => {
-                let val_name = unique_column_name();
-                let distinct_name = unique_column_name();
-
-                let val_stream = build_select_stream_with_ctx(
-                    input,
-                    &[inner_exprs[0].with_alias(val_name.clone())],
-                    ctx,
-                )?;
-                let kind = PhysNodeKind::IsFirstDistinct {
-                    input: val_stream,
-                    out_name: distinct_name.clone(),
-                    columns: vec![val_name],
+            } if let Some((keep, is_negated)) = kept_row(function) => {
+                // The fields of a struct are cheaper to compare than the struct.
+                let keys = match ctx.expr_arena.get(inner_exprs[0].node()) {
+                    AExpr::Function {
+                        input,
+                        function: IRFunctionExpr::AsStruct,
+                        ..
+                    } => input.clone(),
+                    _ => vec![inner_exprs[0].clone()],
                 };
-                let mut output_schema = val_stream.output_schema(ctx.phys_sm).as_ref().clone();
-                output_schema.insert(distinct_name.clone(), DataType::Boolean);
-                let node = PhysNode::new(Arc::new(output_schema), kind);
-                let is_distinct_node_key = ctx.phys_sm.insert(node);
-
-                input_streams.insert(PhysStream::first(is_distinct_node_key));
-                transformed_exprs
-                    .push(ExprIR::from_column_name(distinct_name, ctx.expr_arena).node())
+                let keys: Vec<_> = (keys.into_iter())
+                    .map(|key| key.with_alias(unique_column_name()))
+                    .collect();
+                let key_names: Vec<_> = keys.iter().map(|key| key.output_name().clone()).collect();
+                let stream = build_select_stream_with_ctx(input, &keys, ctx)?;
+                let out_name = unique_column_name();
+                let stream = match keep {
+                    #[cfg(feature = "is_first_distinct")]
+                    KeptRow::First if !is_negated => build_first_distinct_stream(
+                        stream,
+                        key_names,
+                        &[],
+                        out_name.clone(),
+                        ctx.phys_sm,
+                    ),
+                    _ if can_partition(stream, ctx.phys_sm) => build_distinct_mask_stream(
+                        stream,
+                        key_names,
+                        &[],
+                        out_name.clone(),
+                        keep,
+                        is_negated,
+                        ctx.phys_sm,
+                    ),
+                    _ => {
+                        let expr = ExprIR::new(expr, OutputName::Alias(out_name.clone()));
+                        fallback_subset.push(expr);
+                        transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+                        continue;
+                    },
+                };
+                input_streams.insert(stream);
+                transformed_exprs.push(ExprIR::from_column_name(out_name, ctx.expr_arena).node())
             },
 
             // Aggregates.
@@ -2202,7 +2445,7 @@ fn lower_exprs_with_ctx(
                         &[],
                         group_by_output_schema,
                         false,
-                        Arc::new(GroupbyOptionsIR::default()),
+                        choose_by_memory(),
                         None,
                         ctx.expr_arena,
                         ctx.phys_sm,
@@ -2227,11 +2470,44 @@ fn lower_exprs_with_ctx(
                     input_streams.insert(PhysStream::first(reduce_node_key));
                     transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(tmp_name)));
                 },
+                IRAggExpr::Implode { input: values, .. }
+                    if !matches!(
+                        ctx.expr_arena.get(values).to_dtype(&ToFieldContext::new(
+                            ctx.expr_arena,
+                            input.output_schema(ctx.phys_sm)
+                        ))?,
+                        DataType::Object(_)
+                    ) =>
+                {
+                    let (stream, expr) = lower_into_one_row(input, values, OneRowKind::List, ctx)?;
+                    input_streams.insert(stream);
+                    transformed_exprs.push(expr);
+                },
                 IRAggExpr::Median(_) | IRAggExpr::Implode { .. } => {
                     let out_name = unique_column_name();
                     fallback_subset.push(ExprIR::new(expr, OutputName::Alias(out_name.clone())));
                     transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
                 },
+            },
+
+            #[cfg(feature = "concat_str")]
+            AExpr::Function {
+                input: ref inner_exprs,
+                function:
+                    IRFunctionExpr::StringExpr(IRStringFunction::ConcatVertical {
+                        ref delimiter,
+                        ignore_nulls,
+                    }),
+                ..
+            } => {
+                let kind = OneRowKind::Text {
+                    delimiter: delimiter.clone(),
+                    ignore_nulls,
+                };
+                let values = inner_exprs[0].node();
+                let (stream, expr) = lower_into_one_row(input, values, kind, ctx)?;
+                input_streams.insert(stream);
+                transformed_exprs.push(expr);
             },
 
             #[cfg(feature = "bitwise")]
@@ -2634,6 +2910,44 @@ fn lower_exprs_with_ctx(
                 transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
             },
 
+            // Only for inputs with the length of the frame: others are an error, or are repeated.
+            AExpr::Function {
+                input: ref inner_exprs,
+                ref function,
+                options: _,
+            } if let Some(needed) = needed_rows_by(function)
+                && inner_exprs.len() == 2
+                && inner_exprs
+                    .iter()
+                    .all(|e| is_length_preserving_ae(e.node(), ctx.expr_arena)) =>
+            {
+                let out_name = unique_column_name();
+                let input_schema = input.output_schema(ctx.phys_sm);
+                let out_schema = compute_output_schema(
+                    input_schema,
+                    &[ExprIR::new(expr, OutputName::Alias(out_name.clone()))],
+                    ctx.expr_arena,
+                )?;
+                let func = function_expr_to_udf(function.clone(), inner_exprs, ctx.expr_arena)
+                    .into_inner();
+
+                let select_exprs = inner_exprs
+                    .iter()
+                    .map(|e| e.with_alias(unique_column_name()))
+                    .collect_vec();
+                let input = build_select_stream_with_ctx(input, &select_exprs, ctx)?;
+                let kind = PhysNodeKind::FunctionBy {
+                    input,
+                    func,
+                    needed,
+                    output_name: out_name.clone(),
+                    format_str: function.to_string(),
+                };
+                let node_key = ctx.phys_sm.insert(PhysNode::new(out_schema, kind));
+                input_streams.insert(PhysStream::first(node_key));
+                transformed_exprs.push(ctx.expr_arena.add(AExpr::Column(out_name)));
+            },
+
             #[cfg(feature = "dynamic_group_by")]
             rolling_function @ AExpr::Rolling {
                 function,
@@ -2827,6 +3141,111 @@ fn lower_exprs_with_ctx(
     Ok((PhysStream::first(zip_node), transformed_exprs))
 }
 
+/// Whether this is a single number that is not null, given as a literal.
+#[cfg(feature = "pct_change")]
+fn is_literal_number(node: Node, expr_arena: &Arena<AExpr>) -> bool {
+    match expr_arena.get(node) {
+        AExpr::Literal(value) => value
+            .to_any_value()
+            .is_some_and(|value| value.dtype().is_integer() || value.is_integer()),
+        _ => false,
+    }
+}
+
+/// Lets the engine decide how to aggregate groups once it has seen some rows.
+fn choose_by_memory() -> Arc<GroupbyOptionsIR> {
+    Arc::new(GroupbyOptionsIR {
+        in_memory: Some(InMemoryAggregation::default()),
+        ..Default::default()
+    })
+}
+
+/// The rows for which this function is true, or if the second value is set, those for which it is
+/// not.
+#[allow(unused_variables)]
+fn kept_row(function: &IRBooleanFunction) -> Option<(KeptRow, bool)> {
+    match function {
+        #[cfg(feature = "is_first_distinct")]
+        IRBooleanFunction::IsFirstDistinct => Some((KeptRow::First, false)),
+        #[cfg(feature = "is_last_distinct")]
+        IRBooleanFunction::IsLastDistinct => Some((KeptRow::Last, false)),
+        #[cfg(feature = "is_unique")]
+        IRBooleanFunction::IsUnique => Some((KeptRow::Single, false)),
+        #[cfg(feature = "is_unique")]
+        IRBooleanFunction::IsDuplicated => Some((KeptRow::Single, true)),
+        _ => None,
+    }
+}
+
+/// The first row of each value in the only column of `input`, in the order of the input.
+#[cfg(feature = "is_first_distinct")]
+fn build_unique_stream(
+    input: PhysStream,
+    name: &PlSmallStr,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<PhysStream> {
+    let key = std::slice::from_ref(name);
+    let build_filtered = |stream, ctx: &mut LowerExprContext| {
+        let distinct_name = unique_column_name();
+        let stream = build_first_distinct_stream_of_few_keys(
+            stream,
+            key.to_vec(),
+            key,
+            distinct_name.clone(),
+            ctx.phys_sm,
+        );
+        let predicate = ExprIR::from_column_name(distinct_name, ctx.expr_arena);
+        let stream = build_filter_stream_with_ctx(stream, predicate, ctx)?;
+        let column = ExprIR::from_column_name(name.clone(), ctx.expr_arena);
+        build_select_stream_with_ctx(stream, &[column], ctx)
+    };
+    if !can_partition(input, ctx.phys_sm) {
+        return build_filtered(input, ctx);
+    }
+    let (few_keys, many_keys) = build_choice_by_keys(input, key.to_vec(), ctx.phys_sm);
+    let streaming = build_filtered(few_keys, ctx)?;
+    let partitioned = ctx.phys_sm.insert(PhysNode::new(
+        many_keys.output_schema(ctx.phys_sm).clone(),
+        PhysNodeKind::PartitionedDistinct {
+            input: many_keys,
+            keys: key.to_vec(),
+            output: DistinctOutput::Keys {
+                count: None,
+                maintain_order: true,
+            },
+        },
+    ));
+    let partitioned = PhysStream::first(partitioned);
+    Ok(build_union_of_choice(streaming, partitioned, ctx.phys_sm))
+}
+
+/// Returns the rows that a function of a column and a `by` column needs for the result of a row, or
+/// `None` if it is no such function or can't be computed on batches of rows.
+fn needed_rows_by(function: &IRFunctionExpr) -> Option<NeededRows> {
+    match function {
+        // Seeded random tie-breaking depends on the rows seen before, not only on the window.
+        #[cfg(feature = "rolling_window_by")]
+        IRFunctionExpr::RollingExprBy { options, .. }
+            if !matches!(
+                options.fn_params,
+                Some(RollingFnParams::Rank {
+                    method: RollingRankMethod::Random,
+                    ..
+                })
+            ) =>
+        {
+            Some(NeededRows::Window(options.window_size))
+        },
+        #[cfg(feature = "ewma_by")]
+        IRFunctionExpr::EwmMeanBy { .. } | IRFunctionExpr::EwmSumBy { .. } => {
+            Some(NeededRows::PreviousResult)
+        },
+        #[cfg(feature = "interpolate_by")]
+        IRFunctionExpr::InterpolateBy => Some(NeededRows::Neighbors),
+        _ => None,
+    }
+}
+
 /// Returns the window of a fixed-window rolling function, or `None` if it can't be computed on
 /// batches of rows.
 #[cfg(feature = "rolling_window")]
@@ -2897,6 +3316,7 @@ fn build_select_stream_with_ctx(
     if exprs
         .iter()
         .all(|e| is_input_independent_ctx(e.node(), ctx))
+        && !exprs.iter().any(|e| is_range_expr(e.node(), ctx))
     {
         return Ok(PhysStream::first(build_input_independent_node_with_ctx(
             exprs, ctx,
@@ -3137,6 +3557,192 @@ fn build_length_preserving_select_stream_with_ctx(
     Ok(out_stream)
 }
 
+/// Selects values and the keys to sort them by. Returns the name of the values, and the keys. A
+/// column that is both is selected once.
+fn build_values_and_keys_stream(
+    input: PhysStream,
+    values: Node,
+    keys: &[Node],
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<(PhysStream, PlSmallStr, Vec<ExprIR>)> {
+    let mut exprs: Vec<ExprIR> = Vec::with_capacity(keys.len() + 1);
+    let mut names = Vec::with_capacity(keys.len());
+    for node in keys.iter().copied().chain([values]) {
+        let AExpr::Column(column) = ctx.expr_arena.get(node) else {
+            let name = unique_column_name();
+            exprs.push(ExprIR::new(node, OutputName::Alias(name.clone())));
+            names.push(name);
+            continue;
+        };
+        let is_same =
+            |e: &&ExprIR| matches!(ctx.expr_arena.get(e.node()), AExpr::Column(c) if c == column);
+        if let Some(same) = exprs.iter().find(is_same) {
+            names.push(same.output_name().clone());
+        } else {
+            let name = unique_column_name();
+            exprs.push(ExprIR::new(node, OutputName::Alias(name.clone())));
+            names.push(name);
+        }
+    }
+    let stream = build_select_stream_with_ctx(input, &exprs, ctx)?;
+    let values = names.pop().unwrap();
+    let keys = names
+        .into_iter()
+        .map(|name| AExprBuilder::col(name.clone(), ctx.expr_arena).expr_ir(name));
+    let keys = keys.collect();
+    Ok((stream, values, keys))
+}
+
+/// The options for a node that takes a random sample, if the size of the sample is a number that is
+/// already known.
+#[cfg(feature = "random")]
+fn sample_options(
+    inputs: &[ExprIR],
+    method: IRRandomMethod,
+    seed: Option<u64>,
+    expr_arena: &Arena<AExpr>,
+) -> Option<SampleOptions> {
+    let (size, with_replacement, shuffle) = match method {
+        IRRandomMethod::Shuffle => (SampleSize::Fraction(1.0), false, Some(true)),
+        IRRandomMethod::Sample {
+            is_fraction,
+            with_replacement,
+            shuffle,
+        } => {
+            let AExpr::Literal(size) = expr_arena.get(inputs[1].node()) else {
+                return None;
+            };
+            let size = if is_fraction {
+                SampleSize::Fraction(match size {
+                    LiteralValue::Dyn(DynLiteralValue::Int(fraction)) => *fraction as f64,
+                    LiteralValue::Dyn(DynLiteralValue::Float(fraction)) => *fraction,
+                    LiteralValue::Scalar(fraction) => fraction.value().extract::<f64>()?,
+                    _ => return None,
+                })
+            } else {
+                SampleSize::Rows(IdxSize::try_from(size.extract_usize().ok()?).ok()? as usize)
+            };
+            (size, with_replacement, shuffle)
+        },
+    };
+    Some(SampleOptions {
+        size,
+        with_replacement,
+        shuffle,
+        seed,
+    })
+}
+
+/// Whether the sort node can sort by an expression as it is.
+#[cfg(feature = "rank")]
+fn is_sortable_expr(
+    expr: Node,
+    input: PhysStream,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<bool> {
+    let schema = input.output_schema(ctx.phys_sm);
+    let dtype =
+        (ctx.expr_arena.get(expr)).to_dtype(&ToFieldContext::new(ctx.expr_arena, schema))?;
+    Ok(!dtype.to_storage().is_categorical() && is_sortable(&dtype.to_physical()))
+}
+
+/// Whether the values are numbers or booleans.
+#[cfg(feature = "cum_agg")]
+fn is_numeric_expr(
+    expr: Node,
+    input: PhysStream,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<bool> {
+    let schema = input.output_schema(ctx.phys_sm);
+    let dtype =
+        (ctx.expr_arena.get(expr)).to_dtype(&ToFieldContext::new(ctx.expr_arena, schema))?;
+    Ok(dtype.is_primitive_numeric() || dtype.is_bool())
+}
+
+fn is_quantile_node_input(
+    expr: Node,
+    input: PhysStream,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<bool> {
+    let schema = input.output_schema(ctx.phys_sm);
+    let dtype =
+        (ctx.expr_arena.get(expr)).to_dtype(&ToFieldContext::new(ctx.expr_arena, schema))?;
+    Ok(has_quantiles(&dtype))
+}
+
+/// Whether a node makes the values of this expression, see [`crate::nodes::range`].
+#[allow(unused_variables)]
+fn is_range_expr(expr: Node, ctx: &LowerExprContext) -> bool {
+    #[cfg(feature = "range")]
+    if let AExpr::Function {
+        function: IRFunctionExpr::Range(function),
+        ..
+    } = ctx.expr_arena.get(expr)
+    {
+        return is_range(function);
+    }
+    false
+}
+
+/// The number that an expression has, if it is a constant that can be a number of rows.
+#[cfg(feature = "top_k")]
+fn constant_idx(expr: &ExprIR, ctx: &LowerExprContext) -> Option<IdxSize> {
+    let AExpr::Literal(value) = ctx.expr_arena.get(expr.node()) else {
+        return None;
+    };
+    IdxSize::try_from(value.extract_usize().ok()?).ok()
+}
+
+/// The fractions of a quantile, if they are constant and valid.
+fn constant_quantiles(
+    fractions: &ExprIR,
+    method: QuantileMethod,
+    ctx: &LowerExprContext,
+) -> Option<Quantiles> {
+    let AExpr::Literal(value) = ctx.expr_arena.get(fractions.node()) else {
+        return None;
+    };
+    let value = match value {
+        LiteralValue::Series(s) => (**s).clone(),
+        value => {
+            let value = value.to_any_value()?;
+            Series::from_any_values(PlSmallStr::EMPTY, &[value], true).ok()?
+        },
+    };
+    let is_list = value.dtype().is_list();
+    let fractions = extract_quantiles(&value, QuantileFractionDtypes::NumberOrList).ok()??;
+    Some(Quantiles {
+        fractions: fractions.into_iter().collect::<Option<_>>()?,
+        method,
+        is_list,
+    })
+}
+
+/// Aggregates an expression to its quantiles. Returns the output column of `expr`.
+fn build_quantile_stream(
+    input: PhysStream,
+    values: Node,
+    quantiles: Quantiles,
+    expr: Node,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<(PhysStream, Node)> {
+    let name = unique_column_name();
+    let schema = input.output_schema(ctx.phys_sm);
+    let dtype =
+        (ctx.expr_arena.get(expr)).to_dtype(&ToFieldContext::new(ctx.expr_arena, schema))?;
+    let values = ExprIR::new(values, OutputName::Alias(name.clone()));
+    let kind = PhysNodeKind::Quantile {
+        input: build_select_stream_with_ctx(input, &[values], ctx)?,
+        quantiles,
+    };
+    let output_schema = Arc::new(Schema::from_iter([(name.clone(), dtype)]));
+    let node = ctx.phys_sm.insert(PhysNode::new(output_schema, kind));
+    Ok((
+        PhysStream::first(node),
+        ctx.expr_arena.add(AExpr::Column(name)),
+    ))
+}
+
 /// Builds a sort node given an input stream and the columns to sort by.
 ///
 /// The sort node is given plain key columns with a directly sortable dtype. Keys that are not
@@ -3145,7 +3751,19 @@ pub(crate) fn build_sort_stream_with_ctx(
     input: PhysStream,
     by_column: Vec<ExprIR>,
     slice: Option<Slice>,
+    sort_options: SortMultipleOptions,
+    ctx: &mut LowerExprContext,
+) -> PolarsResult<PhysStream> {
+    build_sort_stream_for(input, by_column, slice, sort_options, SortOutput::Rows, ctx)
+}
+
+/// As [`build_sort_stream_with_ctx`], for any output.
+fn build_sort_stream_for(
+    input: PhysStream,
+    by_column: Vec<ExprIR>,
+    slice: Option<Slice>,
     mut sort_options: SortMultipleOptions,
+    output: SortOutput,
     ctx: &mut LowerExprContext,
 ) -> PolarsResult<PhysStream> {
     // Any order is sorted by no keys, so the input order is kept.
@@ -3179,7 +3797,7 @@ pub(crate) fn build_sort_stream_with_ctx(
 
     // The sort node cannot tell from the encoded keys whether the in-memory engine is stable.
     let has_nulls = vec![true; dtypes.len()];
-    if dtypes.len() > 1 {
+    if dtypes.len() > 1 && !matches!(output, SortOutput::TopK(_)) {
         sort_options.maintain_order = is_arg_sort_stable(&dtypes, &has_nulls, &sort_options);
     }
 
@@ -3223,17 +3841,29 @@ pub(crate) fn build_sort_stream_with_ctx(
         input
     };
 
-    let output_schema = input.output_schema(ctx.phys_sm).clone();
+    let num_input_columns = input.output_schema(ctx.phys_sm).len();
+    let (output_schema, projection) = match &output {
+        SortOutput::RowNumbers(name) => {
+            let schema = Schema::from_iter([(name.clone(), IDX_DTYPE)]);
+            (
+                Arc::new(schema),
+                Some((vec![name.clone()], num_input_columns)),
+            )
+        },
+        _ => (input.output_schema(ctx.phys_sm).clone(), None),
+    };
+    let has_input_columns = !matches!(output, SortOutput::RowNumbers(_));
     let kind = PhysNodeKind::Sort {
         input,
         by_column: keys,
         slice,
         sort_options,
-        projection: None,
+        projection,
+        output,
     };
     let mut stream = PhysStream::first(ctx.phys_sm.insert(PhysNode::new(output_schema, kind)));
 
-    if added_key_column {
+    if added_key_column && has_input_columns {
         let output_exprs = input_schema
             .iter_names_cloned()
             .map(|name| {

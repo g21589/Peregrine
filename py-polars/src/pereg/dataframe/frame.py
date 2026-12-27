@@ -29,7 +29,7 @@ from typing import (
 )
 
 import pereg._reexport as pl
-from pereg import _deferred, _deferred_series
+from pereg import _deferred, _deferred_blocks, _deferred_series
 from pereg import functions as F
 from pereg._dependencies import (
     _ALTAIR_AVAILABLE,
@@ -411,6 +411,14 @@ class DataFrame(PolarsObject):
                 self._df = PyDataFrame.empty_with_height(height)
 
         elif isinstance(data, Mapping):
+            if (
+                schema is None
+                and schema_overrides is None
+                and height is None
+                and (df := _deferred_series.frame_from_columns(data)) is not None
+            ):
+                self._replace_contents(df)
+                return
             self._df = dict_to_pydf(
                 data=data,
                 schema=schema,
@@ -571,6 +579,8 @@ class DataFrame(PolarsObject):
             source = io.BytesIO(source)
 
         if format == "binary":
+            if cls is DataFrame:
+                return _deferred_blocks.deserialize(source)
             deserializer = PyDataFrame.deserialize_binary
         elif format == "json":
             deserializer = PyDataFrame.deserialize_json
@@ -1728,6 +1738,10 @@ class DataFrame(PolarsObject):
             if isinstance(column, int)
             else self.get_column(column)
         )
+        if (deferred := s._deferred) is not None and -len(s) <= row < len(s):
+            value = deferred.slice(row, 1)
+            if value is not None:
+                return value._s.get_index_signed(0)
         return s._s.get_index_signed(row)
 
     @removed_parameters(
@@ -1794,7 +1808,9 @@ class DataFrame(PolarsObject):
         elif isinstance(compat_level, CompatLevel):
             compat_level_py = compat_level._version
 
-        record_batches = self._df.to_arrow(compat_level_py)
+        record_batches = _deferred_blocks.to_arrow(self, compat_level=compat_level_py)
+        if record_batches is None:
+            record_batches = self._df.to_arrow(compat_level_py)
         return pa.Table.from_batches(record_batches)
 
     @overload
@@ -2159,6 +2175,10 @@ class DataFrame(PolarsObject):
             )
             return np.ma.MaskedArray(data, mask=np.ma.nomask if mask is None else mask)
 
+        if allow_copy:
+            array = _deferred_blocks.to_numpy(self, order)
+            if array is not None:
+                return array
         return self._df.to_numpy(order, writable=writable, allow_copy=allow_copy)
 
     @overload
@@ -2704,6 +2724,11 @@ class DataFrame(PolarsObject):
                 use_pyarrow_extension_array=use_pyarrow_extension_array, **kwargs
             )
 
+        if not use_pyarrow_extension_array and not kwargs:
+            pandas_df = _deferred_blocks.to_pandas(self)
+            if pandas_df is not None:
+                return pandas_df
+
         return self._to_pandas_without_object_columns(
             self, use_pyarrow_extension_array=use_pyarrow_extension_array, **kwargs
         )
@@ -2932,7 +2957,11 @@ class DataFrame(PolarsObject):
         └─────┴─────┘
         """
         if format == "binary":
-            serializer = self._df.serialize_binary
+
+            def serializer(file: IOBase | str) -> None:
+                if _deferred_blocks.serialize(self, file) is None:
+                    self._df.serialize_binary(file)
+
         elif format == "json":
             serializer = self._df.serialize_json
         else:
@@ -2978,9 +3007,13 @@ class DataFrame(PolarsObject):
         '[{"foo":1,"bar":6},{"foo":2,"bar":7},{"foo":3,"bar":8}]'
         """
 
+        def write(file: IOBase | str) -> None:
+            if _deferred_blocks.write_json(self, file) is None:
+                self._df.write_json(file)
+
         def write_json_to_string() -> str:
             with BytesIO() as buf:
-                self._df.write_json(buf)
+                write(buf)
                 json_bytes = buf.getvalue()
             return json_bytes.decode("utf8")
 
@@ -2991,11 +3024,10 @@ class DataFrame(PolarsObject):
             file.write(json_str)
             return None
         elif isinstance(file, (str, Path)):
-            file = normalize_filepath(file)
-            self._df.write_json(file)
+            write(normalize_filepath(file))
             return None
         else:
-            self._df.write_json(file)
+            write(file)
             return None
 
     @overload
@@ -3424,7 +3456,8 @@ class DataFrame(PolarsObject):
         if name is None:
             name = ""
 
-        self._df.write_avro(file, compression, name)
+        if _deferred_blocks.write_avro(self, file, compression, name) is None:
+            self._df.write_avro(file, compression, name)
 
     def write_excel(
         self,
@@ -4236,7 +4269,11 @@ class DataFrame(PolarsObject):
         if compression is None:
             compression = "uncompressed"
 
-        self._df.write_ipc_stream(file, compression, compat_level_py)
+        written = _deferred_blocks.write_ipc_stream(
+            self, file, compression=compression, compat_level=compat_level_py
+        )
+        if written is None:
+            self._df.write_ipc_stream(file, compression, compat_level_py)
         return file if return_bytes else None  # type: ignore[return-value]
 
     @removed_parameters(
@@ -8074,6 +8111,11 @@ class DataFrame(PolarsObject):
 
         every = parse_as_duration_string(every)
 
+        if (
+            not group_by
+            and (df := _deferred_blocks.upsample(self, time_column, every)) is not None
+        ):
+            return df
         return self._from_pydf(
             self._df.upsample(group_by, time_column, every, maintain_order)
         )
@@ -8912,6 +8954,11 @@ class DataFrame(PolarsObject):
         """
         from pereg.lazyframe.opt_flags import QueryOptFlags
 
+        if (
+            not null_on_oob
+            and (rows := _deferred.gather_any(self, indices)) is not None
+        ):
+            return rows
         return (
             self._lazy()
             .gather(indices, null_on_oob=null_on_oob)
@@ -9180,6 +9227,9 @@ class DataFrame(PolarsObject):
         └─────┴─────┘
         """
         require_same_type(self, other)
+        if (df := _deferred_blocks.extend(self, other)) is not None:
+            self._replace_contents(df)
+            return self
         self._df.extend(other._df)
         return self
 
@@ -10630,6 +10680,9 @@ class DataFrame(PolarsObject):
             descending = [descending] * n
         if isinstance(nulls_last, bool):
             nulls_last = [nulls_last] * n
+        result = _deferred_blocks.is_sorted(self, by, descending, nulls_last)
+        if result is not None:
+            return result
         return self._df.is_sorted(by, descending, nulls_last)
 
     def is_duplicated(self) -> Series:
@@ -12678,6 +12731,9 @@ class DataFrame(PolarsObject):
 
         Shrinks to fit the exact capacity needed to hold the data.
         """
+        if self._deferred is not None:
+            # The contents have no spare capacity.
+            return self if in_place else self.clone()
         if in_place:
             self._df.shrink_to_fit()
             return self
@@ -12762,6 +12818,8 @@ class DataFrame(PolarsObject):
             2047317070637311557
         ]
         """
+        if (s := _deferred_blocks.hash_rows(self, seed)) is not None:
+            return s
         return wrap_s(self._df.hash_rows(seed))
 
     def interpolate(self) -> DataFrame:
@@ -12844,6 +12902,8 @@ class DataFrame(PolarsObject):
             {5,"five"}
         ]
         """
+        if (s := _deferred_blocks.to_struct(self, name)) is not None:
+            return s
         return wrap_s(self._df.to_struct(name, []))
 
     def unnest(
@@ -12994,7 +13054,9 @@ class DataFrame(PolarsObject):
         │ ham  ┆ 1.0  ┆ -1.0 ┆ 1.0  │
         └──────┴──────┴──────┴──────┘
         """
-        correlation_matrix = np.corrcoef(self.to_numpy(), rowvar=False, **kwargs)
+        correlation_matrix = None if kwargs else _deferred_blocks.corr(self)
+        if correlation_matrix is None:
+            correlation_matrix = np.corrcoef(self.to_numpy(), rowvar=False, **kwargs)
         if self.width == 1:
             correlation_matrix = np.array([correlation_matrix])
 

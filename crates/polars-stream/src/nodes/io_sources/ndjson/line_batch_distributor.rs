@@ -10,6 +10,7 @@ use polars_io::utils::stream_buf_reader::ReaderSource;
 use polars_utils::mem::prefetch::prefetch_l2;
 
 use super::line_batch_processor::LineBatch;
+use crate::morsel::InFlightLimit;
 use crate::utils::tokio_handle_ext;
 
 const LF: u8 = b'\n';
@@ -22,6 +23,7 @@ pub(super) struct LineBatchDistributor {
     pub(super) compression: Option<SupportedCompression>,
     pub(super) uncompressed_file_size_hint: Option<usize>,
     pub(super) use_async_prefetch: bool,
+    pub(super) num_pipelines: usize,
     pub(super) verbose: bool,
 }
 
@@ -54,7 +56,9 @@ impl LineBatchDistributor {
             self.verbose,
         )?;
 
-        while let Some(batch) = producer.next_batch()? {
+        let mut limit = InFlightLimit::new(InFlightLimit::default_size(self.num_pipelines));
+        while let Some(mut batch) = producer.next_batch()? {
+            batch.in_flight = limit.acquire().await;
             if line_batch_tx.send(batch).await.is_err() {
                 break;
             }
@@ -75,6 +79,7 @@ impl LineBatchDistributor {
             compression,
             uncompressed_file_size_hint,
             use_async_prefetch: _,
+            num_pipelines,
             verbose,
         } = self;
 
@@ -96,9 +101,14 @@ impl LineBatchDistributor {
                     verbose,
                 )?;
 
-                while let Some(batch) = producer.next_batch()? {
+                let mut limit = InFlightLimit::new(InFlightLimit::default_size(num_pipelines));
+                while let Some(mut batch) = producer.next_batch()? {
                     // Effectively, this is `blocking_send`.
-                    if ASYNC.block_on(line_batch_tx.send(batch)).is_err() {
+                    let send = async {
+                        batch.in_flight = limit.acquire().await;
+                        line_batch_tx.send(batch).await
+                    };
+                    if ASYNC.block_on(send).is_err() {
                         break;
                     }
                 }
@@ -304,6 +314,7 @@ fn process_chunk(
             let batch = LineBatch {
                 bytes: batch_chunk,
                 chunk_idx: *chunk_idx,
+                in_flight: None,
             };
             *chunk_idx += 1;
             Some(batch)

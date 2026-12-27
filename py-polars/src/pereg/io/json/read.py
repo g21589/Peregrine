@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-import contextlib
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pereg import _deferred_blocks
 from pereg._utils.various import normalize_filepath
-from pereg._utils.wrap import wrap_df
 from pereg.datatypes import N_INFER_DEFAULT
-
-with contextlib.suppress(ImportError):  # Module not available when building docs
-    from pereg._plr import PyDataFrame
 
 if TYPE_CHECKING:
     from io import IOBase
@@ -98,10 +94,6 @@ def read_json(
     elif isinstance(source, (str, Path)):
         source = normalize_filepath(source)
 
-    pydf = PyDataFrame.read_json(
-        source,
-        infer_schema_length=infer_schema_length,
-        schema=schema,
-        schema_overrides=schema_overrides,
+    return _deferred_blocks.read_json(
+        source, infer_schema_length, schema, schema_overrides
     )
-    return wrap_df(pydf)

@@ -328,7 +328,7 @@ pub fn function_expr_to_udf(
             map_as_slice!(polars_ops::prelude::top_k, descending)
         },
         #[cfg(feature = "top_k")]
-        F::TopKBy { descending } => {
+        F::TopKBy { descending, .. } => {
             map_as_slice!(polars_ops::prelude::top_k_by, descending.clone())
         },
         F::Shift => map_as_slice!(shift_and_fill::shift),

@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Coroutine, Iterable, Mapping, Sequence
 from contextlib import suppress
 from inspect import Parameter, signature
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from pereg._utils.various import parse_version, qualified_type_name
@@ -56,6 +57,33 @@ _INVALID_QUERY_TYPES: Final[set[str]] = {
 # the Databricks SQLAlchemy dialect's driver ("databricks-sql-python" before
 # databricks-sqlalchemy 2.x)
 _DATABRICKS_ALCHEMY_DRIVERS: Final = frozenset({"databricks", "databricks-sql-python"})
+
+
+# How many rows of a result to fetch at a time, if all of them go into one DataFrame.
+_FETCH_ROWS: Final = 10_000
+
+
+class _FetchedRows(Sequence[Any]):
+    """
+    The rows of a result, of which only the first ones are in memory.
+
+    A DataFrame is made from them by going through the rows once. This fetches the
+    others then, so that all rows are not held as Python objects.
+    """
+
+    def __init__(self, first: Sequence[Any], more: Iterator[Iterable[Any]]) -> None:
+        self._first = first
+        self._more = more
+
+    def __len__(self) -> int:
+        """Return a lower bound."""
+        return len(self._first)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._first[index]
+
+    def __iter__(self) -> Iterator[Any]:
+        return chain(self._first, chain.from_iterable(self._more))
 
 
 def _has_text(dtype: Any) -> bool:
@@ -378,11 +406,17 @@ class ConnectionExecutor:
                 break
             yield arrow
 
-    @staticmethod
     def _fetchall_rows(
-        result: Cursor, *, is_alchemy: bool
+        self, result: Cursor, *, is_alchemy: bool
     ) -> Iterable[Sequence[Any] | Mapping[str, Any]]:
-        """Fetch row data in a single call, returning the complete result set."""
+        """Return the complete result set, fetched in a single call or as it is read."""
+        if hasattr(result, "fetchmany") and self._trino_row_type() is None:
+            batches = self._fetchmany_rows(
+                result, batch_size=_FETCH_ROWS, is_alchemy=is_alchemy
+            )
+            if (first := next(iter(batches), None)) is None:
+                return []
+            return _FetchedRows(first, batches)  # type: ignore[arg-type]
         rows = result.fetchall()
         return (
             rows

@@ -8,6 +8,13 @@ const DEFAULT_MIN_ROWS_PER_PARTITION: u64 = 4096;
 const MIN_STORED_FRAME_BYTES: u64 = 256 * 1024;
 /// The most partitions chosen without forcing, unless that is fewer than two per pipeline.
 const MAX_PARTITIONS: u64 = 1024;
+/// The size of the frames loaded together to add their rows to the results, or to store them per
+/// partition if there are few partitions.
+const MAX_BUILD_BATCH_BYTES: u64 = 16 << 20;
+/// With more partitions, a batch is so large that each of them gets a frame of about this size.
+const STORED_FRAME_BYTES: u64 = 512 * 1024;
+/// The memory per pipeline for the results of the partitions being built and sent.
+const PARTITION_MEMORY_PER_PIPELINE: u64 = 16 << 20;
 /// The estimated state of one group in one reduction, in bytes, used when there are no cold
 /// rows to estimate the size of a group from.
 const REDUCTION_STATE_BYTES: u64 = 16;
@@ -124,10 +131,19 @@ impl GroupByTuning {
         }
     }
 
-    /// The size of the cold frames loaded together: an eighth of the memory budget.
-    pub fn batch_bytes(&self) -> usize {
+    /// The size of the cold frames loaded together: at most an eighth of the memory budget. The
+    /// smaller the batches, the earlier their frames are freed, but they have to make large enough
+    /// frames of `num_stored` partitions if these are stored.
+    pub fn batch_bytes(&self, num_stored: Option<usize>) -> usize {
+        let stored_bytes = STORED_FRAME_BYTES * num_stored.unwrap_or(0) as u64;
+        let bytes = stored_bytes.max(MAX_BUILD_BATCH_BYTES).min(budget() / 8);
         self.batch_bytes
-            .unwrap_or_else(|| usize::try_from(budget() / 8).unwrap_or(usize::MAX))
+            .unwrap_or_else(|| usize::try_from(bytes).unwrap_or(usize::MAX))
+    }
+
+    /// The largest batch that [`Self::batch_bytes`] allows.
+    fn max_batch_bytes(&self) -> u64 {
+        self.batch_bytes.map_or(budget() / 8, |bytes| bytes as u64)
     }
 
     /// The largest memory grant, in bytes.
@@ -143,8 +159,8 @@ impl GroupByTuning {
     }
 
     /// The number of partitions: enough for every pipeline to have work, and enough that the
-    /// results of any `2 * num_pipelines` partitions fit in `memory_limit`, or in what the
-    /// pre-aggregates leave of the memory budget if that is less. Above `num_pipelines` it is a
+    /// results of any `2 * num_pipelines` partitions fit in `memory_limit`, in what the
+    /// pre-aggregates leave of the memory budget, and in [`PARTITION_MEMORY_PER_PIPELINE`]. Above `num_pipelines` it is a
     /// multiple of `num_pipelines`.
     pub fn num_partitions(
         &self,
@@ -166,13 +182,14 @@ impl GroupByTuning {
         let partition_memory = budget()
             .saturating_sub(stats.pre_agg_bytes())
             .max(budget() / MIN_PARTITION_MEMORY_DIVISOR)
-            .min(memory_limit);
+            .min(memory_limit)
+            .min(PARTITION_MEMORY_PER_PIPELINE * t);
         let n_memory = result_bytes.div_ceil(partition_memory.max(1));
         if n_memory <= t {
             return n_rows.max(n_memory) as usize;
         }
 
-        let max_partitions = MAX_PARTITIONS.min(self.batch_bytes() as u64 / MIN_STORED_FRAME_BYTES);
+        let max_partitions = MAX_PARTITIONS.min(self.max_batch_bytes() / MIN_STORED_FRAME_BYTES);
         let n_cap = (max_partitions / t * t).max(2 * t);
         let n = n_memory.div_ceil(t).saturating_mul(t).min(n_cap);
         usize::try_from(n).unwrap()

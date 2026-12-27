@@ -44,7 +44,7 @@ use polars_core::frame::chunk_df_for_writing;
 use polars_core::prelude::*;
 
 use crate::prelude::*;
-use crate::shared::{ArrowReader, finish_reader};
+use crate::shared::{ArrowReader, finish_reader, read_frames};
 
 /// Read Arrows Stream IPC format into a DataFrame
 ///
@@ -114,6 +114,25 @@ impl<R: Read> IpcStreamReader<R> {
     pub fn with_projection(mut self, projection: Option<Vec<usize>>) -> Self {
         self.projection = projection;
         self
+    }
+
+    /// Calls `push` with one record batch after another. Returns the schema of the file.
+    pub fn read_batches(mut self, push: impl FnMut(DataFrame)) -> PolarsResult<Schema>
+    where
+        R: Seek,
+    {
+        let metadata = self.metadata()?;
+        let schema = &metadata.schema;
+        if let Some(columns) = &self.columns {
+            self.projection = Some(columns_to_projection(columns, schema)?);
+        }
+        let schema = match &self.projection {
+            Some(projection) => apply_projection(schema, projection),
+            None => schema.clone(),
+        };
+        let reader = read::StreamReader::new(&mut self.reader, metadata, self.projection);
+        read_frames(reader, self.n_rows, None, self.row_index, push)?;
+        Ok(Schema::from_arrow_schema(&schema))
     }
 
     fn metadata(&mut self) -> PolarsResult<StreamMetadata> {
@@ -265,6 +284,23 @@ where
     }
 
     fn finish(&mut self, df: &mut DataFrame) -> PolarsResult<()> {
+        let schema = df.schema().clone();
+        let df = chunk_df_for_writing(df, IPC_STREAM_BATCH_ROWS)?.into_owned();
+        self.finish_blocks(&schema, std::iter::once(Ok(df)))
+    }
+}
+
+/// The rows of a record batch, see [`chunk_df_for_writing`].
+pub const IPC_STREAM_BATCH_ROWS: usize = 512 * 512;
+
+impl<W: Write> IpcStreamWriter<W> {
+    /// Writes a DataFrame that arrives in blocks of rows. Each of their chunks becomes a record
+    /// batch.
+    pub fn finish_blocks(
+        &mut self,
+        schema: &Schema,
+        blocks: impl Iterator<Item = PolarsResult<DataFrame>>,
+    ) -> PolarsResult<()> {
         let mut ipc_stream_writer = write::StreamWriter::new(
             &mut self.writer,
             WriteOptions {
@@ -276,12 +312,11 @@ where
             ipc_stream_writer.set_custom_schema_metadata(Arc::clone(custom_metadata));
         }
 
-        ipc_stream_writer.start(&df.schema().to_arrow(self.compat_level), None)?;
-        let df = chunk_df_for_writing(df, 512 * 512)?;
-        let iter = df.try_iter_chunks(self.compat_level, true);
-
-        for batch in iter {
-            ipc_stream_writer.write(&batch?, None)?
+        ipc_stream_writer.start(&schema.to_arrow(self.compat_level), None)?;
+        for df in blocks {
+            for batch in df?.try_iter_chunks(self.compat_level, true) {
+                ipc_stream_writer.write(&batch?, None)?
+            }
         }
         ipc_stream_writer.finish()?;
         Ok(())

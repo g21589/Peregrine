@@ -39,6 +39,9 @@ const MAX_SLICE_REDUCTION_GROUPS: usize = 64;
 /// fit in memory.
 const MIN_ROWS_STORED_WHOLE: usize = 4096;
 
+/// Once a pipeline has stored this many bytes of cold rows, it compresses further ones.
+const MIN_COMPRESSED_COLD_BYTES: u64 = 4 << 20;
+
 /// The hot tables only grow if the frequently missed keys were missed at least this
 /// many times each.
 const HOT_TABLE_GROW_MIN_REPEAT: f64 = 4.0;
@@ -349,9 +352,19 @@ impl LocalSink {
             frame
         };
 
-        let frame = SpillFrameWithKeys::new(frame, spill_ctx).await;
-        self.cold_bytes += frame.estimated_size() as u64;
+        let frame = self.new_cold_frame(frame);
+        spill_ctx.register(&frame).await;
         self.cold_frames.push((input_idx, frame));
+    }
+
+    /// Counts these cold rows, and compresses them if there are many.
+    fn new_cold_frame(&mut self, frame: FrameWithKeys) -> SpillFrameWithKeys {
+        self.cold_bytes += frame.estimated_size() as u64;
+        if self.cold_bytes < MIN_COMPRESSED_COLD_BYTES {
+            SpillFrameWithKeys::new_unregistered(frame)
+        } else {
+            SpillFrameWithKeys::new_compressed(frame)
+        }
     }
 
     /// The fewest rows a morsel needs to be stored as it is. Once the cold rows of all pipelines

@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from functools import partial
 from typing import IO, TYPE_CHECKING, Any, ClassVar, Literal, overload
 
+from pereg import _deferred
 from pereg._dependencies import import_optional
 from pereg._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
 from pereg._utils.unstable import issue_unstable_warning
@@ -72,6 +73,19 @@ class Engine(ABC):
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}()"
+
+    def _collect_query(
+        self,
+        lf: LazyFrame,  # noqa: ARG002
+        *,
+        optimizations: QueryOptFlags,  # noqa: ARG002
+    ) -> DataFrame | None:
+        """
+        Collect `lf`, keeping the result compressed if it is large.
+
+        Returns `None` if the engine has only the usual way.
+        """
+        return None
 
     @overload
     def collect(
@@ -408,6 +422,17 @@ class _LocalEngine(Engine):
         if post_opt_callback is not None:
             callback = post_opt_callback
         return wrap_df(ldf.collect(self.name, callback))
+
+    def _collect_query(
+        self, lf: LazyFrame, *, optimizations: QueryOptFlags
+    ) -> DataFrame | None:
+        if type(self)._post_opt_callback is not _LocalEngine._post_opt_callback:
+            return None
+        optimizations = self._with_monitoring(optimizations)
+        if optimizations._pyoptflags.query_monitoring:
+            return None
+        ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
+        return _deferred.collect_query(ldf, self.name)
 
     def collect_async(
         self,

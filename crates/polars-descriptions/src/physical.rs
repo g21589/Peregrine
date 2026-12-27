@@ -30,6 +30,10 @@ pub enum PhysicalPropsDescription {
     Filter {
         predicate: String,
     },
+    Sample {
+        size: String,
+        with_replacement: bool,
+    },
     GatherEvery {
         n: usize,
         offset: usize,
@@ -77,6 +81,9 @@ pub enum PhysicalPropsDescription {
     },
     InMemorySink,
     Reverse,
+    IntoOneRow {
+        function: String,
+    },
     InMemorySource {
         n_rows: usize,
         schema_names: Vec<String>,
@@ -241,11 +248,25 @@ pub enum PhysicalPropsDescription {
         maintain_order: bool,
         limit: Option<u64>,
     },
+    Rank {
+        method: String,
+        descending: bool,
+    },
+    Quantile {
+        quantiles: Vec<f64>,
+    },
+    Range {
+        function: String,
+    },
     SortedUnique {
         keys: Vec<String>,
     },
     IsFirstDistinct {
         keys: Vec<String>,
+    },
+    PartitionedDistinct {
+        keys: Vec<String>,
+        output: String,
     },
     Slice {
         offset: usize,
@@ -315,6 +336,10 @@ pub enum PhysicalPropsDescription {
         name: String,
         offset: i64,
         length: u64,
+    },
+    FunctionBy {
+        name: String,
+        needed_rows: String,
     },
     IsSorted {
         descending: Option<bool>,

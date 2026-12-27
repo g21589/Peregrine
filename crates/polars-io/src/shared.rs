@@ -44,18 +44,16 @@ pub trait ArrowReader {
 }
 
 #[cfg(any(feature = "ipc", feature = "avro", feature = "ipc_streaming",))]
-pub(crate) fn finish_reader<R: ArrowReader>(
+/// Calls `push` with one DataFrame after another.
+pub(crate) fn read_frames<R: ArrowReader>(
     mut reader: R,
-    rechunk: bool,
     n_rows: Option<usize>,
     predicate: Option<Arc<dyn PhysicalIoExpr>>,
-    arrow_schema: &ArrowSchema,
     row_index: Option<RowIndex>,
-) -> PolarsResult<DataFrame> {
-    use polars_core::utils::accumulate_dataframes_vertical_unchecked;
-
+    mut push: impl FnMut(DataFrame),
+) -> PolarsResult<()> {
     let mut num_rows = 0;
-    let mut parsed_dfs = Vec::with_capacity(1024);
+    let mut num_pushed = 0;
 
     while let Some(batch) = reader.next_record_batch()? {
         let current_num_rows = num_rows as IdxSize;
@@ -74,22 +72,37 @@ pub(crate) fn finish_reader<R: ArrowReader>(
 
         if let Some(n) = n_rows {
             if num_rows >= n {
-                let len = n - parsed_dfs
-                    .iter()
-                    .map(|df: &DataFrame| df.height())
-                    .sum::<usize>();
+                let len = n - num_pushed;
                 if polars_core::config::verbose() {
                     eprintln!(
                         "sliced off {} rows of the 'DataFrame'. These lines were read because they were in a single chunk.",
                         df.height().saturating_sub(n)
                     )
                 }
-                parsed_dfs.push(df.slice(Slice::head(len)));
+                push(df.slice(Slice::head(len)));
                 break;
             }
         }
-        parsed_dfs.push(df);
+        num_pushed += df.height();
+        push(df);
     }
+    Ok(())
+}
+
+pub(crate) fn finish_reader<R: ArrowReader>(
+    reader: R,
+    rechunk: bool,
+    n_rows: Option<usize>,
+    predicate: Option<Arc<dyn PhysicalIoExpr>>,
+    arrow_schema: &ArrowSchema,
+    row_index: Option<RowIndex>,
+) -> PolarsResult<DataFrame> {
+    use polars_core::utils::accumulate_dataframes_vertical_unchecked;
+
+    let mut parsed_dfs = Vec::with_capacity(1024);
+    read_frames(reader, n_rows, predicate, row_index, |df| {
+        parsed_dfs.push(df)
+    })?;
 
     let mut df = {
         if parsed_dfs.is_empty() {

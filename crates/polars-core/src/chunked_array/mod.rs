@@ -42,7 +42,7 @@ pub(crate) mod logical;
 #[cfg(feature = "object")]
 pub mod object;
 #[cfg(feature = "random")]
-mod random;
+pub mod random;
 #[cfg(feature = "dtype-struct")]
 mod struct_;
 #[cfg(any(

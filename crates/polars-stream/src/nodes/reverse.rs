@@ -1,36 +1,31 @@
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use polars_async::executor::TaskMetricAggregator;
-use polars_async::primitives::wait_group::WaitGroup;
-use polars_ooc::{LeastRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
+use parking_lot::Mutex;
+use polars_ooc::CompressedFrame;
 
 use super::compute_node_prelude::*;
-use crate::morsel::SourceToken;
+use super::in_memory_source::spawn_in_memory_senders;
+use crate::morsel::InFlightLimit;
 
 enum ReverseState {
-    Buffering(Buffer),
-    Emitting { buffer: Buffer, seq: MorselSeq },
+    Buffering(Mutex<Vec<(MorselSeq, CompressedFrame)>>),
+    /// Every frame is taken once, the last one first.
+    Emitting {
+        frames: Vec<Mutex<Option<CompressedFrame>>>,
+        num_sent: AtomicU64,
+    },
     Done,
 }
 
-#[derive(Default)]
-struct Buffer {
-    frames: VecDeque<SpillFrame>,
-    total_len: usize,
-}
-
+/// Keeps all rows compressed, and then sends them from the last to the first.
 pub struct ReverseNode {
     state: ReverseState,
-    /// Frames are emitted back-to-front, so it's best to spill the ones we received first
-    spill_ctx: LeastRecentSpillContext,
 }
 
 impl ReverseNode {
-    pub fn new(task_metrics: Option<Arc<TaskMetricAggregator>>) -> ReverseNode {
-        ReverseNode {
-            state: ReverseState::Buffering(Buffer::default()),
-            spill_ctx: LeastRecentSpillContext::new("reverse".into(), task_metrics),
+    pub fn new() -> Self {
+        Self {
+            state: ReverseState::Buffering(Mutex::default()),
         }
     }
 }
@@ -60,23 +55,27 @@ impl ComputeNode for ReverseNode {
         }
 
         if recv[0] == PortState::Done
-            && let ReverseState::Buffering(buffer) = &mut self.state
+            && let ReverseState::Buffering(frames) = &mut self.state
         {
             // Stop buffering and become a source.
-            // If it is empty it is handled further down.
+            let mut frames = std::mem::take(frames.get_mut());
+            // Keeps the order of morsels with the same sequence number: they come from one
+            // pipeline.
+            frames.sort_by_key(|(seq, _)| *seq);
+            let frames = frames.into_iter().map(|(_, df)| Mutex::new(Some(df)));
             self.state = ReverseState::Emitting {
-                buffer: core::mem::take(buffer),
-                seq: MorselSeq::default(),
+                frames: frames.collect(),
+                num_sent: AtomicU64::new(0),
             };
         }
 
-        if let ReverseState::Emitting { buffer, .. } = &mut self.state
-            && buffer.total_len == 0
+        if let ReverseState::Emitting { frames, num_sent } = &self.state
+            && num_sent.load(Ordering::Relaxed) >= frames.len() as u64
         {
             self.state = ReverseState::Done
         }
 
-        match &mut self.state {
+        match &self.state {
             ReverseState::Buffering(_) => {
                 recv[0] = PortState::Ready;
                 send[0] = PortState::Blocked;
@@ -105,46 +104,43 @@ impl ComputeNode for ReverseNode {
         join_handles: &mut Vec<JoinHandle<PolarsResult<()>>>,
     ) {
         assert!(recv_ports.len() == 1 && send_ports.len() == 1);
-        match &mut self.state {
-            ReverseState::Buffering(buffer) => {
-                let mut recv = recv_ports[0].take().unwrap().serial();
+        match &self.state {
+            ReverseState::Buffering(frames) => {
                 assert!(send_ports[0].is_none());
-                let spill_ctx = self.spill_ctx.clone();
-                join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-                    while let Ok(morsel) = recv.recv().await {
-                        buffer.total_len += morsel.height();
-                        let sf = morsel.into_sf();
-                        spill_ctx.register(&sf).await;
-                        buffer.frames.push_back(sf);
-                    }
-                    Ok(())
-                }));
+                for mut recv in recv_ports[0].take().unwrap().parallel() {
+                    join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                        while let Ok(morsel) = recv.recv().await {
+                            let seq = morsel.seq();
+                            let df = morsel.into_df().await;
+                            if df.height() > 0 {
+                                let df = CompressedFrame::new(&df);
+                                frames.lock().push((seq, df));
+                            }
+                        }
+                        Ok(())
+                    }));
+                }
             },
 
-            ReverseState::Emitting { buffer, seq } => {
+            ReverseState::Emitting { frames, num_sent } => {
                 assert!(recv_ports[0].is_none());
-                let mut sender = send_ports[0].take().unwrap().serial();
-
-                join_handles.push(scope.spawn_task(TaskPriority::Low, async move {
-                    let source_token = SourceToken::new();
-                    let wait_group = WaitGroup::default();
-                    while let Some(sf) = buffer.frames.pop_back() {
-                        buffer.total_len -= sf.height();
-                        let df = sf.into_df().await.reverse();
-                        let mut morsel = Morsel::new_unregistered(df, *seq, source_token.clone());
-                        *seq = seq.successor();
-                        morsel.set_consume_token(wait_group.token());
-
-                        if sender.send(morsel).await.is_err() {
-                            break;
-                        }
-                        wait_group.wait().await;
-                        if source_token.stop_requested() {
-                            break;
-                        }
-                    }
-                    Ok(())
-                }));
+                let senders = send_ports[0].take().unwrap().parallel();
+                let limit = InFlightLimit::default_size(senders.len());
+                spawn_in_memory_senders(
+                    scope,
+                    senders,
+                    num_sent,
+                    MorselSeq::default(),
+                    limit,
+                    move |i| async move {
+                        let Some(i) = frames.len().checked_sub(i as usize + 1) else {
+                            return Ok(None);
+                        };
+                        let df = frames[i].lock().take().expect("sent once");
+                        Ok(Some(df.decompress().reverse()))
+                    },
+                    join_handles,
+                );
             },
 
             ReverseState::Done => unreachable!(),

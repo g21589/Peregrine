@@ -27,6 +27,7 @@ use slotmap::DenseSlotMap;
 
 use super::{ExprCache, PhysNode, PhysNodeKey, PhysNodeKind, PhysStream, StreamingLowerIRContext};
 use crate::nodes::group_by_choice::{PARTITIONED, STREAMING};
+use crate::nodes::partitioned_distinct::DistinctOutput;
 use crate::nodes::partitioned_group_by::set_sorted_flags;
 use crate::nodes::rows_per_group::RowsPerGroup;
 use crate::physical_plan::lower_expr::{
@@ -212,14 +213,9 @@ fn can_aggregate_partitions(
     input_schema: &Schema,
     keys: &[ExprIR],
     aggs: &[ExprIR],
-    options: &GroupbyOptionsIR,
     expr_arena: &Arena<AExpr>,
     expr_cache: &mut ExprCache,
 ) -> bool {
-    #[cfg(feature = "dynamic_group_by")]
-    if options.dynamic.is_some() || options.rolling.is_some() {
-        return false;
-    }
     let exprs = || keys.iter().chain(aggs);
     !(keys.is_empty()
         || input_schema
@@ -249,7 +245,7 @@ fn try_build_group_by_choice(
 ) -> PolarsResult<Option<PhysStream>> {
     let max_rows = options.in_memory.as_ref().and_then(|m| m.max_rows);
     let input_schema = input.output_schema(phys_sm).clone();
-    if !can_aggregate_partitions(&input_schema, keys, aggs, options, expr_arena, expr_cache) {
+    if !can_aggregate_partitions(&input_schema, keys, aggs, expr_arena, expr_cache) {
         return Ok(None);
     }
 
@@ -303,6 +299,11 @@ fn try_build_group_by_choice(
         );
     }
 
+    // Counting rows gives the same results either way.
+    if (aggs.iter()).all(|agg| matches!(expr_arena.get(agg.node()), AExpr::Len)) {
+        num_states = 0;
+    }
+
     let schema = input.output_schema(phys_sm).clone();
     let choice = phys_sm.insert(PhysNode::new_multi_output(
         [schema.clone(), schema].into_iter().collect(),
@@ -339,6 +340,7 @@ fn try_build_group_by_choice(
         output_schema,
         maintain_order,
         options,
+        key_ranges,
         expr_arena,
         phys_sm,
         expr_cache,
@@ -366,6 +368,7 @@ fn try_build_partitioned_group_by(
     output_schema: &Arc<Schema>,
     maintain_order: bool,
     options: &GroupbyOptionsIR,
+    key_ranges: &[KeyRange],
     expr_arena: &mut Arena<AExpr>,
     phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>,
     expr_cache: &mut ExprCache,
@@ -373,7 +376,7 @@ fn try_build_partitioned_group_by(
     format_str: Option<String>,
 ) -> PolarsResult<Option<PhysStream>> {
     let input_schema = input.output_schema(phys_sm);
-    if !can_aggregate_partitions(input_schema, keys, aggs, options, expr_arena, expr_cache) {
+    if !can_aggregate_partitions(input_schema, keys, aggs, expr_arena, expr_cache) {
         return Ok(None);
     }
 
@@ -395,11 +398,52 @@ fn try_build_partitioned_group_by(
     for agg in aggs {
         columns.extend(aexpr_to_leaf_names_iter(agg.node(), expr_arena).cloned());
     }
+    let has_windows = options.is_dynamic() || options.is_rolling();
+    #[cfg(feature = "dynamic_group_by")]
+    {
+        columns.extend((options.dynamic.as_ref()).map(|o| o.index_column.clone()));
+        columns.extend((options.rolling.as_ref()).map(|o| o.index_column.clone()));
+    }
+
+    if !has_windows && (aggs.iter()).all(|agg| matches!(expr_arena.get(agg.node()), AExpr::Len)) {
+        let mut selectors: Vec<_> = (columns.into_iter())
+            .map(|name| ExprIR::from_column_name(name, expr_arena))
+            .collect();
+        selectors.append(&mut key_exprs);
+        let input = build_select_stream(input, &selectors, expr_arena, phys_sm, expr_cache, ctx)?;
+        let mut schema = input.output_schema(phys_sm).as_ref().clone();
+        let columns: Vec<_> = schema.iter_names_cloned().collect();
+        let count = (!aggs.is_empty()).then(unique_column_name);
+        if let Some(count) = &count {
+            schema.insert(count.clone(), IDX_DTYPE);
+        }
+        let kind = PhysNodeKind::PartitionedDistinct {
+            input,
+            keys: columns,
+            output: DistinctOutput::Keys {
+                count: count.clone(),
+                maintain_order,
+            },
+        };
+        let stream = PhysStream::first(phys_sm.insert(PhysNode::new(Arc::new(schema), kind)));
+        let outputs = key_names.into_iter().chain(
+            aggs.iter()
+                .map(|agg| (count.clone().unwrap(), agg.output_name().clone())),
+        );
+        let outputs: Vec<_> = outputs
+            .map(|(name, output_name)| {
+                let column = expr_arena.add(AExpr::Column(name));
+                ExprIR::new(column, OutputName::Alias(output_name))
+            })
+            .collect();
+        let stream = build_select_stream(stream, &outputs, expr_arena, phys_sm, expr_cache, ctx)?;
+        return Ok(Some(stream));
+    }
 
     let mut aggs = aggs.to_vec();
     let mut node_schema = output_schema.clone();
     let row_idx_name = unique_column_name();
-    if maintain_order {
+    if maintain_order && !has_windows {
         // Groups are returned in the order of their first rows.
         input = build_row_idx_stream(input, row_idx_name.clone(), None, phys_sm);
         columns.insert(row_idx_name.clone());
@@ -416,21 +460,41 @@ fn try_build_partitioned_group_by(
     selectors.append(&mut key_exprs);
     let input = build_select_stream(input, &selectors, expr_arena, phys_sm, expr_cache, ctx)?;
 
-    let rows_per_group = rows_per_group(&aggs, expr_arena);
+    let rows_per_group = (!has_windows)
+        .then(|| rows_per_group(&aggs, expr_arena))
+        .flatten();
     let mut stream = PhysStream::first(phys_sm.insert(PhysNode::new(
         node_schema,
         PhysNodeKind::PartitionedGroupBy {
             input,
             keys: key_names,
             aggs,
-            in_memory: options.in_memory.clone(),
+            options: Arc::new(options.clone()),
             rows_per_group,
+            key_ranges: key_ranges.to_vec(),
             format_str,
         },
     )));
-    if maintain_order {
+    if has_windows || maintain_order {
+        let mut sort_options = SortMultipleOptions::new();
+        if has_windows {
+            // The in-memory engine returns groups with windows in the order of their encoded keys,
+            // and the windows of a group in their order.
+            let mut encoded_keys = Vec::with_capacity(keys.len());
+            let mut dtypes = Vec::with_capacity(keys.len());
+            for key in keys {
+                let name = key.output_name();
+                dtypes.push(output_schema.try_get(name)?.clone());
+                encoded_keys.push(ExprIR::from_column_name(name.clone(), expr_arena));
+            }
+            let variant = RowEncodingVariant::Unordered;
+            let encoded =
+                AExprBuilder::row_encode(encoded_keys, dtypes, variant, false, expr_arena)
+                    .expr_ir(row_idx_name.clone());
+            stream = build_hstack_stream(stream, &[encoded], expr_arena, phys_sm, expr_cache, ctx)?;
+            sort_options = sort_options.with_maintain_order(true);
+        }
         let row_idx = ExprIR::from_column_name(row_idx_name, expr_arena);
-        let sort_options = SortMultipleOptions::new();
         stream = build_sort_stream(
             stream,
             vec![row_idx],
@@ -2142,6 +2206,7 @@ pub fn build_group_by_stream_with_key_ranges(
             &output_schema,
             maintain_order,
             &options,
+            key_ranges,
             expr_arena,
             phys_sm,
             expr_cache,

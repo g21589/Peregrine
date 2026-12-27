@@ -9,6 +9,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import pereg._reexport as pl
+from pereg import _deferred_series
 from pereg import functions as F
 from pereg._dependencies import _check_for_pyarrow
 from pereg._dependencies import pandas as pd
@@ -105,6 +106,12 @@ def from_dict(
     │ 2   ┆ 4   │
     └─────┴─────┘
     """
+    if (
+        schema is None
+        and schema_overrides is None
+        and (df := _deferred_series.frame_from_columns(data)) is not None
+    ):
+        return df
     return wrap_df(
         dict_to_pydf(
             data,

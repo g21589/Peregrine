@@ -1065,11 +1065,18 @@ class _map_batches_wrapper:
         self.function = function
         self.returns_scalar = returns_scalar
 
+    def with_function(
+        self, function: Callable[[Sequence[Series]], Series | Any]
+    ) -> _map_batches_wrapper:
+        return _map_batches_wrapper(function, returns_scalar=self.returns_scalar)
+
     def __call__(
         self, sl: list[plr.PySeries], *args: Any, **kwargs: Any
     ) -> plr.PySeries:
+        return self.evaluate([wrap_s(s) for s in sl], *args, **kwargs)._s
+
+    def evaluate(self, slp: list[Series], *args: Any, **kwargs: Any) -> Series:
         return_dtype = kwargs["return_dtype"]
-        slp = [wrap_s(s) for s in sl]
 
         # ufunc and numba don't expect return_dtype
         try:
@@ -1085,9 +1092,9 @@ class _map_batches_wrapper:
             rv = pl.Series(rv, dtype=return_dtype)
 
         if isinstance(rv, pl.Series):
-            return rv._s
+            return rv
         elif self.returns_scalar:
-            return pl.Series([rv], dtype=return_dtype)._s
+            return pl.Series([rv], dtype=return_dtype)
         else:
             msg = f"`map` with `returns_scalar=False` must return a Series; found {qualified_type_name(rv)!r}.\n\nIf `returns_scalar` is set to `True`, a returned value can be a scalar value."
             raise TypeError(msg)
@@ -1329,14 +1336,18 @@ def _row_encode(
     return wrap_expr(result)
 
 
-def _wrap_acc_lambda(
-    function: Callable[[Series, Series], Series],
-) -> Callable[[tuple[plr.PySeries, plr.PySeries]], plr.PySeries]:
-    def wrapper(t: tuple[plr.PySeries, plr.PySeries]) -> plr.PySeries:
-        a, b = t
-        return function(wrap_s(a), wrap_s(b))._s
+class _fold_wrapper:
+    def __init__(self, function: Callable[[Series, Series], Series]) -> None:
+        self.function = function
 
-    return wrapper
+    def with_function(
+        self, function: Callable[[Series, Series], Series]
+    ) -> _fold_wrapper:
+        return _fold_wrapper(function)
+
+    def __call__(self, t: tuple[plr.PySeries, plr.PySeries]) -> plr.PySeries:
+        a, b = t
+        return self.function(wrap_s(a), wrap_s(b))._s
 
 
 @unstable()
@@ -1540,7 +1551,7 @@ def fold(
     return wrap_expr(
         plr.fold(
             pyacc,
-            _wrap_acc_lambda(function),
+            _fold_wrapper(function),
             pyexprs,
             returns_scalar=returns_scalar,
             return_dtype=rt,
@@ -1623,7 +1634,7 @@ def reduce(
     pyexprs = parse_into_list_of_expressions(exprs)
     return wrap_expr(
         plr.reduce(
-            _wrap_acc_lambda(function),
+            _fold_wrapper(function),
             pyexprs,
             returns_scalar=returns_scalar,
             return_dtype=rt,
@@ -1705,7 +1716,7 @@ def cum_fold(
     return wrap_expr(
         plr.cum_fold(
             pyacc,
-            _wrap_acc_lambda(function),
+            _fold_wrapper(function),
             pyexprs,
             returns_scalar=returns_scalar,
             return_dtype=rt,
@@ -1773,7 +1784,7 @@ def cum_reduce(
     pyexprs = parse_into_list_of_expressions(exprs)
     return wrap_expr(
         plr.cum_reduce(
-            _wrap_acc_lambda(function),
+            _fold_wrapper(function),
             pyexprs,
             returns_scalar=returns_scalar,
             return_dtype=rt,

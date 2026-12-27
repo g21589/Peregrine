@@ -1,13 +1,19 @@
 use std::cmp::Reverse;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
+use polars_async::executor::when_idle;
 use polars_async::primitives::linearizer::{Inserter, Linearizer};
 use polars_async::primitives::wait_group::WaitToken;
 use polars_core::frame::DataFrame;
+use polars_core::runtime::ASYNC;
 use polars_ooc::{PinnedFrameMut, PinnedRef, SpillFrame};
 use polars_utils::priority::Priority;
 use polars_utils::relaxed_cell::RelaxedCell;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::utils::tokio_handle_ext::AbortOnDropHandle;
 
 pub fn get_ideal_morsel_size() -> usize {
     polars_config::config().ideal_morsel_size() as usize
@@ -97,6 +103,106 @@ impl SourceToken {
     }
 }
 
+/// Limits how many morsels of one origin are on their way through the pipes, whatever queues there
+/// are. Each of these morsels takes memory, and most only wait for the slowest node.
+///
+/// A node could wait for a morsel that has to wait for others. So once nothing else happens, one
+/// more is let through.
+pub struct InFlightLimit {
+    /// Only for this sender.
+    own_permits: Arc<Semaphore>,
+    /// For all senders.
+    shared_permits: Arc<Semaphore>,
+}
+
+/// Held by a morsel until it is consumed. Morsels that are slices of the same rows share one.
+pub type InFlightPermit = Arc<OwnedSemaphorePermit>;
+
+impl InFlightLimit {
+    /// The number of morsels that is enough for `num_pipelines` tasks that process them at the same
+    /// time. Some more than the tasks: others go on while one takes longer than usual.
+    pub fn default_size(num_pipelines: usize) -> usize {
+        num_pipelines + num_pipelines.div_ceil(2)
+    }
+
+    /// For one sender.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            own_permits: Arc::new(Semaphore::new(limit)),
+            shared_permits: Arc::new(Semaphore::new(0)),
+        }
+    }
+
+    /// One for each of several senders, for `limit` morsels altogether. Every sender can always have
+    /// one on its way, as a pipe that puts the morsels in order waits for all senders.
+    pub fn for_senders(num_senders: usize, limit: usize) -> impl Iterator<Item = Self> {
+        let shared_permits = Arc::new(Semaphore::new(limit.saturating_sub(num_senders)));
+        (0..num_senders).map(move |_| Self {
+            own_permits: Arc::new(Semaphore::new(1)),
+            shared_permits: shared_permits.clone(),
+        })
+    }
+
+    /// Waits until there is room for another morsel. To be called in the order of the morsels, as
+    /// later ones can wait for earlier ones.
+    ///
+    /// Returns `None` if the morsel is let through all the same.
+    pub async fn acquire(&mut self) -> Option<InFlightPermit> {
+        self.acquire_many(1).await
+    }
+
+    /// For something that counts as `n` morsels, at most the limit.
+    pub async fn acquire_many(&mut self, n: usize) -> Option<InFlightPermit> {
+        let n = n as u32;
+        let (own, shared) = (&self.own_permits, &self.shared_permits);
+        for permits in [own, shared] {
+            if let Ok(permit) = permits.clone().try_acquire_many_owned(n) {
+                return Some(Arc::new(permit));
+            }
+        }
+        // Workers can be busy with what waits for this morsel, such as a function of the user that
+        // runs another query.
+        let timer = async { tokio::time::sleep(Duration::from_secs(1)).await };
+        let timer = AbortOnDropHandle(ASYNC.spawn(timer));
+        tokio::select! {
+            biased;
+            permit = own.clone().acquire_many_owned(n) => permit.ok().map(Arc::new),
+            permit = shared.clone().acquire_many_owned(n) => permit.ok().map(Arc::new),
+            _ = when_idle() => None,
+            _ = timer => None,
+        }
+    }
+}
+
+/// Dropped when a morsel is consumed, to provide backpressure.
+#[derive(Debug, Default)]
+pub struct ConsumeToken {
+    /// Notifies the task that sent the morsel.
+    wait_token: Option<WaitToken>,
+    /// Of the pipe that the morsel is in. See [`InFlightLimit`].
+    permit: Option<InFlightPermit>,
+    /// Of the source that made the rows, for sources that wait for a permit before they do.
+    source_permit: Option<InFlightPermit>,
+}
+
+impl ConsumeToken {
+    /// For what keeps the rows after the pipe, such as a queue of a file that is written.
+    pub fn without_wait_token(mut self) -> Self {
+        self.wait_token = None;
+        self
+    }
+}
+
+impl From<WaitToken> for ConsumeToken {
+    fn from(token: WaitToken) -> Self {
+        Self {
+            wait_token: Some(token),
+            permit: None,
+            source_permit: None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Morsel {
     /// The data contained in this morsel.
@@ -110,7 +216,7 @@ pub struct Morsel {
     source_token: SourceToken,
 
     /// Used to notify someone when this morsel is consumed, to provide backpressure.
-    consume_token: Option<WaitToken>,
+    consume_token: ConsumeToken,
 }
 
 impl Morsel {
@@ -119,7 +225,7 @@ impl Morsel {
             sf,
             seq,
             source_token,
-            consume_token: None,
+            consume_token: ConsumeToken::default(),
         }
     }
 
@@ -128,11 +234,11 @@ impl Morsel {
             sf: SpillFrame::new_unregistered(df),
             seq,
             source_token,
-            consume_token: None,
+            consume_token: ConsumeToken::default(),
         }
     }
 
-    pub fn into_inner(self) -> (SpillFrame, MorselSeq, SourceToken, Option<WaitToken>) {
+    pub fn into_inner(self) -> (SpillFrame, MorselSeq, SourceToken, ConsumeToken) {
         (self.sf, self.seq, self.source_token, self.consume_token)
     }
 
@@ -269,12 +375,39 @@ impl Morsel {
         })
     }
 
-    pub fn set_consume_token(&mut self, token: WaitToken) {
-        self.consume_token = Some(token);
+    /// Keeps the permits that the morsel has, unless there are new ones.
+    pub fn set_consume_token(&mut self, token: impl Into<ConsumeToken>) {
+        let mut token = token.into();
+        let old = &mut self.consume_token;
+        token.permit = token.permit.or(old.permit.take());
+        token.source_permit = token.source_permit.or(old.source_permit.take());
+        self.consume_token = token;
     }
 
-    pub fn take_consume_token(&mut self) -> Option<WaitToken> {
-        self.consume_token.take()
+    pub fn set_permit(&mut self, permit: Option<InFlightPermit>) {
+        self.consume_token.permit = permit;
+    }
+
+    /// For sources that wait for a permit before they make the rows. In contrast to other permits,
+    /// this one stays with the morsel in every pipe.
+    pub fn set_source_permit(&mut self, permit: Option<InFlightPermit>) {
+        self.consume_token.source_permit = permit;
+    }
+
+    /// Before the morsel goes to another pipe.
+    pub fn leave_pipe(&mut self) {
+        self.consume_token.wait_token = None;
+        self.consume_token.permit = None;
+    }
+
+    /// Nodes that keep a morsel until they have got others have to drop this.
+    pub fn take_consume_token(&mut self) -> ConsumeToken {
+        std::mem::take(&mut self.consume_token)
+    }
+
+    /// For the queues between nodes. The morsel stays on its way.
+    pub fn take_wait_token(&mut self) -> Option<WaitToken> {
+        self.consume_token.wait_token.take()
     }
 
     pub fn source_token(&self) -> &SourceToken {

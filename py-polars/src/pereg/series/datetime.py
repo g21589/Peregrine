@@ -144,7 +144,7 @@ class DateTimeNameSpace(SeriesNameSpace, _NamespaceSuggestMixin):
         >>> s.dt.min()
         datetime.date(2001, 1, 1)
         """
-        return wrap_s(self._s).min()  # type: ignore[return-value]
+        return self._series.min()  # type: ignore[return-value]
 
     def max(self) -> dt.date | dt.datetime | dt.timedelta | None:
         """
@@ -157,7 +157,7 @@ class DateTimeNameSpace(SeriesNameSpace, _NamespaceSuggestMixin):
         >>> s.dt.max()
         datetime.date(2001, 1, 3)
         """
-        return wrap_s(self._s).max()  # type: ignore[return-value]
+        return self._series.max()  # type: ignore[return-value]
 
     def to_string(self, format: str | None = None) -> Series:
         """

@@ -12,7 +12,6 @@ use polars_compute::cast::binary_to_binview;
 use polars_core::prelude::{Column, DataType};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
-use polars_utils::sync::SyncPtr;
 use polars_utils::total_ord::{canonical_f32, canonical_f64};
 use rayon::prelude::*;
 
@@ -116,23 +115,22 @@ impl KeyPart {
         self.validity.as_ref().is_some_and(|v| !v.get_bit(i))
     }
 
-    fn compare(&self, i: usize, other: &Self, j: usize) -> Ordering {
-        match (&self.values, &other.values) {
-            (KeyValues::Ints(a), KeyValues::Ints(b)) => a[i].cmp(&b[j]),
-            (KeyValues::Floats(a), KeyValues::Floats(b)) => order_f64(a[i]).cmp(&order_f64(b[j])),
-            (KeyValues::Bytes(a), KeyValues::Bytes(b)) => a.value(i).cmp(b.value(j)),
-            _ => unreachable!(),
+    fn compare(&self, i: usize, j: usize) -> Ordering {
+        match &self.values {
+            KeyValues::Ints(values) => values[i].cmp(&values[j]),
+            KeyValues::Floats(values) => order_f64(values[i]).cmp(&order_f64(values[j])),
+            KeyValues::Bytes(values) => values.value(i).cmp(values.value(j)),
         }
     }
 }
 
 /// Equal floats give equal integers, and NaN gives the largest one.
-fn order_f64(value: f64) -> u64 {
+pub fn order_f64(value: f64) -> u64 {
     let bits = value.to_bits() as i64;
     ((bits ^ ((bits >> 63) as u64 >> 1) as i64) as u64) ^ (1 << 63)
 }
 
-fn order_f32(value: f32) -> u64 {
+pub fn order_f32(value: f32) -> u64 {
     let bits = canonical_f32(value).to_bits() as i32;
     (((bits ^ ((bits >> 31) as u32 >> 1) as i32) as u32) ^ (1 << 31)) as u64
 }
@@ -562,203 +560,87 @@ pub trait KeyBlocks: Sync {
     fn parts(&self, block: usize) -> Vec<KeyPart>;
 }
 
-/// The order of rows with equal keys.
-#[derive(Clone, Copy, PartialEq)]
-pub enum TieOrder {
-    /// As in the input.
-    Stable,
-    /// As the in-memory engine returns them if it sorts with Rayon's unstable sort.
-    RayonUnstable,
+/// Rows in the order of their keys. Those with equal keys are in their original order.
+pub struct SortedRows {
+    pub rows: Vec<IdxSize>,
+    /// Whether each row has the same keys as the one before it. Empty if this was not asked for.
+    pub is_tie: Vec<bool>,
 }
 
-/// Sorts the rows of all blocks and returns their numbers.
+/// Sorts rows by these parts of their keys. Also gets the ranges of all parts with the sort key
+/// that each belongs to.
 pub fn sort_rows(
-    blocks: &impl KeyBlocks,
+    parts: &[KeyPart],
+    height: usize,
     ranges: &[(&PartRange, &SortKey)],
-    tie_order: TieOrder,
-) -> Vec<IdxSize> {
-    let height: usize = blocks.heights().iter().sum();
+    find_ties: bool,
+) -> SortedRows {
     let row_bits = num_bits(height as u64).max(1);
     let layout = KeyLayout::new(ranges.iter().copied(), 128 - row_bits);
     if layout.num_bits() + row_bits <= 64 {
-        sort_packed::<u64>(blocks, ranges, &layout, row_bits, tie_order)
+        sort_packed::<u64>(parts, height, ranges, &layout, row_bits, find_ties)
     } else {
-        sort_packed::<u128>(blocks, ranges, &layout, row_bits, tie_order)
+        sort_packed::<u128>(parts, height, ranges, &layout, row_bits, find_ties)
     }
 }
 
-const ROWS_PER_TASK: usize = 1 << 17;
-
 fn sort_packed<R: PackedRow>(
-    blocks: &impl KeyBlocks,
+    parts: &[KeyPart],
+    height: usize,
     ranges: &[(&PartRange, &SortKey)],
     layout: &KeyLayout,
     row_bits: u32,
-    tie_order: TieOrder,
-) -> Vec<IdxSize> {
-    let heights = blocks.heights();
-    let mut offsets = Vec::with_capacity(heights.len());
-    let mut rows = vec![R::default(); heights.iter().sum()];
-    {
-        let mut slices = Vec::with_capacity(heights.len());
-        let (mut rest, mut offset) = (rows.as_mut_slice(), 0);
-        for height in heights {
-            let slice;
-            (slice, rest) = rest.split_at_mut(height);
-            slices.push(slice);
-            offsets.push(offset);
-            offset += height;
-        }
-        slices
-            .into_par_iter()
-            .zip(&offsets)
-            .enumerate()
-            .for_each(|(block, (rows, offset))| {
-                let keys = layout.pack(&blocks.parts(block), rows.len());
-                for (i, (row, key)) in rows.iter_mut().zip(keys).enumerate() {
-                    *row = R::new(key, (offset + i) as u64, row_bits);
-                }
-            });
-    }
+    find_ties: bool,
+) -> SortedRows {
+    let keys = layout.pack(parts, height).into_iter().enumerate();
+    let mut rows: Vec<R> = keys
+        .map(|(row, key)| R::new(key, row as u64, row_bits))
+        .collect();
     rows.par_sort_unstable();
 
     let has_same_bits = |a: &R, b: &R| a.has_same_key(*b, row_bits);
-    let has_ties = |is_tie: &(dyn Fn(&R, &R) -> bool + Sync)| {
-        rows.par_windows(2).any(|pair| is_tie(&pair[0], &pair[1]))
+    // The keys that were not packed completely.
+    let other_parts = &parts[layout.num_complete..];
+    let other_keys: Vec<_> = ranges[layout.num_complete..].iter().map(|r| r.1).collect();
+    let compare = |a: &R, b: &R| {
+        let (a, b) = (a.row(row_bits), b.row(row_bits));
+        compare_rows(other_parts, &other_keys, a, b)
     };
-    let mut other_keys = None;
-    if !has_ties(&has_same_bits) {
-        // All keys are different.
-    } else if layout.is_complete() {
-        if tie_order == TieOrder::RayonUnstable {
-            let items = reorder_ties(rows, row_bits, has_same_bits);
-            return items
-                .into_par_iter()
-                .map(|item| item as u32 as IdxSize)
-                .collect();
-        }
-    } else {
-        // Sorts rows that are equal in the bits that were packed by the rest of their keys.
-        let keys = &*other_keys.insert(OtherKeys::new(blocks, &offsets, ranges, layout));
+    if !layout.is_complete() {
         rows.par_chunk_by_mut(has_same_bits).for_each(|rows| {
             if rows.len() > 1 {
-                rows.par_sort_unstable_by(|a, b| {
-                    let (a, b) = (a.row(row_bits), b.row(row_bits));
-                    keys.compare(a, b).then(a.cmp(&b))
-                });
+                rows.par_sort_unstable_by(|a, b| compare(a, b).then(a.cmp(b)));
             }
         });
-        if tie_order == TieOrder::RayonUnstable {
-            let is_tie = |a: &R, b: &R| {
-                has_same_bits(a, b) && keys.compare(a.row(row_bits), b.row(row_bits)).is_eq()
-            };
-            if rows.par_windows(2).any(|pair| is_tie(&pair[0], &pair[1])) {
-                let items = reorder_ties(rows, row_bits, is_tie);
-                drop(other_keys);
-                return items
-                    .into_par_iter()
-                    .map(|item| item as u32 as IdxSize)
-                    .collect();
-            }
-        }
     }
-    drop(other_keys);
-    let numbers = rows.par_iter().map(|row| row.row(row_bits) as IdxSize);
-    numbers.collect()
-}
-
-/// Puts rows with equal keys in the order in which Rayon's unstable sort leaves them. That order
-/// only depends on the results of the comparisons, so it is enough to sort numbers that compare
-/// like the keys. Returns items that have the row in their lower 32 bits.
-fn reorder_ties<R: PackedRow>(
-    rows: Vec<R>,
-    row_bits: u32,
-    is_tie: impl Fn(&R, &R) -> bool + Sync,
-) -> Vec<u64> {
-    // The position of the first row that has the same keys identifies them.
-    let starts_group = |i: usize| i == 0 || !is_tie(&rows[i - 1], &rows[i]);
-    let num_tasks = rows.len().div_ceil(ROWS_PER_TASK);
-    let task_range = |task: usize| task * ROWS_PER_TASK..rows.len().min((task + 1) * ROWS_PER_TASK);
-    let mut group = 0;
-    let first_groups: Vec<usize> = (0..num_tasks)
-        .into_par_iter()
-        .map(|task| task_range(task).rev().find(|i| starts_group(*i)))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|last| {
-            let first = group;
-            group = last.unwrap_or(group);
-            first
-        })
-        .collect();
-
-    let mut items = vec![0u64; rows.len()];
-    let out = unsafe { SyncPtr::new(items.as_mut_ptr()) };
-    first_groups
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(task, mut group)| {
-            for i in task_range(task) {
-                if starts_group(i) {
-                    group = i;
-                }
-                let row = rows[i].row(row_bits);
-                // SAFETY: every row occurs once.
-                unsafe {
-                    out.get()
-                        .add(row)
-                        .write(((group as u64) << 32) | row as u64)
-                };
-            }
-        });
-    drop(rows);
-    items.par_sort_unstable_by_key(|item| item >> 32);
-    items
-}
-
-/// The keys that were not packed completely.
-struct OtherKeys<'a> {
-    offsets: &'a [usize],
-    parts: Vec<Vec<KeyPart>>,
-    keys: Vec<&'a SortKey>,
-}
-
-impl<'a> OtherKeys<'a> {
-    fn new(
-        blocks: &impl KeyBlocks,
-        offsets: &'a [usize],
-        ranges: &[(&PartRange, &'a SortKey)],
-        layout: &KeyLayout,
-    ) -> Self {
-        let first = layout.num_complete;
-        Self {
-            offsets,
-            parts: (0..offsets.len())
-                .into_par_iter()
-                .map(|block| blocks.parts(block).split_off(first))
-                .collect(),
-            keys: ranges[first..].iter().map(|(_, key)| *key).collect(),
-        }
+    let is_tie = |i: usize| {
+        i > 0 && has_same_bits(&rows[i - 1], &rows[i]) && compare(&rows[i - 1], &rows[i]).is_eq()
+    };
+    SortedRows {
+        is_tie: if find_ties {
+            (0..rows.len()).map(is_tie).collect()
+        } else {
+            Vec::new()
+        },
+        rows: rows
+            .iter()
+            .map(|row| row.row(row_bits) as IdxSize)
+            .collect(),
     }
+}
 
-    fn compare(&self, a: usize, b: usize) -> Ordering {
-        let find = |row| {
-            let block = self.offsets.partition_point(|offset| *offset <= row) - 1;
-            (&self.parts[block], row - self.offsets[block])
+fn compare_rows(parts: &[KeyPart], keys: &[&SortKey], a: usize, b: usize) -> Ordering {
+    for (part, key) in parts.iter().zip(keys) {
+        let order = match (part.is_null(a), part.is_null(b)) {
+            (true, true) => Ordering::Equal,
+            (false, false) if key.descending => part.compare(b, a),
+            (false, false) => part.compare(a, b),
+            (a_is_null, _) if a_is_null == key.nulls_last => Ordering::Greater,
+            _ => Ordering::Less,
         };
-        let ((a_parts, i), (b_parts, j)) = (find(a), find(b));
-        for ((a, b), key) in a_parts.iter().zip(b_parts).zip(&self.keys) {
-            let order = match (a.is_null(i), b.is_null(j)) {
-                (true, true) => Ordering::Equal,
-                (false, false) if key.descending => b.compare(j, a, i),
-                (false, false) => a.compare(i, b, j),
-                (a_is_null, _) if a_is_null == key.nulls_last => Ordering::Greater,
-                _ => Ordering::Less,
-            };
-            if order.is_ne() {
-                return order;
-            }
+        if order.is_ne() {
+            return order;
         }
-        Ordering::Equal
     }
+    Ordering::Equal
 }

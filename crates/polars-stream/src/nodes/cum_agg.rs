@@ -4,13 +4,12 @@ use std::sync::Arc;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::linearizer::Linearizer;
 use polars_async::primitives::wait_group::WaitGroup;
-use polars_core::prelude::{AnyValue, DataType, IntoColumn, Scalar, Series};
+use polars_core::prelude::{DataType, IntoColumn, Scalar, Series};
 use polars_error::PolarsResult;
 use polars_ops::series::{
     cum_count, cum_max, cum_max_with_init, cum_min, cum_min_with_init, cum_prod,
-    cum_prod_with_init, cum_sum,
+    cum_prod_with_init, cum_sum, cum_sum_with_init,
 };
-use polars_utils::kahan_sum::KahanSum;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::priority::Priority;
 use polars_utils::relaxed_cell::RelaxedCell;
@@ -24,11 +23,12 @@ use crate::{DEFAULT_DISTRIBUTOR_BUFFER_SIZE, DEFAULT_LINEARIZER_BUFFER_SIZE};
 
 /// Computes the cumulative aggregate of each morsel in parallel, then combines
 /// each of them with the aggregate of all preceding morsels, again in parallel.
-/// Products of floats are computed one morsel after another.
+/// Sums and products of floats are computed one morsel after another.
 pub struct CumAggNode {
     kind: CumAggKind,
     dtype: DataType,
-    running_agg: Option<RunningAgg>,
+    /// The aggregate of the non-null values of all morsels seen so far.
+    running_agg: Option<Scalar>,
     seq_offset: Arc<RelaxedCell<u64>>,
 }
 
@@ -42,23 +42,33 @@ pub enum CumAggKind {
 }
 
 impl CumAggKind {
-    /// The cumulative aggregate of a single morsel. Floats are summed in f64.
+    /// The cumulative aggregate of a single morsel.
     fn local_cum_agg(self, s: &Series) -> PolarsResult<Series> {
         match self {
             Self::Min => cum_min(s, false),
             Self::Max => cum_max(s, false),
-            Self::Sum if s.dtype().is_float() => cum_sum(&s.cast(&DataType::Float64)?, false),
             Self::Sum => cum_sum(s, false),
             Self::Count => cum_count(s, false),
             Self::Prod => cum_prod(s, false),
         }
     }
 
-    /// Whether the values have to be combined one by one. The product of a morsel of
-    /// floats can overflow to infinity where the product of all values does not, and
-    /// zero times infinity is NaN.
+    /// Whether the values have to be combined one by one. Sums of floats round after each
+    /// addition, so that they would depend on the size of the morsels. The product of a
+    /// morsel of floats can overflow to infinity where the product of all values does not,
+    /// and zero times infinity is NaN.
     fn is_sequential(self, dtype: &DataType) -> bool {
-        matches!(self, Self::Prod) && dtype.is_float()
+        matches!(self, Self::Sum | Self::Prod) && dtype.is_float()
+    }
+
+    /// Continues the aggregate of all preceding rows, for those that are sequential.
+    fn cum_agg_with_init(self, s: &Series, init: &Scalar) -> PolarsResult<Series> {
+        match self {
+            // The in-memory engine adds in this precision too.
+            Self::Sum => cum_sum_with_init(&s.cast(&DataType::Float64)?, false, init.value()),
+            Self::Prod => cum_prod_with_init(s, false, init.value()),
+            _ => unreachable!(),
+        }
     }
 
     /// Combines every value of a local cumulative aggregate with the aggregate
@@ -72,41 +82,6 @@ impl CumAggKind {
             Self::Max => cum_max_with_init(local, false, preceding.value()),
             Self::Sum | Self::Count => local + &preceding_series(),
             Self::Prod => local * &preceding_series(),
-        }
-    }
-}
-
-/// The aggregate of the non-null values of all morsels seen so far.
-enum RunningAgg {
-    FloatSum(KahanSum<f64>),
-    Exact(Scalar),
-}
-
-impl RunningAgg {
-    fn new(kind: CumAggKind, value: Scalar) -> Self {
-        if matches!(kind, CumAggKind::Sum) && value.dtype().is_float() {
-            Self::FloatSum(KahanSum::new(value.value().extract().unwrap()))
-        } else {
-            Self::Exact(value)
-        }
-    }
-
-    fn combine(&mut self, kind: CumAggKind, value: Scalar) -> PolarsResult<()> {
-        match self {
-            Self::FloatSum(sum) => *sum += value.value().extract::<f64>().unwrap(),
-            Self::Exact(agg) => {
-                *agg = kind
-                    .apply_preceding(&value.into_series(PlSmallStr::EMPTY), agg)?
-                    .first()
-            },
-        }
-        Ok(())
-    }
-
-    fn to_scalar(&self) -> Scalar {
-        match self {
-            Self::FloatSum(sum) => Scalar::new(DataType::Float64, AnyValue::Float64(sum.sum())),
-            Self::Exact(agg) => agg.clone(),
         }
     }
 }
@@ -207,26 +182,29 @@ impl ComputeNode for CumAggNode {
         // Determine the aggregate of all preceding morsels, in order.
         join_handles.push(scope.spawn_task(TaskPriority::High, async move {
             while let Some(Priority(_, (mut morsel, mut last))) = linearizer.get().await {
-                let mut preceding = running_agg.as_ref().map(RunningAgg::to_scalar);
+                let mut preceding = running_agg.clone();
                 if is_sequential {
                     let init = preceding.take().unwrap_or_default();
                     morsel = morsel
                         .try_map(|df| {
                             assert_eq!(df.width(), 1);
                             let s = df[0].as_materialized_series();
-                            let product = cum_prod_with_init(s, false, init.value())?;
-                            last = product.last_non_null();
-                            PolarsResult::Ok(product.into_column().into_frame())
+                            let result = kind.cum_agg_with_init(s, &init)?;
+                            last = result.last_non_null();
+                            PolarsResult::Ok(result.into_column().into_frame())
                         })
                         .await?;
                     if !last.is_null() {
-                        *running_agg = Some(RunningAgg::new(kind, last));
+                        *running_agg = Some(last);
                     }
                 } else if !last.is_null() {
-                    match running_agg {
-                        Some(agg) => agg.combine(kind, last)?,
-                        None => *running_agg = Some(RunningAgg::new(kind, last)),
-                    }
+                    *running_agg = Some(match &preceding {
+                        Some(preceding) => {
+                            let last = last.into_series(PlSmallStr::EMPTY);
+                            kind.apply_preceding(&last, preceding)?.first()
+                        },
+                        None => last,
+                    });
                 }
                 if distributor.send((morsel, preceding)).await.is_err() {
                     break;

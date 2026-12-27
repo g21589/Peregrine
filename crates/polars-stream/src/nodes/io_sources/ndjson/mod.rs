@@ -93,12 +93,24 @@ impl FileReader for NDJsonFileReader {
         let verbose = self.verbose;
 
         // Initialize.
+        let mut init_data = self.init_data.clone().unwrap();
+        let is_negative_slice = matches!(args.pre_slice, Some(Slice::Negative { .. }));
+        if is_negative_slice
+            && init_data.compression.is_none()
+            && matches!(init_data.byte_source.as_ref(), DynByteSource::File(_))
+        {
+            // The file is read from its end, as far as that is needed, and not in chunks.
+            let file = self.scan_source.as_scan_source_ref().to_memslice()?;
+            init_data.byte_source = Arc::new(DynByteSource::from(file));
+            self.chunk_prefetch_sync.current_all_spawned = None;
+        }
+        let use_async_prefetch = init_data.uses_async_prefetch();
         let InitializedState {
             file_size,
             compression,
             byte_source,
             prefix,
-        } = self.init_data.clone().unwrap();
+        } = init_data;
 
         let BeginReadArgs {
             projection: Projection::Plain(projected_schema),
@@ -126,7 +138,6 @@ impl FileReader for NDJsonFileReader {
         };
 
         let is_empty_slice = pre_slice.as_ref().is_some_and(|x| x.is_empty());
-        let is_negative_slice = matches!(pre_slice, Some(Slice::Negative { .. }));
 
         // There are two byte sourcing strategies `ReaderSource`: (a) async parallel prefetch using a
         // streaming pipeline, or (b) an in-memory buffer, only to be used for uncompressed data
@@ -134,7 +145,6 @@ impl FileReader for NDJsonFileReader {
         // files).
         // The `compressed_reader` (of type `ByteSourceReader`) abstracts these source types.
         // The `use_async_prefetch` flag controls the optional pipeline startup behavior.
-        let use_async_prefetch = self.init_data.as_ref().unwrap().uses_async_prefetch();
 
         // NDJSON: We just use the projected schema - the parser will automatically append NULL if
         // the field is not found.
@@ -447,6 +457,7 @@ impl FileReader for NDJsonFileReader {
                 compression,
                 uncompressed_file_size_hint,
                 use_async_prefetch,
+                num_pipelines,
                 verbose,
             }
             .run(),

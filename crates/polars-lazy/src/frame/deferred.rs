@@ -15,17 +15,24 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(feature = "parquet")]
-use polars_arrow::array::Array;
+use polars_arrow::array::{Array, BinaryViewArray, Utf8ViewArray};
 use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_arrow::compute::concatenate::concatenate;
 use polars_core::chunked_array::cast::CastOptions;
+use polars_core::chunked_array::flags::StatisticsFlags;
 use polars_core::chunked_array::ops::sort::is_arg_sort_stable;
+use polars_core::frame::column::ScalarColumn;
 use polars_core::prelude::*;
+use polars_core::query_result::QueryResult;
 use polars_core::runtime::RAYON;
 use polars_core::series::IsSorted;
+#[cfg(feature = "diff")]
+use polars_core::series::ops::NullBehavior;
 use polars_core::utils::accumulate_dataframes_vertical;
 #[cfg(feature = "dynamic_group_by")]
 use polars_defs::time::group_by::ClosedWindow;
+#[cfg(feature = "dtype-struct")]
+use polars_plan::constants::get_pl_structfields_name;
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::prelude::*;
@@ -36,6 +43,8 @@ use polars_stream::compressed_table::{
     constant_value, release_unused_memory, select_rows,
 };
 use polars_utils::arena::{Arena, Node};
+#[cfg(feature = "range")]
+use polars_utils::format_pl_smallstr;
 use polars_utils::regex_cache::compile_regex;
 #[cfg(feature = "parquet")]
 use polars_utils::slice_enum::Slice;
@@ -43,6 +52,7 @@ use polars_utils::source_file::{FileCache, SourceFile};
 use polars_utils::unitvec;
 use rayon::prelude::*;
 
+use super::infallible::{fails_only_by_parameters, is_simple_evaluation, works_on_few_rows};
 use crate::prelude::*;
 
 /// The flags to run an operation on deferred DataFrames with. The operation has to raise the same
@@ -254,6 +264,37 @@ pub(super) fn mark_in_memory_groups(top: Node, ir: &mut Arena<IR>, exprs: &Arena
     }
 }
 
+fn is_top_k_by(ae: &AExpr) -> bool {
+    match ae {
+        #[cfg(feature = "top_k")]
+        AExpr::Function { function, .. } => matches!(function, IRFunctionExpr::TopKBy { .. }),
+        _ => false,
+    }
+}
+
+/// Tells the streaming engine to pick the same ones of equal rows as the in-memory engine does.
+#[cfg(feature = "top_k")]
+pub(super) fn mark_in_memory_ties(top: Node, ir: &Arena<IR>, exprs: &mut Arena<AExpr>) {
+    let mut found = Vec::new();
+    for (_, node) in ir.iter(top) {
+        let nodes = node.exprs().flat_map(|e| exprs.iter(e.node()));
+        found.extend(
+            nodes
+                .filter(|(_, ae)| is_top_k_by(ae))
+                .map(|(node, _)| node),
+        );
+    }
+    for node in found {
+        if let AExpr::Function {
+            function: IRFunctionExpr::TopKBy { in_memory_ties, .. },
+            ..
+        } = exprs.get_mut(node)
+        {
+            *in_memory_ties = true;
+        }
+    }
+}
+
 /// The engine and flags for an eager operation, or `None` if it reads no deferred DataFrame.
 pub(super) fn engine_for(ldf: &LazyFrame) -> PolarsResult<Option<(Engine, OptFlags)>> {
     if !ldf.opt_state.eager()
@@ -270,8 +311,9 @@ fn engine_for_eager(ldf: &LazyFrame) -> PolarsResult<(Engine, OptFlags)> {
     let can_stream = nodes.all(|(_, node)| can_stream(node, &plan));
     let picks_rows = |node: &IR| {
         node.exprs().any(|e| {
-            has_aexpr(e.node(), &plan.expr_arena, |ae| picked_by(ae).is_some())
-                || !unordered_values(e.node(), &plan.expr_arena).is_empty()
+            has_aexpr(e.node(), &plan.expr_arena, |ae| {
+                picked_by(ae).is_some() || is_top_k_by(ae)
+            }) || !unordered_values(e.node(), &plan.expr_arena).is_empty()
         })
     };
     let sees_input_order = !can_stream
@@ -435,7 +477,12 @@ fn may_be_flagged_as_sorted(
 }
 
 /// Whether the result of an expression can carry the flag that it is sorted.
-fn may_be_computed_sorted(input: Node, expr: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool {
+pub(super) fn may_be_computed_sorted(
+    input: Node,
+    expr: Node,
+    ir: &Arena<IR>,
+    exprs: &Arena<AExpr>,
+) -> bool {
     if let AExpr::Column(name) = exprs.get(expr) {
         return sorted_flag(input, name, ir, exprs) != Some(IsSorted::Not);
     }
@@ -992,7 +1039,7 @@ fn aggregates_the_same(node: &IR, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool 
     }
     nodes().all(|(_, ae)| {
         !is_estimate(ae)
-            && !picks_ties_otherwise(ae)
+            && !picks_ties_otherwise(ae, &schema, has_groups, exprs)
             && !slices_sorted_values(ae, input, ir, exprs)
             && !overflows_otherwise(ae, &schema, exprs)
             && !(has_groups && aggregates_groups_otherwise(ae, &schema, exprs))
@@ -1066,7 +1113,7 @@ fn sorts_are_stable(node: &IR, plan: &IRPlan) -> bool {
     }
 }
 
-fn is_pinned_file(plan: &DslPlan) -> bool {
+pub(super) fn is_pinned_file(plan: &DslPlan) -> bool {
     matches!(plan, DslPlan::Scan { sources, .. } if sources.is_pinned())
 }
 
@@ -1247,6 +1294,7 @@ impl LazyFrame {
             height: height.flatten(),
             can_defer: height.is_some()
                 && n_nodes <= MAX_DEFERRED_NODES
+                && has_valid_parameters(plan.lp_top, ir, exprs)
                 && large_joins(plan.lp_top, ir, exprs) <= MAX_LARGE_JOINS,
             computed_columns: columns.map(|columns| {
                 let computed = columns.into_iter().filter(|c| c.1.is_none());
@@ -1454,6 +1502,36 @@ impl LazyFrame {
             .map(|e| columns.remove(e.output_name()).unwrap())
             .collect();
         DataFrame::new(1, columns).map(Some)
+    }
+
+    /// If this plan computes columns, returns one that computes them from the columns in memory that
+    /// they depend on. If it fails, then with the error of the same operation on a DataFrame in
+    /// memory, which can tell something about all rows.
+    pub fn with_input_in_memory(&self) -> PolarsResult<Option<LazyFrame>> {
+        let Some(mut input) = self.projection_input() else {
+            return Ok(None);
+        };
+        let schema = input.collect_schema()?;
+        let plan = self.deferred_ir()?;
+        let needed: PlIndexSet<PlSmallStr> = (plan.lp_arena.get(plan.lp_top).exprs())
+            .flat_map(|e| aexpr_to_leaf_names_iter(e.node(), &plan.expr_arena).cloned())
+            .collect();
+        let mut operation = last_node(&self.logical_plan).clone();
+        if let DslPlan::Select { expr, .. } | DslPlan::HStack { exprs: expr, .. } = &mut operation {
+            // See `with_stored_input`.
+            *expr = expand_columns(std::mem::take(expr), &schema)?;
+        }
+        if needed.is_empty() || !needed.iter().all(|name| schema.contains(name)) {
+            return Ok(None);
+        }
+        let mut input = input.select(needed.into_iter().map(column).collect::<Vec<_>>());
+        input.set_flags_for_engine()?;
+        let mut df = input.collect()?;
+        // Functions of single values run on all chunks at once, and the first error is returned.
+        df.rechunk_mut();
+        Ok(Some(
+            LazyFrame::from(operation).with_projection_input(df.lazy()),
+        ))
     }
 
     /// If this plan adds columns to the rows of another one, returns a plan that adds them to the
@@ -1682,7 +1760,7 @@ impl LazyFrame {
     }
 
     /// The last operation if it evaluates expressions on all rows.
-    fn last_operation(&self) -> PolarsResult<Option<Operation>> {
+    pub(super) fn last_operation(&self) -> PolarsResult<Option<Operation>> {
         use DslPlan::{Filter, HStack, Select};
 
         let (Filter { input, .. } | HStack { input, .. } | Select { input, .. }) =
@@ -1702,12 +1780,14 @@ impl LazyFrame {
             schema: (plan.lp_arena.get(input_node).schema(&plan.lp_arena)).into_owned(),
             exprs: operation.exprs().cloned().collect(),
             arena: plan.expr_arena,
+            input_node,
+            ir_arena: plan.lp_arena,
         }))
     }
 
     /// Replaces the input and the expressions of the last operation. Returns `None` if an
     /// expression only has a form for the engine.
-    fn with_operation(&self, new: Operation) -> Option<LazyFrame> {
+    pub(super) fn with_operation(&self, new: Operation) -> Option<LazyFrame> {
         let exprs = new.exprs.iter().map(|e| {
             let expr = to_valid_expr(e.node(), &new.arena)?;
             Some(expr.alias(e.output_name().clone()))
@@ -2042,13 +2122,22 @@ impl LazyFrame {
         match_all_chunks(df, &self.chunks()?)
     }
 
-    fn chunks(&self) -> PolarsResult<PlHashMap<PlSmallStr, Arc<[usize]>>> {
+    pub(super) fn chunks(&self) -> PolarsResult<PlHashMap<PlSmallStr, Arc<[usize]>>> {
         let plan = self.deferred_ir()?;
         Ok(chunks(plan.lp_top, &plan.lp_arena, &plan.expr_arena))
     }
 
+    /// The flags that the columns of the result have in the in-memory engine that tell whether they
+    /// are sorted, or `None` if one is not known.
+    pub fn sorted_flags(&mut self) -> PolarsResult<Option<Vec<IsSorted>>> {
+        let schema = self.collect_schema()?;
+        let plan = self.deferred_ir()?;
+        let flag = |name| sorted_flag(plan.lp_top, name, &plan.lp_arena, &plan.expr_arena);
+        Ok(schema.iter_names().map(flag).collect())
+    }
+
     /// Whether this eager operation makes new rows from a DataFrame in memory that takes at least
-    /// `min_bytes` bytes. Its result can be about as large.
+    /// `min_bytes` bytes, or a long range. Its result can be about as large.
     ///
     /// Other operations share the columns that they do not change with their input.
     pub fn copies_large_frame(&self, min_bytes: usize) -> bool {
@@ -2059,6 +2148,9 @@ impl LazyFrame {
             _ => false,
         };
         match &self.logical_plan {
+            Select { input, expr, .. } => {
+                is_without_columns(input) && expr.iter().any(is_long_range)
+            },
             Filter { input, .. }
             | Sort { input, .. }
             | GroupBy { input, .. }
@@ -2066,8 +2158,25 @@ impl LazyFrame {
             Join {
                 input_left,
                 input_right,
+                options,
                 ..
-            } => is_large(input_left) || is_large(input_right),
+            } => {
+                if is_large(input_left) || is_large(input_right) {
+                    return true;
+                }
+                // Every pair of rows.
+                match (&**input_left, &**input_right) {
+                    (DataFrameScan { df: left, .. }, DataFrameScan { df: right, .. })
+                        if matches!(options.args.how, JoinType::Cross) =>
+                    {
+                        let left_size = left.estimated_size(false) as f64;
+                        let right_size = right.estimated_size(false) as f64;
+                        left_size * right.height() as f64 + right_size * left.height() as f64
+                            >= min_bytes as f64
+                    },
+                    _ => false,
+                }
+            },
             _ => false,
         }
     }
@@ -2112,7 +2221,31 @@ impl LazyFrame {
         let schema = self.collect_schema()?;
         let can_stream = self.set_flags_for_engine()?;
         let min_bytes = min_bytes.unwrap_or_else(min_compressed_bytes);
-        collect_stored(self, &schema, can_stream, min_bytes)
+        let makes_range = matches!(
+            &self.logical_plan,
+            DslPlan::Select { input, .. } if is_without_columns(input)
+        );
+        let mut result = collect_stored(self, &schema, can_stream, min_bytes)?;
+        if makes_range && let Collected::Plain(df) = &mut result {
+            df.rechunk_mut_par();
+        }
+        Ok(result)
+    }
+
+    /// Runs a query of the user like [`LazyFrame::collect_with_engine`]. If the streaming engine
+    /// does, the result is compressed while it arrives if it takes `min_bytes` bytes or more.
+    pub fn collect_query(self, engine: Engine, min_bytes: usize) -> PolarsResult<Collected> {
+        let mut result = None;
+        let collected = self.collect_plan(engine, |plan, engine| {
+            if engine == Engine::Streaming {
+                result = QueryRows::replace_sink(plan, min_bytes);
+            }
+        })?;
+        Ok(match (result, collected) {
+            (Some(rows), _) => rows.finish()?,
+            (None, QueryResult::Single(df)) => Collected::Plain(df),
+            (None, QueryResult::Multiple(_)) => Collected::Plain(DataFrame::empty()),
+        })
     }
 
     /// Prepares this plan to run. Returns whether the streaming engine can run it.
@@ -2317,7 +2450,7 @@ impl LazyFrame {
         derived.ok_or_else(|| polars_err!(InvalidOperation: "not a derived DataFrame"))
     }
 
-    fn has_source(&self, f: impl Fn(&DslPlan) -> bool) -> bool {
+    pub(super) fn has_source(&self, f: impl Fn(&DslPlan) -> bool) -> bool {
         self.logical_plan.into_iter().any(f)
     }
 
@@ -2343,19 +2476,23 @@ fn width(dtype: &DataType) -> f64 {
 }
 
 /// Returns `None` if a part of the expression only has a form for the engine.
-fn to_valid_expr(node: Node, exprs: &Arena<AExpr>) -> Option<Expr> {
+pub(super) fn to_valid_expr(node: Node, exprs: &Arena<AExpr>) -> Option<Expr> {
     let expr = node_to_expr(node, exprs);
     let is_valid = !(expr.into_iter()).any(|e| matches!(e, Expr::Display { .. }));
     is_valid.then_some(expr)
 }
 
 /// An operation that evaluates expressions on the rows of its input.
-struct Operation {
-    input: LazyFrame,
+#[derive(Clone)]
+pub(super) struct Operation {
+    pub input: LazyFrame,
     /// The schema of the input.
-    schema: SchemaRef,
-    exprs: Vec<ExprIR>,
-    arena: Arena<AExpr>,
+    pub schema: SchemaRef,
+    pub exprs: Vec<ExprIR>,
+    pub arena: Arena<AExpr>,
+    /// The input, in `ir_arena`.
+    pub input_node: Node,
+    pub ir_arena: Arena<IR>,
 }
 
 /// Whether the inputs of an expression are evaluated on the same rows as the expression itself.
@@ -2598,22 +2735,56 @@ fn has_unordered_values(ae: &AExpr) -> bool {
     }
 }
 
-/// Whether an expression picks others of the rows with equal values than the in-memory engine, which
-/// always picks the same ones.
-fn picks_ties_otherwise(ae: &AExpr) -> bool {
+/// Whether an expression picks others of the rows with equal values than the in-memory engine, or
+/// returns them in another order. That engine always picks the same ones.
+///
+/// `has_groups` is set if this can be done for groups of rows, where the streaming engine cannot
+/// tell.
+fn picks_ties_otherwise(
+    ae: &AExpr,
+    schema: &Schema,
+    has_groups: bool,
+    exprs: &Arena<AExpr>,
+) -> bool {
+    // The streaming engine does the same with keys of these types.
+    let ctx = ToFieldContext::new(exprs, schema);
+    let has_known_order = |key: Node| {
+        !has_groups
+            && exprs.get(key).to_dtype(&ctx).is_ok_and(|dtype| {
+                dtype.is_primitive_numeric()
+                    || dtype.is_temporal()
+                    || dtype.is_string()
+                    || dtype.is_binary()
+                    || dtype.is_bool()
+            })
+    };
     match ae {
         #[cfg(feature = "top_k")]
         AExpr::Function {
+            input,
             function: IRFunctionExpr::TopKBy { .. },
             ..
-        } => true,
+        } => {
+            let is_known = matches!(
+                exprs.get(input[1].node()),
+                AExpr::Literal(k) if k.extract_usize().is_ok_and(|k| IdxSize::try_from(k).is_ok())
+            );
+            !is_known || !input[2..].iter().all(|key| has_known_order(key.node()))
+        },
+        AExpr::SortBy {
+            by, sort_options, ..
+        } if by.len() > 1 && !sort_options.maintain_order => {
+            sort_options.limit.is_some()
+                || !sort_options.multithreaded
+                || !by.iter().all(|key| has_known_order(*key))
+        },
         _ => false,
     }
 }
 
 /// The functions in an expression that return distinct values in any order, unless their order does
 /// not matter for the result.
-fn unordered_values(expr: Node, exprs: &Arena<AExpr>) -> Vec<Node> {
+pub(super) fn unordered_values(expr: Node, exprs: &Arena<AExpr>) -> Vec<Node> {
     use IRFunctionExpr as F;
     let mut found = Vec::new();
     let mut stack = vec![(expr, true)];
@@ -2686,19 +2857,19 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
             AExpr::AnonymousFunction { .. } | AExpr::AnonymousAgg { .. }
         )
     };
-    // The streaming engine returns rows with equal keys in the same order as the in-memory engine
-    // if it knows the types of all keys and can use many threads.
+    let mut node_exprs = node.exprs();
+    if node_exprs.any(|e| has_aexpr(e.node(), exprs, is_user_function)) {
+        return false;
+    }
+    // The streaming engine does not sort rows with equal keys of a group as the in-memory engine.
     let is_unstable_sort = |ae: &AExpr| {
         matches!(
             ae,
             AExpr::SortBy { by, sort_options, .. } if by.len() > 1 && !sort_options.maintain_order
         )
     };
-    if node.exprs().any(|e| {
-        has_aexpr(e.node(), exprs, |ae| {
-            is_user_function(ae) || is_unstable_sort(ae)
-        })
-    }) {
+    let has_unstable_sort = |e: &ExprIR| has_aexpr(e.node(), exprs, is_unstable_sort);
+    if matches!(node, IR::GroupBy { .. }) && node.exprs().any(has_unstable_sort) {
         return false;
     }
     // The streaming engine returns the values in another order each time, but values that are
@@ -2768,7 +2939,6 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
         #[cfg(feature = "dynamic_group_by")]
         IR::GroupBy {
             input,
-            keys,
             aggs,
             options,
             ..
@@ -2781,8 +2951,7 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
                     ClosedWindow::Both => o.period >= o.every,
                     _ => o.period > o.every,
                 });
-            keys.is_empty()
-                && (!is_overlapping || aggs.iter().all(|agg| never_rounds(agg, &schema, exprs)))
+            !is_overlapping || aggs.iter().all(|agg| never_rounds(agg, &schema, exprs))
         },
         // The in-memory engine raises an error if there are no keys.
         IR::Distinct { options, .. } => {
@@ -3134,7 +3303,21 @@ fn chunks_of_expr(
     exprs: &Arena<AExpr>,
 ) -> Option<Arc<[usize]>> {
     if !is_elementwise_rec(expr, exprs) {
-        return None;
+        return match exprs.get(expr) {
+            AExpr::Cast { expr, .. } => chunks_of_expr(*expr, input, exprs),
+            AExpr::BinaryExpr { left, right, .. } => {
+                let left = chunks_of_expr(*left, input, exprs)?;
+                let right = chunks_of_expr(*right, input, exprs)?;
+                // See `align_chunks_binary`.
+                Some(if right.len() == 1 { left } else { right })
+            },
+            AExpr::Function {
+                input: args,
+                function,
+                ..
+            } => chunks_of_function(function, args, input, exprs),
+            _ => None,
+        };
     }
     let mut output: Option<&Arc<[usize]>> = None;
     for name in aexpr_to_leaf_names_iter(expr, exprs) {
@@ -3146,6 +3329,70 @@ fn chunks_of_expr(
         }
     }
     output.cloned()
+}
+
+/// See [`chunks`], for the result of a function that depends on other rows.
+fn chunks_of_function(
+    function: &IRFunctionExpr,
+    args: &[ExprIR],
+    input: &PlHashMap<PlSmallStr, Arc<[usize]>>,
+    exprs: &Arena<AExpr>,
+) -> Option<Arc<[usize]>> {
+    let lengths = chunks_of_expr(args.first()?.node(), input, exprs)?;
+    let height: usize = lengths.iter().sum();
+    let number = |i: usize| match exprs.get(args.get(i)?.node()) {
+        AExpr::Literal(value) => value.extract_i64().ok(),
+        _ => None,
+    };
+    // A shift puts a chunk of new values before or after the others.
+    let shifted = || {
+        let periods = number(1)?;
+        let num_new = usize::try_from(periods.unsigned_abs()).ok()?;
+        if num_new >= height {
+            return Some([height].into());
+        }
+        let kept = Slice::Positive {
+            offset: if periods < 0 { num_new } else { 0 },
+            len: height - num_new,
+        };
+        let mut lengths = slice_chunks(&lengths, &kept).to_vec();
+        match periods {
+            0 => {},
+            1.. => lengths.insert(0, num_new),
+            _ => lengths.push(num_new),
+        }
+        Some(lengths.into())
+    };
+    match function {
+        IRFunctionExpr::Shift | IRFunctionExpr::ShiftAndFill => shifted(),
+        #[cfg(feature = "diff")]
+        IRFunctionExpr::Diff(NullBehavior::Ignore) => shifted(),
+        #[cfg(feature = "pct_change")]
+        IRFunctionExpr::PctChange => shifted(),
+        IRFunctionExpr::ExtendConstant => {
+            let num_new = usize::try_from(number(2)?).ok()?;
+            let new = (num_new > 0).then_some(num_new);
+            Some(lengths.iter().copied().chain(new).collect())
+        },
+        // These make one chunk, and leave columns without nulls as they are.
+        IRFunctionExpr::FillNullWithStrategy(_) => Some([height].into()),
+        #[cfg(feature = "interpolate")]
+        IRFunctionExpr::Interpolate(_) => Some([height].into()),
+        #[cfg(feature = "cum_agg")]
+        IRFunctionExpr::CumSum { .. }
+        | IRFunctionExpr::CumProd { .. }
+        | IRFunctionExpr::CumMin { .. }
+        | IRFunctionExpr::CumMax { .. } => Some([height].into()),
+        #[cfg(feature = "ewma")]
+        IRFunctionExpr::EwmMean { .. }
+        | IRFunctionExpr::EwmStd { .. }
+        | IRFunctionExpr::EwmVar { .. } => Some([height].into()),
+        #[cfg(feature = "rolling_window")]
+        IRFunctionExpr::RollingExpr { .. } => Some([height].into()),
+        #[cfg(feature = "rolling_window_by")]
+        IRFunctionExpr::RollingExprBy { .. } => Some([height].into()),
+        _ => None,
+    }
 }
 
 fn chunk_lengths(column: &Column) -> Option<Arc<[usize]>> {
@@ -3530,7 +3777,8 @@ fn is_stored(node: Node, ir: &Arena<IR>) -> bool {
 fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<Option<usize>> {
     let all_simple = |e: &[ExprIR], input: Node| {
         let schema = ir.get(input).schema(ir);
-        e.iter().all(|e| is_simple(e.node(), &schema, exprs))
+        e.iter()
+            .all(|e| can_run_later(e.node(), &schema, exprs, true))
     };
     match ir.get(node) {
         IR::Scan {
@@ -3626,78 +3874,152 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
     }
 }
 
-/// Whether an expression gives one value per row, cannot fail on any data and has no side
-/// effects. This lists what is known to be safe, as Polars does not tell for every function.
+/// Whether the functions of the last operation of a plan accept their parameters. Those of the
+/// operations before have run or have been checked in the same way.
+fn has_valid_parameters(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool {
+    match ir.get(node) {
+        IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
+            has_valid_parameters(*input, ir, exprs)
+        },
+        IR::Select {
+            input, expr: new, ..
+        }
+        | IR::HStack {
+            input, exprs: new, ..
+        } => works_on_few_rows(new, &ir.get(*input).schema(ir), exprs),
+        _ => true,
+    }
+}
+
+/// Whether an expression computes one value from each row, cannot fail on any data and has no side
+/// effects.
 fn is_simple(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
-    let ctx = ToFieldContext::new(exprs, schema);
-    let dtype = |node: Node| exprs.get(node).to_dtype(&ctx).ok();
+    can_run_later(node, schema, exprs, false)
+}
+
+/// Whether an expression gives one value per row, cannot fail on any data and has no side
+/// effects. This lists what is known to be safe, as Polars does not tell for every function. Some of
+/// these can still have parameters that they do not accept, see [`has_valid_parameters`].
+///
+/// With `sees_rows`, a value can depend on other rows too. Then it must not depend on how the
+/// engine splits the rows, not even by a rounding error, and must not need all of them in memory.
+fn can_run_later(node: Node, schema: &Schema, exprs: &Arena<AExpr>, sees_rows: bool) -> bool {
     let mut stack = unitvec![node];
     while let Some(node) = stack.pop() {
         let ae = exprs.get(node);
-        let is_simple = match ae {
-            AExpr::Column(_) | AExpr::Ternary { .. } => true,
-            AExpr::Literal(value) => value.is_scalar(),
-            AExpr::BinaryExpr { left, op, right } => {
-                let (Some(left), Some(right)) = (dtype(*left), dtype(*right)) else {
-                    return false;
-                };
-                // Other combinations can turn out not to be supported.
-                (left.is_primitive_numeric() && right.is_primitive_numeric())
-                    || (!op.is_arithmetic() && left == right && !left.is_nested())
-                    || (op.is_comparison() && left.is_decimal() && right.is_decimal())
-            },
-            AExpr::Cast {
-                expr,
-                dtype: to,
-                options,
-            } => dtype(*expr).is_some_and(|from| {
-                // Some casts are not supported, even if they are not strict.
-                let is_supported = |dtype: &DataType| is_plain(dtype) && !dtype.is_temporal();
-                keeps_all_values(&from, to)
-                    || (matches!(options, CastOptions::NonStrict)
-                        && is_supported(&from)
-                        && is_supported(to)
-                        && !(from.is_string() && to.is_bool()))
-            }),
-            AExpr::Function {
-                input, function, ..
-            } => {
-                let inputs: Option<Vec<_>> = input.iter().map(|e| dtype(e.node())).collect();
-                let Some(inputs) = inputs else {
-                    return false;
-                };
-                let literals: Vec<_> = input
-                    .iter()
-                    .map(|e| match exprs.get(e.node()) {
-                        AExpr::Literal(value) => Some(value),
-                        _ => None,
-                    })
-                    .collect();
-                #[cfg(feature = "is_in")]
-                if let IRFunctionExpr::Boolean(IRBooleanFunction::IsIn { needle_cast, .. }) =
-                    function
-                {
-                    let is_simple = needle_cast.is_none()
-                        && literals[1].is_some_and(|values| values.is_single_value())
-                        && matches!(&inputs[1], DataType::List(inner) if **inner == inputs[0])
-                        && is_plain(&inputs[0]);
-                    if !is_simple {
-                        return false;
-                    }
-                    // The other input is a list.
-                    stack.push(input[0].node());
-                    continue;
-                }
-                is_simple_function(function, &inputs, &literals)
-            },
-            _ => false,
-        };
-        if !is_simple {
+        if !is_simple_node(ae, schema, exprs, sees_rows) {
             return false;
         }
-        ae.children_rev(&mut stack);
+        match ae {
+            // The node covers the parameters of a function.
+            AExpr::Function { input, .. } => stack.extend(
+                (input.iter().map(ExprIR::node))
+                    .filter(|input| !matches!(exprs.get(*input), AExpr::Literal(_))),
+            ),
+            // The node covers the evaluation.
+            AExpr::Eval { expr, columns, .. } => {
+                stack.push(*expr);
+                stack.extend(columns.iter().map(ExprIR::node));
+            },
+            #[cfg(feature = "dtype-struct")]
+            AExpr::StructEval { expr, .. } => stack.push(*expr),
+            _ => ae.children_rev(&mut stack),
+        }
     }
     true
+}
+
+/// Whether a node of an expression is one that [`can_run_later`] describes, given that its inputs
+/// are.
+pub(super) fn is_simple_node(
+    ae: &AExpr,
+    schema: &Schema,
+    exprs: &Arena<AExpr>,
+    sees_rows: bool,
+) -> bool {
+    let ctx = ToFieldContext::new(exprs, schema);
+    let dtype = |node: Node| exprs.get(node).to_dtype(&ctx).ok();
+    match ae {
+        AExpr::Column(_) | AExpr::Ternary { .. } => true,
+        AExpr::Literal(value) => value.is_scalar(),
+        AExpr::BinaryExpr { left, op, right } => {
+            let (Some(left), Some(right)) = (dtype(*left), dtype(*right)) else {
+                return false;
+            };
+            // Other combinations can turn out not to be supported.
+            (left.is_primitive_numeric() && right.is_primitive_numeric())
+                || (!op.is_arithmetic() && left == right && !left.is_nested())
+                || (op.is_comparison() && left.is_decimal() && right.is_decimal())
+        },
+        AExpr::Cast {
+            expr,
+            dtype: to,
+            options,
+        } => dtype(*expr).is_some_and(|from| {
+            // Some casts are not supported, even if they are not strict.
+            let is_supported = |dtype: &DataType| is_plain(dtype) && !dtype.is_temporal();
+            keeps_all_values(&from, to)
+                || (matches!(options, CastOptions::NonStrict)
+                    && is_supported(&from)
+                    && is_supported(to)
+                    && !(from.is_string() && to.is_bool()))
+        }),
+        AExpr::Function {
+            input, function, ..
+        } => {
+            let inputs: Option<Vec<_>> = input.iter().map(|e| dtype(e.node())).collect();
+            let Some(inputs) = inputs else {
+                return false;
+            };
+            let literals: Vec<_> = input
+                .iter()
+                .map(|e| match exprs.get(e.node()) {
+                    AExpr::Literal(value) => Some(value),
+                    _ => None,
+                })
+                .collect();
+            #[cfg(feature = "is_in")]
+            if let IRFunctionExpr::Boolean(IRBooleanFunction::IsIn { needle_cast, .. }) = function {
+                return needle_cast.is_none()
+                    && literals[1].is_some_and(|values| values.is_single_value())
+                    && matches!(&inputs[1], DataType::List(inner) if **inner == inputs[0])
+                    && is_plain(&inputs[0]);
+            }
+            let are_scalars = || literals.iter().flatten().all(|value| value.is_scalar());
+            (is_simple_function(function, &inputs, &literals) && are_scalars())
+                || (sees_rows && is_running_function(function, &inputs, &literals) && are_scalars())
+                || fails_only_by_parameters(function, &inputs, &literals)
+        },
+        AExpr::Eval {
+            expr,
+            evaluation,
+            variant,
+            columns,
+        } => {
+            let Some(list) = dtype(*expr) else {
+                return false;
+            };
+            let schema = variant
+                .element_dtype(&list)
+                .and_then(|element| eval_schema(columns, element, schema, exprs));
+            schema.is_ok_and(|schema| is_simple_evaluation(*evaluation, variant, &schema, exprs))
+        },
+        #[cfg(feature = "dtype-struct")]
+        AExpr::StructEval {
+            expr, evaluation, ..
+        } => {
+            let Some(fields) = dtype(*expr) else {
+                return false;
+            };
+            let mut schema = schema.clone();
+            schema.insert(get_pl_structfields_name(), fields);
+            (evaluation.iter()).all(|e| can_run_later(e.node(), &schema, exprs, false))
+        },
+        // Only in the evaluation of the above.
+        #[cfg(feature = "dtype-struct")]
+        AExpr::StructField(_) => true,
+        _ => false,
+    }
 }
 
 /// The number of operations of a simple expression, or `None` if it can take much longer than
@@ -3732,7 +4054,14 @@ fn cheap_operations(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> Option
                         #[cfg(feature = "round_series")]
                         IRFunctionExpr::Floor
                         | IRFunctionExpr::Ceil
-                        | IRFunctionExpr::Round { .. } => true,
+                        | IRFunctionExpr::Clip { .. }
+                        | IRFunctionExpr::Round { .. }
+                        | IRFunctionExpr::Truncate { .. } => true,
+                        #[cfg(feature = "sign")]
+                        IRFunctionExpr::Sign => true,
+                        IRFunctionExpr::Negate
+                        | IRFunctionExpr::Pow(IRPowFunction::Sqrt)
+                        | IRFunctionExpr::ToPhysical => true,
                         _ => false,
                     }
             },
@@ -3782,7 +4111,7 @@ fn keeps_all_values(from: &DataType, to: &DataType) -> bool {
 }
 
 /// Whether this is a number, boolean, string, date or time.
-fn is_plain(dtype: &DataType) -> bool {
+pub(super) fn is_plain(dtype: &DataType) -> bool {
     dtype.is_primitive_numeric()
         || dtype.is_bool()
         || dtype.is_string()
@@ -3791,7 +4120,7 @@ fn is_plain(dtype: &DataType) -> bool {
 }
 
 /// Gets the dtypes of the inputs, and the values of those that are literals.
-fn is_simple_function(
+pub(super) fn is_simple_function(
     function: &IRFunctionExpr,
     inputs: &[DataType],
     literals: &[Option<&LiteralValue>],
@@ -3803,7 +4132,78 @@ fn is_simple_function(
         #[cfg(feature = "round_series")]
         IRFunctionExpr::Floor | IRFunctionExpr::Ceil => inputs[0].is_primitive_numeric(),
         #[cfg(feature = "round_series")]
-        IRFunctionExpr::Round { .. } => inputs[0].is_primitive_numeric(),
+        IRFunctionExpr::Round { .. } | IRFunctionExpr::Truncate { .. } => {
+            inputs[0].is_primitive_numeric()
+        },
+        #[cfg(feature = "round_series")]
+        IRFunctionExpr::RoundSF { digits } => *digits >= 1 && inputs[0].is_primitive_numeric(),
+        #[cfg(feature = "round_series")]
+        IRFunctionExpr::Clip { .. } => {
+            // The bounds must not need a cast that can fail.
+            let has_type = |(dtype, value): (&DataType, &Option<&LiteralValue>)| {
+                *dtype == inputs[0]
+                    || value.is_some_and(|value| {
+                        value.is_null()
+                            || (value.to_any_value())
+                                .is_some_and(|value| value.strict_cast(&inputs[0]).is_some())
+                    })
+            };
+            inputs[0].is_primitive_numeric() && inputs.iter().zip(literals).all(has_type)
+        },
+        #[cfg(feature = "sign")]
+        IRFunctionExpr::Sign => inputs[0].is_primitive_numeric(),
+        IRFunctionExpr::Negate => inputs[0].is_signed_integer() || inputs[0].is_float(),
+        IRFunctionExpr::Pow(IRPowFunction::Sqrt | IRPowFunction::Cbrt) => {
+            inputs[0].is_primitive_numeric()
+        },
+        IRFunctionExpr::Pow(IRPowFunction::Generic) => {
+            // An integer can only be raised to a power that is not negative.
+            inputs.iter().all(|dtype| dtype.is_primitive_numeric())
+                && (inputs.iter().any(|dtype| dtype.is_float())
+                    || matches!(
+                        inputs[1],
+                        DataType::UInt8 | DataType::UInt16 | DataType::UInt32
+                    )
+                    || literals[1].is_some_and(|value| {
+                        (value.extract_i64()).is_ok_and(|value| u32::try_from(value).is_ok())
+                    }))
+        },
+        #[cfg(feature = "trigonometry")]
+        IRFunctionExpr::Trigonometry(_) | IRFunctionExpr::Atan2 => {
+            inputs.iter().all(|dtype| dtype.is_primitive_numeric())
+        },
+        #[cfg(feature = "log")]
+        IRFunctionExpr::Log
+        | IRFunctionExpr::Log1p
+        | IRFunctionExpr::Exp
+        | IRFunctionExpr::Erf
+        | IRFunctionExpr::Erfc
+        | IRFunctionExpr::XLogY { .. } => inputs.iter().all(|dtype| dtype.is_primitive_numeric()),
+        #[cfg(feature = "bitwise")]
+        IRFunctionExpr::Bitwise(f) => {
+            use IRBitwiseFunction as F;
+            match f {
+                F::CountOnes
+                | F::CountZeros
+                | F::LeadingOnes
+                | F::LeadingZeros
+                | F::TrailingOnes
+                | F::TrailingZeros => inputs[0].is_integer() || inputs[0].is_bool(),
+                F::And | F::Or | F::Xor => false,
+            }
+        },
+        IRFunctionExpr::MaxHorizontal
+        | IRFunctionExpr::MinHorizontal
+        | IRFunctionExpr::SumHorizontal { .. }
+        | IRFunctionExpr::MeanHorizontal { .. } => {
+            inputs.iter().all(|dtype| dtype.is_primitive_numeric())
+        },
+        IRFunctionExpr::Coalesce => {
+            is_plain(&inputs[0]) && inputs.iter().all(|dtype| *dtype == inputs[0])
+        },
+        IRFunctionExpr::ToPhysical => is_plain(&inputs[0]),
+        #[cfg(feature = "row_hash")]
+        IRFunctionExpr::Hash(_) => is_plain(&inputs[0]),
         IRFunctionExpr::Boolean(f) => {
             use IRBooleanFunction as F;
             match f {
@@ -3811,6 +4211,14 @@ fn is_simple_function(
                 F::IsNan | F::IsNotNan | F::IsFinite | F::IsInfinite => inputs[0].is_float(),
                 F::Not | F::AllHorizontal | F::AnyHorizontal => {
                     inputs.iter().all(|dtype| dtype.is_bool())
+                },
+                #[cfg(feature = "is_close")]
+                F::IsClose {
+                    abs_tol, rel_tol, ..
+                } => {
+                    abs_tol.0 >= 0.0
+                        && (0.0..1.0).contains(&rel_tol.0)
+                        && inputs.iter().all(|dtype| dtype.is_primitive_numeric())
                 },
                 #[cfg(feature = "is_between")]
                 F::IsBetween { .. } => {
@@ -3858,6 +4266,18 @@ fn is_simple_function(
                         && (has_length || literals[2].is_some_and(|length| length.is_null()))
                 },
                 F::Head | F::Tail => number(1).is_some(),
+                #[cfg(feature = "string_reverse")]
+                F::Reverse => true,
+                #[cfg(feature = "string_normalize")]
+                F::Normalize { .. } => true,
+                #[cfg(feature = "string_encoding")]
+                F::HexEncode | F::Base64Encode => true,
+                #[cfg(feature = "regex")]
+                F::EscapeRegex => true,
+                #[cfg(feature = "regex")]
+                F::Find { literal, .. } => is_pattern(1, *literal),
+                #[cfg(feature = "regex")]
+                F::CountMatches(literal) => is_pattern(1, *literal),
                 _ => false,
             }
         },
@@ -3872,12 +4292,88 @@ fn is_simple_function(
                 F::Year | F::Quarter | F::Month | F::Week | F::WeekDay | F::Day | F::OrdinalDay => {
                     matches!(inputs, [DataType::Date | DataType::Datetime(_, _)])
                 },
+                F::Millennium | F::Century | F::IsLeapYear | F::IsoYear => {
+                    matches!(inputs, [DataType::Date | DataType::Datetime(_, None)])
+                },
                 F::Hour | F::Minute | F::Second | F::Date => {
                     matches!(inputs, [DataType::Datetime(_, _)])
                 },
+                F::Millisecond | F::Microsecond | F::Nanosecond => {
+                    matches!(inputs, [DataType::Datetime(_, None)])
+                },
+                F::TotalDays { .. }
+                | F::TotalHours { .. }
+                | F::TotalMinutes { .. }
+                | F::TotalSeconds { .. }
+                | F::TotalMilliseconds { .. }
+                | F::TotalMicroseconds { .. }
+                | F::TotalNanoseconds { .. } => matches!(inputs, [DataType::Duration(_)]),
                 _ => false,
             }
         },
+        _ => false,
+    }
+}
+
+/// Whether this computes each value from the rows up to there, or a few after that, in the way
+/// that [`can_run_later`] describes. Gets the same as [`is_simple_function`].
+fn is_running_function(
+    function: &IRFunctionExpr,
+    inputs: &[DataType],
+    literals: &[Option<&LiteralValue>],
+) -> bool {
+    let is_number = inputs[0].is_primitive_numeric();
+    let has_offset = || literals[1].is_some_and(|value| value.extract_i64().is_ok());
+    match function {
+        #[cfg(feature = "cum_agg")]
+        IRFunctionExpr::CumCount { reverse: false } => is_plain(&inputs[0]),
+        #[cfg(feature = "cum_agg")]
+        IRFunctionExpr::CumSum { reverse: false }
+        | IRFunctionExpr::CumProd { reverse: false }
+        | IRFunctionExpr::CumMin { reverse: false }
+        | IRFunctionExpr::CumMax { reverse: false } => is_number,
+        IRFunctionExpr::Shift => is_plain(&inputs[0]) && has_offset(),
+        #[cfg(feature = "diff")]
+        IRFunctionExpr::Diff(NullBehavior::Ignore) => is_number && has_offset(),
+        IRFunctionExpr::FillNullWithStrategy(
+            FillNullStrategy::Forward(_) | FillNullStrategy::Backward(_),
+        ) => is_plain(&inputs[0]),
+        #[cfg(feature = "interpolate")]
+        IRFunctionExpr::Interpolate(_) => is_number,
+        #[cfg(feature = "ewma")]
+        IRFunctionExpr::EwmMean { .. }
+        | IRFunctionExpr::EwmSum { .. }
+        | IRFunctionExpr::EwmStd { .. }
+        | IRFunctionExpr::EwmVar { .. } => inputs[0].is_float(),
+        #[cfg(feature = "rolling_window")]
+        IRFunctionExpr::RollingExpr { function, options } => {
+            use IRRollingFunction as F;
+            let is_known = match function {
+                F::Min | F::Max | F::Mean | F::Sum => true,
+                F::Quantile | F::Var | F::Std | F::Rank => true,
+                #[cfg(feature = "moment")]
+                F::Skew | F::Kurtosis => true,
+                _ => false,
+            };
+            let has_valid_parameters = match &options.fn_params {
+                Some(RollingFnParams::Quantile(params)) => (0.0..=1.0).contains(&params.prob),
+                // Seeded random ranks depend on the rows before.
+                Some(RollingFnParams::Rank { method, .. }) => {
+                    !matches!(method, RollingRankMethod::Random)
+                },
+                _ => true,
+            };
+            is_number
+                && is_known
+                && options.weights.is_none()
+                && (1..=1 << 16).contains(&options.window_size)
+                && options.min_samples <= options.window_size
+                && has_valid_parameters
+        },
+        #[cfg(feature = "rle")]
+        IRFunctionExpr::RLEID => is_plain(&inputs[0]),
+        #[cfg(feature = "peaks")]
+        IRFunctionExpr::PeakMin | IRFunctionExpr::PeakMax => is_number,
         _ => false,
     }
 }
@@ -4054,6 +4550,24 @@ impl Collected {
         }
     }
 
+    /// Sets the flags of the columns, given the schema. A compressed table only keeps those that tell
+    /// whether a column is sorted.
+    pub fn set_flags(&mut self, schema: &Schema, flags: &[Option<StatisticsFlags>]) {
+        for (i, (name, flags)) in schema.iter_names().zip(flags).enumerate() {
+            let Some(flags) = *flags else {
+                continue;
+            };
+            match self {
+                Self::Plain(df) => {
+                    // SAFETY: the column keeps its name and length.
+                    let columns = unsafe { df.columns_mut_retain_schema() };
+                    columns[i].set_flags(flags);
+                },
+                Self::Compressed(_) => self.set_sorted_flag(name, flags.is_sorted()),
+            }
+        }
+    }
+
     /// Stores those of these columns that have the same value in all rows as scalars.
     fn keep_scalars(&mut self, columns: &[MaybeScalar]) {
         for MaybeScalar { name, can_be_null } in columns {
@@ -4067,7 +4581,13 @@ impl Collected {
                         let height = df.height();
                         // SAFETY: the column keeps its name, type and length.
                         let columns = unsafe { df.columns_mut_retain_schema() };
-                        columns[i] = Column::new_scalar(name.clone(), value, height);
+                        columns[i] = if height == 1 {
+                            // Keeps the row too, which can be a long list.
+                            let s = std::mem::take(&mut columns[i]).take_materialized_series();
+                            ScalarColumn::unit_scalar_from_series(s).into()
+                        } else {
+                            Column::new_scalar(name.clone(), value, height)
+                        };
                     }
                 },
                 Self::Compressed(table) => {
@@ -4133,8 +4653,14 @@ fn collect_stored(
         .filter_map(|name| Some((name.clone(), sorted_flag(plan.lp_top, name, ir, exprs)?)))
         .collect();
     let scalars = scalar_columns(&plan, schema);
+    let height = chunks.values().next().map(|lengths| lengths.iter().sum());
+    let is_early = is_worth_compressing_early(&plan, schema, height, min_compressed_bytes);
     drop(plan);
-    let mut rows = match run_and_store(ldf, schema, can_stream, min_compressed_bytes)? {
+    let mut collector = Collector::new(min_compressed_bytes);
+    if is_early {
+        collector = collector.compress_early(schema);
+    }
+    let mut rows = match run_and_store(ldf, schema, can_stream, collector)? {
         Collected::Compressed(mut table) => {
             // The next operation adds to the memory that is in use now.
             release_unused_memory();
@@ -4152,6 +4678,40 @@ fn collect_stored(
     }
     rows.keep_scalars(&scalars);
     Ok(rows)
+}
+
+/// See [`Collector::compress_early`]. `height` is that of the result, if it is known.
+fn is_worth_compressing_early(
+    plan: &IRPlan,
+    schema: &Schema,
+    height: Option<usize>,
+    min_compressed_bytes: usize,
+) -> bool {
+    let is_text = |dtype: &DataType| matches!(dtype, DataType::String | DataType::Binary);
+    if let Some(height) = height {
+        let row_bytes: f64 = schema.iter_values().map(width).sum();
+        if height as f64 * row_bytes >= min_compressed_bytes as f64 {
+            return true;
+        }
+        if !schema.iter_values().any(is_text) {
+            return false;
+        }
+    }
+    is_slow(plan.lp_top, &plan.lp_arena)
+}
+
+/// Whether the rows take much longer to compute than to compress.
+fn is_slow(node: Node, ir: &Arena<IR>) -> bool {
+    match ir.get(node) {
+        IR::GroupBy { .. } | IR::Distinct { .. } | IR::Join { .. } | IR::Sort { .. } => true,
+        IR::Select { input, .. }
+        | IR::HStack { input, .. }
+        | IR::Filter { input, .. }
+        | IR::Slice { input, .. }
+        | IR::SimpleProjection { input, .. } => is_slow(*input, ir),
+        IR::MapFunction { input, .. } => is_slow(*input, ir),
+        _ => false,
+    }
 }
 
 /// A column that the in-memory engine has as a scalar if all of its values are equal.
@@ -4203,12 +4763,12 @@ fn run_and_store(
     ldf: LazyFrame,
     schema: &Schema,
     can_stream: bool,
-    min_compressed_bytes: usize,
+    collector: Collector,
 ) -> PolarsResult<Collected> {
     let can_compress = can_compress(schema);
     if !can_compress || !can_stream {
         let df = ldf.collect()?;
-        let is_small = df.estimated_size(false) < min_compressed_bytes;
+        let is_small = df.estimated_size(false) < collector.min_compressed_bytes;
         let rows = Collected::Plain(df);
         return Ok(if !can_compress || is_small {
             rows
@@ -4217,30 +4777,11 @@ fn run_and_store(
         });
     }
 
-    #[derive(Default)]
-    struct Sink {
-        /// The first frames, until they are large enough.
-        frames: Vec<DataFrame>,
-        bytes: usize,
-        builder: Option<CompressedTableBuilder>,
-    }
-
-    let sink = Arc::new(Mutex::new(Sink::default()));
+    let collector = Arc::new(Mutex::new(Some(collector)));
     let callback = {
-        let sink = sink.clone();
+        let collector = collector.clone();
         PlanCallback::new(move |df: DataFrame| {
-            let mut sink = sink.lock().unwrap();
-            if let Some(builder) = &mut sink.builder {
-                builder.push(df);
-                return Ok(false);
-            }
-            sink.bytes += df.estimated_size(false);
-            sink.frames.push(df);
-            if sink.bytes >= min_compressed_bytes {
-                let mut builder = CompressedTableBuilder::default();
-                sink.frames.drain(..).for_each(|df| builder.push(df));
-                sink.builder = Some(builder);
-            }
+            collector.lock().unwrap().as_mut().unwrap().push(df);
             Ok(false)
         })
     };
@@ -4253,12 +4794,324 @@ fn run_and_store(
     };
     ldf.sink_batches(callback, true, batch_rows)?
         .collect_with_engine(Engine::Streaming)?;
-    let sink = std::mem::take(&mut *sink.lock().unwrap());
-    Ok(match sink.builder {
-        Some(builder) => Collected::Compressed(builder.finish()),
-        None if sink.frames.is_empty() => Collected::Plain(DataFrame::empty_with_schema(schema)),
-        None => Collected::Plain(accumulate_dataframes_vertical(sink.frames)?),
-    })
+    let collector = collector.lock().unwrap().take().unwrap();
+    collector.finish(schema)
+}
+
+/// Collects the result of a query of the user.
+struct QueryRows {
+    schema: SchemaRef,
+    collector: Arc<Mutex<Option<Collector>>>,
+}
+
+impl QueryRows {
+    /// Lets the engine send the result here. Returns `None` if the plan has no single result that
+    /// can be compressed.
+    fn replace_sink(plan: &mut IRPlan, min_bytes: usize) -> Option<Self> {
+        let IR::Sink { input, payload } = plan.lp_arena.get(plan.lp_top) else {
+            return None;
+        };
+        let schema = IR::schema(plan.lp_arena.get(*input), &plan.lp_arena).into_owned();
+        if !matches!(payload, SinkTypeIR::Memory) || schema.is_empty() || !can_compress(&schema) {
+            return None;
+        }
+        let mut collector = Collector::with_flags(min_bytes);
+        if is_slow(*input, &plan.lp_arena) {
+            collector = collector.compress_early(&schema);
+        }
+        let collector = Arc::new(Mutex::new(Some(collector)));
+        let function = {
+            let collector = collector.clone();
+            PlanCallback::new(move |df: DataFrame| {
+                collector.lock().unwrap().as_mut().unwrap().push(df);
+                Ok(false)
+            })
+        };
+        let sink = SinkTypeIR::Callback(CallbackSinkType {
+            function,
+            maintain_order: true,
+            // The frames are those that `collect` puts together.
+            chunk_size: None,
+        });
+        if let IR::Sink { payload, .. } = plan.lp_arena.get_mut(plan.lp_top) {
+            *payload = sink;
+        }
+        Some(Self { schema, collector })
+    }
+
+    fn finish(self) -> PolarsResult<Collected> {
+        let collector = self.collector.lock().unwrap().take().unwrap();
+        let mut rows = collector.finish(&self.schema)?;
+        match &mut rows {
+            // The next operation adds to the memory that is in use now.
+            Collected::Compressed(_) => release_unused_memory(),
+            Collected::Plain(df) => df.materialize_dictionary_columns(),
+        }
+        Ok(rows)
+    }
+}
+
+/// Finds out how columns are flagged as sorted once frames are appended to each other.
+#[derive(Default)]
+struct SortedFlags {
+    /// The rows of each column that decide about it.
+    columns: Vec<Series>,
+}
+
+impl SortedFlags {
+    fn push(&mut self, df: &DataFrame) {
+        if df.height() == 0 {
+            return;
+        }
+        if self.columns.is_empty() {
+            let columns = df.columns().iter();
+            self.columns = columns.map(ends).collect();
+            return;
+        }
+        for (rows, column) in self.columns.iter_mut().zip(df.columns()) {
+            if rows.len() > 1 && !rows.has_nulls() && rows.is_sorted_flag() == IsSorted::Not {
+                continue;
+            }
+            rows.append(&ends(column))
+                .expect("all frames have the same columns");
+            *rows = ends(&std::mem::take(rows).into_column());
+        }
+    }
+
+    fn finish(self) -> impl Iterator<Item = (PlSmallStr, IsSorted)> {
+        let columns = self.columns.into_iter();
+        let flags = columns.map(|s| (s.name().clone(), s.is_sorted_flag()));
+        flags.filter(|(_, sorted)| *sorted != IsSorted::Not)
+    }
+}
+
+/// Returns the first and last row, and the first and last one that are not null, flagged as
+/// `column`, which has rows.
+fn ends(column: &Column) -> Series {
+    let rows = [
+        Some(0),
+        column.first_non_null(),
+        column.last_non_null(),
+        Some(column.len() - 1),
+    ];
+    let mut rows: Vec<_> = (rows.into_iter().flatten())
+        .map(|row| row as IdxSize)
+        .collect();
+    rows.dedup();
+    // SAFETY: these are rows of the column.
+    let ends = unsafe { column.take_slice_unchecked(&rows) };
+    let mut ends = ends.take_materialized_series();
+    ends.set_sorted_flag(column.is_sorted_flag());
+    ends
+}
+
+/// Whether this is a DataFrame without columns, as in `pl.select`.
+fn is_without_columns(plan: &DslPlan) -> bool {
+    matches!(plan, DslPlan::DataFrameScan { df, .. } if df.width() == 0)
+}
+
+/// Whether this expression makes a range with many values, and does not depend on any column. Then
+/// it takes less memory to make the values one after another.
+#[cfg(feature = "range")]
+fn is_long_range(expr: &Expr) -> bool {
+    const MIN_ROWS: f64 = (1 << 20) as f64;
+
+    let (input, function) = match expr {
+        Expr::Alias(expr, _) => return is_long_range(expr),
+        Expr::Function {
+            input,
+            function: FunctionExpr::Range(function),
+        } => (input, function),
+        _ => return false,
+    };
+    // The type in which the arguments are compared, and the distance between two values in it.
+    let (dtype, step) = match function {
+        RangeFunction::IntRange { step, .. } => (DataType::Float64, *step as f64),
+        RangeFunction::LinearSpace { .. } => (DataType::Float64, 1.0),
+        #[cfg(feature = "dtype-date")]
+        RangeFunction::DateRange {
+            interval: Some(interval),
+            ..
+        } => {
+            let dtype = DataType::Datetime(TimeUnit::Milliseconds, None);
+            (dtype, interval.duration_ms() as f64)
+        },
+        #[cfg(feature = "dtype-datetime")]
+        RangeFunction::DatetimeRange {
+            interval: Some(interval),
+            ..
+        } => {
+            let dtype = DataType::Datetime(TimeUnit::Milliseconds, None);
+            (dtype, interval.duration_ms() as f64)
+        },
+        #[cfg(feature = "dtype-time")]
+        RangeFunction::TimeRange { interval, .. } => {
+            (DataType::Time, interval.duration_ns() as f64)
+        },
+        _ => return false,
+    };
+    let args = (input.iter().enumerate()).map(|(i, arg)| {
+        let arg = arg.clone().cast(dtype.clone()).to_physical();
+        arg.cast(DataType::Float64)
+            .alias(format_pl_smallstr!("{i}"))
+    });
+    let args = DataFrame::empty().lazy().select(args.collect::<Vec<_>>());
+    // Running the plan raises the error, if there is one.
+    let Some(args) = args.collect().ok().filter(|args| args.height() == 1) else {
+        return false;
+    };
+    let arg = |i: usize| args.columns()[i].get(0).ok()?.extract::<f64>();
+    let length = match function {
+        RangeFunction::LinearSpace { .. } => arg(2),
+        _ => arg(1).zip(arg(0)).map(|(end, start)| (end - start) / step),
+    };
+    length.is_some_and(|length| length >= MIN_ROWS)
+}
+
+#[cfg(not(feature = "range"))]
+fn is_long_range(_expr: &Expr) -> bool {
+    false
+}
+
+/// Collects frames that follow each other. They are compressed once they take up some memory.
+pub struct Collector {
+    /// Smaller results are not compressed.
+    min_compressed_bytes: usize,
+    /// The size from which on frames are compressed as they arrive, at most `min_compressed_bytes`.
+    /// If all of them turn out to be smaller, they are decompressed in the end.
+    compress_from: usize,
+    /// The first frames, until they are large enough.
+    frames: Vec<DataFrame>,
+    /// The size of all frames until it reaches `min_compressed_bytes`.
+    bytes: usize,
+    /// The heights of these.
+    heights: Vec<usize>,
+    builder: Option<CompressedTableBuilder>,
+    /// To flag the result as if the frames were appended to each other.
+    flags: Option<SortedFlags>,
+    /// Whether this is of use for compressed results.
+    has_flags: bool,
+}
+
+impl Collector {
+    /// A collector for frames whose sorted flags do not matter, as they are set later.
+    pub fn new(min_compressed_bytes: usize) -> Self {
+        Self {
+            min_compressed_bytes,
+            compress_from: min_compressed_bytes,
+            frames: Vec::new(),
+            bytes: 0,
+            heights: Vec::new(),
+            builder: None,
+            flags: None,
+            has_flags: false,
+        }
+    }
+
+    /// A collector that flags columns as sorted like appending the frames to each other does.
+    pub fn with_flags(min_compressed_bytes: usize) -> Self {
+        Self {
+            flags: Some(SortedFlags::default()),
+            has_flags: true,
+            ..Self::new(min_compressed_bytes)
+        }
+    }
+
+    /// Compresses the first frames too, before it is known whether the result is large enough. This
+    /// is for results that are large in all likelihood, or that take much longer to compute than to
+    /// decompress.
+    pub fn compress_early(mut self, schema: &Schema) -> Self {
+        // Blocks do not keep the flags of the values in nested types.
+        if !schema.iter_values().any(|dtype| dtype.is_nested()) {
+            self.compress_from = self.min_compressed_bytes / 16;
+            self.flags.get_or_insert_default();
+        }
+        self
+    }
+
+    pub fn push(&mut self, mut df: DataFrame) {
+        if let Some(flags) = &mut self.flags {
+            flags.push(&df);
+        }
+        if self.is_small() {
+            df = without_unused_bytes(df);
+            self.bytes += df.estimated_size(false);
+            self.heights.push(df.height());
+        }
+        if let Some(builder) = &mut self.builder {
+            builder.push(df);
+            return;
+        }
+        self.frames.push(df);
+        // A single row would have to be decompressed as a whole for every use.
+        let has_rows = || self.frames.iter().map(DataFrame::height).sum::<usize>() > 1;
+        if self.bytes >= self.compress_from && has_rows() {
+            let mut builder = CompressedTableBuilder::default();
+            self.frames.drain(..).for_each(|df| builder.push(df));
+            self.builder = Some(builder);
+        }
+    }
+
+    fn is_small(&self) -> bool {
+        self.bytes < self.min_compressed_bytes
+    }
+
+    pub fn finish(self, schema: &Schema) -> PolarsResult<Collected> {
+        let is_small = self.is_small();
+        let flags = self.flags.into_iter().flat_map(SortedFlags::finish);
+        Ok(match self.builder {
+            Some(builder) if is_small => {
+                let df = builder.decompress()?;
+                let lengths: Arc<[usize]> = self.heights.into();
+                let names = schema.iter_names().cloned();
+                let chunks = names.map(|name| (name, lengths.clone())).collect();
+                let mut rows = Collected::Plain(match_all_chunks(df, &chunks)?);
+                for (name, sorted) in flags {
+                    rows.set_sorted_flag(&name, sorted);
+                }
+                rows
+            },
+            Some(builder) => {
+                let mut rows = Collected::Compressed(builder.finish());
+                for (name, sorted) in flags.filter(|_| self.has_flags) {
+                    rows.set_sorted_flag(&name, sorted);
+                }
+                rows
+            },
+            None if self.frames.is_empty() => {
+                Collected::Plain(DataFrame::empty_with_schema(schema))
+            },
+            None => Collected::Plain(accumulate_dataframes_vertical(self.frames)?),
+        })
+    }
+}
+
+/// Copies strings that are in much larger buffers, as is the case for a few rows of a file.
+fn without_unused_bytes(df: DataFrame) -> DataFrame {
+    let height = df.height();
+    let columns = df.into_columns().into_iter().map(|column| {
+        let Column::Series(series) = &column else {
+            return column;
+        };
+        if !matches!(series.dtype(), DataType::String | DataType::Binary) {
+            return column;
+        }
+        let mut series = column.take_materialized_series();
+        // SAFETY: the values stay the same.
+        for chunk in unsafe { series.chunks_mut() } {
+            let array = chunk.as_any_mut();
+            if let Some(array) = array.downcast_mut::<Utf8ViewArray>() {
+                let empty = Utf8ViewArray::new_empty(array.dtype().clone());
+                *array = std::mem::replace(array, empty).maybe_gc();
+            } else if let Some(array) = array.downcast_mut::<BinaryViewArray>() {
+                let empty = BinaryViewArray::new_empty(array.dtype().clone());
+                *array = std::mem::replace(array, empty).maybe_gc();
+            }
+        }
+        series.into_column()
+    });
+    // SAFETY: only the bytes of strings are elsewhere.
+    unsafe { DataFrame::new_unchecked(height, columns.collect()) }
 }
 
 impl DerivedColumns {

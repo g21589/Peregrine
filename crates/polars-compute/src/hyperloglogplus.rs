@@ -76,17 +76,15 @@ where
         }
     }
 
-    #[inline]
-    fn hash_value(&self, obj: &T) -> u64 {
-        SEED.hash_one(obj)
+    /// Returns one for values of another type that keeps what was added.
+    pub fn for_type<U: Hash + ?Sized>(self) -> HyperLogLog<U> {
+        HyperLogLog::new_with_registers(self.registers)
     }
 
     /// Adds an element to the HyperLogLog.
     pub fn add(&mut self, obj: &T) {
-        let hash = self.hash_value(obj);
-        let index = (hash & HLL_P_MASK) as usize;
-        let p = ((hash >> HLL_P) | (1_u64 << HLL_Q)).trailing_zeros() + 1;
-        self.registers[index] = self.registers[index].max(p as u8);
+        let (index, p) = register_of(obj);
+        self.registers[index] = self.registers[index].max(p);
     }
 
     /// Get the register histogram (each value in register index into
@@ -116,16 +114,47 @@ where
 
     /// Guess the number of unique elements seen by the HyperLogLog.
     pub fn count(&self) -> usize {
-        let histogram = self.get_histogram();
-        let m = NUM_REGISTERS as f64;
-        let mut z = m * hll_tau((m - histogram[HLL_Q + 1] as f64) / m);
-        for i in histogram[1..=HLL_Q].iter().rev() {
-            z += *i as f64;
-            z *= 0.5;
-        }
-        z += m * hll_sigma(histogram[0] as f64 / m);
-        (0.5 / 2_f64.ln() * m * m / z).round() as usize
+        count_of_histogram(&self.get_histogram())
     }
+}
+
+/// The register of a value, and the least that it holds after the value was added.
+#[inline]
+fn register_of<T: Hash + ?Sized>(value: &T) -> (usize, u8) {
+    let hash = SEED.hash_one(value);
+    let index = (hash & HLL_P_MASK) as usize;
+    let p = ((hash >> HLL_P) | (1_u64 << HLL_Q)).trailing_zeros() + 1;
+    (index, p as u8)
+}
+
+/// As [`HyperLogLog::count`] of one with these values, but faster if there are only a few hundred.
+pub fn count_few<T: Hash>(values: impl Iterator<Item = T>) -> usize {
+    // The registers that are not empty, each with the largest value first.
+    let registers = values.map(|value| {
+        let (index, p) = register_of(&value);
+        ((index as u32) << 8) | (u8::MAX - p) as u32
+    });
+    let mut registers: Vec<u32> = registers.collect();
+    registers.sort_unstable();
+    registers.dedup_by_key(|register| *register >> 8);
+    let mut histogram = [0; HLL_Q + 2];
+    histogram[0] = (NUM_REGISTERS - registers.len()) as u32;
+    for register in registers {
+        histogram[(u8::MAX - register as u8) as usize] += 1;
+    }
+    count_of_histogram(&histogram)
+}
+
+/// Guesses the number of unique elements from the number of registers with each value.
+fn count_of_histogram(histogram: &[u32; HLL_Q + 2]) -> usize {
+    let m = NUM_REGISTERS as f64;
+    let mut z = m * hll_tau((m - histogram[HLL_Q + 1] as f64) / m);
+    for i in histogram[1..=HLL_Q].iter().rev() {
+        z += *i as f64;
+        z *= 0.5;
+    }
+    z += m * hll_sigma(histogram[0] as f64 / m);
+    (0.5 / 2_f64.ln() * m * m / z).round() as usize
 }
 
 /// Helper function sigma as defined in
@@ -209,7 +238,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{HyperLogLog, NUM_REGISTERS};
+    use super::{HyperLogLog, NUM_REGISTERS, count_few};
 
     fn compare_with_delta(got: usize, expected: usize) {
         let expected = expected as f64;
@@ -270,6 +299,18 @@ mod tests {
         let mut hll = HyperLogLog::<u64>::new();
         hll.add(&1);
         assert_eq!(hll.count(), 1);
+    }
+
+    #[test]
+    fn test_count_few() {
+        for n in [0, 1, 2, 10, 63, 64, 65, 500, 100_000] {
+            for modulo in [1, 7, 100, 1_000_000] {
+                let values: Vec<u64> = (0..n).map(|i| i % modulo).collect();
+                let mut hll = HyperLogLog::<u64>::new();
+                hll.extend(&values);
+                assert_eq!(count_few(values.into_iter()), hll.count());
+            }
+        }
     }
 
     #[test]
