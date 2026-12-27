@@ -45,6 +45,13 @@ pub trait AnonymousScan: Send + Sync {
     fn allows_offset_pushdown(&self) -> bool {
         false
     }
+    /// Specify if the rows are stored, so that scanning them again costs nothing and returns the
+    /// same ones.
+    ///
+    /// Defaults to `false`
+    fn is_stored(&self) -> bool {
+        false
+    }
 }
 
 impl Debug for dyn AnonymousScan {

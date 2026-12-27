@@ -118,7 +118,7 @@ from pereg.exceptions import (
 from pereg.functions import col, lit
 from pereg.interchange.protocol import CompatLevel
 from pereg.schema import Schema
-from pereg.selectors import _expand_selector_dicts, _expand_selectors
+from pereg.selectors import _expand_selector_dicts, _expand_selectors, by_name
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
     from pereg._plr import PyDataFrame
@@ -5533,7 +5533,8 @@ class DataFrame(PolarsObject):
             if _deferred.can_add(self, [column]):
                 names = self.columns
                 names.insert(index, column.name)
-                self._replace_contents(self.with_columns(column).select(names))
+                df = self.with_columns(column)
+                self._replace_contents(df.select(by_name(names)))
             else:
                 self._df.insert_column(index, column._s)
         else:
@@ -10473,10 +10474,11 @@ class DataFrame(PolarsObject):
         groups = None
         if self._deferred is not None and set(by_parsed) <= set(self.columns):
             keys = [F.col(name) for name in by_parsed]
-            groups = _deferred.sort_by_group(self, keys)
+            by_names = set(by_parsed)
+            columns = [c for c in self.columns if include_key or c not in by_names]
+            groups = _deferred.sort_by_group(self, keys, columns, keep_flags="always")
         if groups is not None:
             rows, group_keys = groups
-            rows = rows if include_key else rows.drop(by_parsed)
             partitions = list(_deferred.parts(rows, group_keys.to_series(-1)))
         else:
             partitions = [
@@ -12609,11 +12611,15 @@ class DataFrame(PolarsObject):
         │ 10  ┆ 12  │
         └─────┴─────┘
         """
+        df = self
         if (deferred := self._deferred) is not None:
-            for name in self.columns:
-                yield _deferred_series.column(deferred, name)
-            return
-        for s in self._df.get_columns():
+            if not isinstance(deferred, _deferred.Part):
+                for name in self.columns:
+                    yield _deferred_series.column(deferred, name)
+                return
+            # Reading the columns of a group together is faster.
+            df = self._from_pydf(deferred.contents())
+        for s in df._df.get_columns():
             yield wrap_s(s)
 
     def iter_slices(self, n_rows: int = 10_000) -> Iterator[DataFrame]:

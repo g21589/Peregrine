@@ -317,6 +317,7 @@ def column(source: Deferred, name: str) -> Series:
     if (
         dtype is None
         or dtype == Object
+        or isinstance(source, _deferred.Part)
         or source._contents is not None
         # These names have a meaning in expressions.
         or name == "*"

@@ -20,6 +20,7 @@ use polars_parquet::parquet::encoding::bitpacked::{Unpackable, encode};
 use polars_utils::aliases::PlRandomState;
 use polars_utils::hashing::folded_multiply;
 use polars_utils::mem::prefetch::prefetch_l1;
+use polars_utils::vec::PushUnchecked;
 
 const BLOCK_BITS: usize = 10;
 const BLOCK: usize = 1 << BLOCK_BITS;
@@ -38,6 +39,74 @@ const PREFETCH_VALUE: usize = 16;
 pub struct RowRef {
     pub chunk: u32,
     pub row: u32,
+}
+
+/// Rows to read from a list of chunks.
+#[derive(Clone, Copy, Debug)]
+pub enum Rows<'a> {
+    /// Rows in no order.
+    Single(&'a [RowRef]),
+    /// Numbers of rows in their chunks, of which many that follow each other are in the same chunk.
+    /// This is faster.
+    Runs(&'a [u32], &'a [RowRun]),
+}
+
+/// Rows that are in the same chunk.
+#[derive(Clone, Copy, Debug)]
+pub struct RowRun {
+    pub chunk: u32,
+    /// The number of rows up to the end of this run.
+    pub end: u32,
+}
+
+impl Rows<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Single(rows) => rows.len(),
+            Self::Runs(rows, _) => rows.len(),
+        }
+    }
+
+    /// Calls `f` with the number of the chunk, the chunk and the number of the row there, for every
+    /// row. Loads the values of the rows after it into the cache, which are in these integers.
+    ///
+    /// # Safety
+    /// The rows must be in-bounds.
+    #[inline(always)]
+    unsafe fn for_each<T>(
+        &self,
+        chunks: &[&T],
+        ints: impl Fn(&T) -> &Ints,
+        mut f: impl FnMut(usize, &T, usize),
+    ) {
+        match self {
+            Self::Single(rows) => {
+                for (i, at) in rows.iter().enumerate() {
+                    unsafe {
+                        prefetch(rows, i, |chunk| ints(chunks.get_unchecked(chunk)));
+                        let chunk = at.chunk as usize;
+                        f(chunk, chunks.get_unchecked(chunk), at.row as usize);
+                    }
+                }
+            },
+            Self::Runs(rows, runs) => {
+                let mut start = 0;
+                for run in *runs {
+                    let rows = &rows[start..run.end as usize];
+                    start = run.end as usize;
+                    let chunk = unsafe { chunks.get_unchecked(run.chunk as usize) };
+                    let ints = ints(chunk);
+                    for (i, row) in rows.iter().enumerate() {
+                        if let Some(row) = rows.get(i + PREFETCH_VALUE) {
+                            // The place is in the cache already, as few blocks are used.
+                            unsafe { ints.prefetch_value(*row as usize) };
+                        }
+                        f(run.chunk as usize, chunk, *row as usize);
+                    }
+                }
+            },
+        }
+    }
 }
 
 /// Integers of up to 64 bits, by their bits.
@@ -435,19 +504,20 @@ impl CompressedPrimitive {
     /// The rows must be in-bounds.
     pub unsafe fn take<T: Packable>(
         chunks: &[&Self],
-        rows: &[RowRef],
+        rows: Rows,
         dtype: ArrowDataType,
     ) -> PrimitiveArray<T> {
-        let values: Vec<T> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, at)| unsafe {
-                prefetch(rows, i, |chunk| &chunks.get_unchecked(chunk).values);
-                let chunk = chunks.get_unchecked(at.chunk as usize);
-                let (bits, num_decimals) = chunk.values.get_unchecked(at.row as usize);
-                T::decode(bits, num_decimals)
-            })
-            .collect();
+        let mut values: Vec<T> = Vec::with_capacity(rows.len());
+        unsafe {
+            rows.for_each(
+                chunks,
+                |chunk| &chunk.values,
+                |_, chunk, row| {
+                    let (bits, num_decimals) = chunk.values.get_unchecked(row);
+                    values.push_unchecked(T::decode(bits, num_decimals));
+                },
+            )
+        };
         let validity = unsafe { take_validity(chunks, rows, |chunk| chunk.validity.as_ref()) };
         PrimitiveArray::new(dtype, values.into(), validity)
     }
@@ -472,18 +542,48 @@ pub fn validity_size(validity: Option<&Bitmap>) -> usize {
 /// The rows must be in-bounds.
 pub unsafe fn take_validity<T>(
     chunks: &[&T],
-    rows: &[RowRef],
+    rows: Rows,
     validity: impl Fn(&T) -> Option<&Bitmap>,
 ) -> Option<Bitmap> {
     let validities: Vec<_> = chunks.iter().map(|chunk| validity(chunk)).collect();
     if validities.iter().all(|v| v.is_none()) {
         return None;
     }
-    let is_valid = |at: &RowRef| unsafe {
-        validities[at.chunk as usize].is_none_or(|v| v.get_bit_unchecked(at.row as usize))
-    };
-    let out: Bitmap = rows.iter().map(is_valid).collect();
+    let out = unsafe { take_bits(&validities, rows) };
     (out.unset_bits() > 0).then_some(out)
+}
+
+/// Reads rows of bitmaps. Those that are missing have only ones.
+///
+/// # Safety
+/// The rows must be in-bounds.
+pub unsafe fn take_bits(chunks: &[Option<&Bitmap>], rows: Rows) -> Bitmap {
+    match rows {
+        Rows::Single(rows) => {
+            let bit = |at: &RowRef| unsafe {
+                chunks[at.chunk as usize].is_none_or(|v| v.get_bit_unchecked(at.row as usize))
+            };
+            rows.iter().map(bit).collect()
+        },
+        Rows::Runs(rows, runs) => {
+            let mut out = BitmapBuilder::with_capacity(rows.len());
+            let mut start = 0;
+            for run in runs {
+                let rows = &rows[start..run.end as usize];
+                start = run.end as usize;
+                match chunks[run.chunk as usize] {
+                    None => out.extend_constant(rows.len(), true),
+                    Some(bits) => {
+                        for row in rows {
+                            // SAFETY: there is space for all rows.
+                            unsafe { out.push_unchecked(bits.get_bit_unchecked(*row as usize)) };
+                        }
+                    },
+                }
+            }
+            out.freeze()
+        },
+    }
 }
 
 /// Strings or binary values.
@@ -1035,7 +1135,8 @@ impl CompressedBinary {
                     // This is the way that can use several buffers.
                     let rows = (0..self.len as u32).map(|row| RowRef { chunk: 0, row });
                     // SAFETY: these are all rows.
-                    return unsafe { Self::take(&[self], &rows.collect::<Vec<_>>()) };
+                    let rows: Vec<_> = rows.collect();
+                    return unsafe { Self::take(&[self], Rows::Single(&rows)) };
                 }
                 template.decompress(numbers)
             },
@@ -1065,50 +1166,47 @@ impl CompressedBinary {
     ///
     /// # Safety
     /// The rows must be in-bounds.
-    pub unsafe fn take(chunks: &[&Self], rows: &[RowRef]) -> BinaryViewArray {
+    pub unsafe fn take(chunks: &[&Self], rows: Rows) -> BinaryViewArray {
         let validity = unsafe { take_validity(chunks, rows, |chunk| chunk.validity.as_ref()) };
         let mut out = ViewBuilder::new(rows.len());
         // The position in the output of the first buffer of the dictionary of a chunk.
         let mut first_buffer: Vec<Option<u32>> = vec![None; chunks.len()];
-        for (row, at) in rows.iter().enumerate() {
-            unsafe { prefetch(rows, row, |chunk| chunks.get_unchecked(chunk).values.ints()) };
-            let (chunk, i) = (at.chunk as usize, at.row as usize);
-            match unsafe { &chunks.get_unchecked(chunk).values } {
-                BinaryValues::Dictionary(codes, dictionary) => unsafe {
-                    let (code, _) = codes.get_unchecked(i);
-                    let mut view = *dictionary.views().get_unchecked(code as usize);
-                    if !view.is_inline() {
-                        view.buffer_idx += *first_buffer[chunk]
-                            .get_or_insert_with(|| out.push_buffers(dictionary.data_buffers()));
-                    }
-                    out.push_view(view);
-                },
-                BinaryValues::Numbers(template, numbers) => {
-                    let (number, _) = unsafe { numbers.get_unchecked(i) };
-                    if template.is_inline() {
-                        out.push_view(template.inline_view(number));
-                    } else {
-                        let len = template.bytes.len();
-                        out.push_with(len, |bytes| {
-                            let value = bytes.write_copy_of_slice(&template.bytes);
-                            template.write_digits(number, value);
-                            len
-                        });
-                    }
-                },
-                BinaryValues::Bytes(offsets, bytes, symbols) => {
-                    let value = unsafe {
-                        let (start, _) = offsets.get_unchecked(i);
-                        let (end, _) = offsets.get_unchecked(i + 1);
-                        bytes.get_unchecked(start as usize..end as usize)
-                    };
-                    match symbols {
-                        None => out.push_value(value),
-                        Some(symbols) => symbols.decompress(value, &mut out),
-                    }
-                },
-            }
-        }
+        let push = |chunk: usize, this: &Self, i: usize| match &this.values {
+            BinaryValues::Dictionary(codes, dictionary) => unsafe {
+                let (code, _) = codes.get_unchecked(i);
+                let mut view = *dictionary.views().get_unchecked(code as usize);
+                if !view.is_inline() {
+                    view.buffer_idx += *first_buffer[chunk]
+                        .get_or_insert_with(|| out.push_buffers(dictionary.data_buffers()));
+                }
+                out.push_view(view);
+            },
+            BinaryValues::Numbers(template, numbers) => {
+                let (number, _) = unsafe { numbers.get_unchecked(i) };
+                if template.is_inline() {
+                    out.push_view(template.inline_view(number));
+                } else {
+                    let len = template.bytes.len();
+                    out.push_with(len, |bytes| {
+                        let value = bytes.write_copy_of_slice(&template.bytes);
+                        template.write_digits(number, value);
+                        len
+                    });
+                }
+            },
+            BinaryValues::Bytes(offsets, bytes, symbols) => {
+                let value = unsafe {
+                    let (start, _) = offsets.get_unchecked(i);
+                    let (end, _) = offsets.get_unchecked(i + 1);
+                    bytes.get_unchecked(start as usize..end as usize)
+                };
+                match symbols {
+                    None => out.push_value(value),
+                    Some(symbols) => symbols.decompress(value, &mut out),
+                }
+            },
+        };
+        unsafe { rows.for_each(chunks, |chunk| chunk.values.ints(), push) };
         out.finish(validity)
     }
 
@@ -1254,6 +1352,27 @@ mod tests {
             .collect()
     }
 
+    /// The same rows in runs, and as places.
+    fn some_runs(lens: [usize; 2]) -> (Vec<RowRef>, Vec<u32>, Vec<RowRun>) {
+        let mut rows = some_rows(lens);
+        for (i, rows) in rows.chunks_mut(1000).enumerate() {
+            rows.sort_unstable_by_key(|at| ((at.chunk + i as u32) % 2, at.row));
+        }
+        let mut runs: Vec<RowRun> = Vec::new();
+        for (i, at) in rows.iter().enumerate() {
+            let end = i as u32 + 1;
+            match runs.last_mut() {
+                Some(run) if run.chunk == at.chunk => run.end = end,
+                _ => runs.push(RowRun {
+                    chunk: at.chunk,
+                    end,
+                }),
+            }
+        }
+        let numbers = rows.iter().map(|at| at.row).collect();
+        (rows, numbers, runs)
+    }
+
     fn roundtrip<T: Packable>(values: Vec<Option<T>>) -> usize {
         let array = PrimitiveArray::from_iter(values);
         let compressed = CompressedPrimitive::new(&array);
@@ -1268,13 +1387,20 @@ mod tests {
 
         let other = array.clone().sliced(array.len() / 3, array.len() / 2);
         let chunks = [&compressed, &CompressedPrimitive::new(&other)];
-        let rows = some_rows([array.len(), other.len()]);
-        let taken: PrimitiveArray<T> =
-            unsafe { CompressedPrimitive::take(&chunks, &rows, array.dtype().clone()) };
-        for (i, at) in rows.iter().enumerate() {
-            let expected = [&array, &other][at.chunk as usize];
-            assert_eq!(bits(&taken, i), bits(expected, at.row as usize));
-        }
+        let lens = [array.len(), other.len()];
+        let check = |places: &[RowRef], rows: Rows| {
+            let taken: PrimitiveArray<T> =
+                unsafe { CompressedPrimitive::take(&chunks, rows, array.dtype().clone()) };
+            assert_eq!(taken.len(), places.len());
+            for (i, at) in places.iter().enumerate() {
+                let expected = [&array, &other][at.chunk as usize];
+                assert_eq!(bits(&taken, i), bits(expected, at.row as usize));
+            }
+        };
+        let rows = some_rows(lens);
+        check(&rows, Rows::Single(&rows));
+        let (places, rows, runs) = some_runs(lens);
+        check(&places, Rows::Runs(&rows, &runs));
         compressed.size()
     }
 
@@ -1344,12 +1470,19 @@ mod tests {
         assert_eq!(compressed.decompress(), array);
         let other = array.clone().sliced(array.len() / 3, array.len() / 2);
         let chunks = [&compressed, &CompressedBinary::new(&other)];
-        let rows = some_rows([array.len(), other.len()]);
-        let taken = unsafe { CompressedBinary::take(&chunks, &rows) };
-        for (i, at) in rows.iter().enumerate() {
-            let expected = [&array, &other][at.chunk as usize];
-            assert_eq!(taken.get(i), expected.get(at.row as usize));
-        }
+        let lens = [array.len(), other.len()];
+        let check = |places: &[RowRef], rows: Rows| {
+            let taken = unsafe { CompressedBinary::take(&chunks, rows) };
+            assert_eq!(taken.len(), places.len());
+            for (i, at) in places.iter().enumerate() {
+                let expected = [&array, &other][at.chunk as usize];
+                assert_eq!(taken.get(i), expected.get(at.row as usize));
+            }
+        };
+        let rows = some_rows(lens);
+        check(&rows, Rows::Single(&rows));
+        let (places, rows, runs) = some_runs(lens);
+        check(&places, Rows::Runs(&rows, &runs));
         (array.total_bytes_len(), compressed)
     }
 

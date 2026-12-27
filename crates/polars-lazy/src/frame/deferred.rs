@@ -10,6 +10,7 @@ use std::any::Any;
 #[cfg(feature = "parquet")]
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(feature = "parquet")]
@@ -30,7 +31,8 @@ use polars_plan::prelude::*;
 use polars_plan::utils::{aexpr_to_leaf_names_iter, has_aexpr};
 use polars_stream::adds_floats;
 use polars_stream::compressed_table::{
-    CompressedFrame, CompressedScan, CompressedTable, CompressedTableBuilder, release_unused_memory,
+    CompressedFrame, CompressedScan, CompressedTable, CompressedTableBuilder, RowOrder,
+    release_unused_memory, select_rows,
 };
 use polars_utils::arena::{Arena, Node};
 use polars_utils::regex_cache::compile_regex;
@@ -155,16 +157,10 @@ pub(super) fn keep_order(top: Node, ir: &mut Arena<IR>, exprs: &mut Arena<AExpr>
 /// engine always does that, but does not know that a deferred DataFrame is sorted.
 pub(super) fn keep_order_of_frames(top: Node, ir: &mut Arena<IR>, exprs: &Arena<AExpr>) {
     fn is_sorted(node: Node, name: &PlSmallStr, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool {
-        if let IR::Scan { scan_type, .. } = ir.get(node) {
-            return match scan_type.as_ref() {
-                FileScanIR::Anonymous { options, function } => derived(options, function)
-                    .and_then(|derived| derived.sorted_flag(name))
-                    .is_some_and(|flag| flag != IsSorted::Not),
-                _ => false,
-            };
-        }
-        same_column(node, name, ir, exprs)
-            .is_some_and(|(input, name)| is_sorted(input, name, ir, exprs))
+        let (node, name, rows) = source_column(node, name, ir, exprs);
+        derived_rows(node, ir)
+            .and_then(|(derived, slice)| derived.sorted_flag(name, slice.or(rows)))
+            .is_some_and(|flag| flag != IsSorted::Not)
     }
 
     let nodes: Vec<Node> = ir.iter(top).map(|(node, _)| node).collect();
@@ -339,6 +335,17 @@ fn may_be_flagged_as_sorted(
             let Some(derived) = derived(options, function) else {
                 return true;
             };
+            if derived.gathered.is_some() {
+                return derived
+                    .sorted
+                    .get(name)
+                    .is_some_and(|flag| match flag.get() {
+                        Some(IsSorted::Ascending) => descending != Some(true),
+                        Some(IsSorted::Descending) => descending != Some(false),
+                        Some(IsSorted::Not) => false,
+                        None => true,
+                    });
+            }
             if let Some(table) = &derived.contents.lock().unwrap().table
                 && table.contains(name)
             {
@@ -403,6 +410,13 @@ fn same_column<'a>(
         IR::Filter { input, .. } | IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
             Some((*input, name))
         },
+        // All inputs have the same height.
+        IR::HConcat {
+            inputs, options, ..
+        } if options.strict => {
+            let has_column = |input: &&Node| ir.get(**input).schema(ir).contains(name);
+            Some((*inputs.iter().find(has_column)?, name))
+        },
         IR::Select { input, expr, .. } => Some((*input, source(computed(expr)?)?)),
         IR::HStack {
             input, exprs: new, ..
@@ -435,6 +449,30 @@ fn same_column<'a>(
     }
 }
 
+/// The node that a column comes from, its name there, and a slice that all of its rows are in if there
+/// is one. See [`same_column`].
+fn source_column<'a>(
+    mut node: Node,
+    mut name: &'a PlSmallStr,
+    ir: &'a Arena<IR>,
+    exprs: &'a Arena<AExpr>,
+) -> (Node, &'a PlSmallStr, Option<Slice>) {
+    let mut rows = None;
+    while let Some((input, source)) = same_column(node, name, ir, exprs) {
+        rows = match ir.get(node) {
+            IR::Slice { slice, .. } => Some(*slice),
+            // These return a row for every row.
+            IR::Select { .. }
+            | IR::HStack { .. }
+            | IR::SimpleProjection { .. }
+            | IR::HConcat { .. } => rows,
+            _ => None,
+        };
+        (node, name) = (input, source);
+    }
+    (node, name, rows)
+}
+
 /// The sort in the plan that a column is sorted by: whether it is descending, and whether nulls come
 /// last.
 fn sort_of(
@@ -443,9 +481,7 @@ fn sort_of(
     ir: &Arena<IR>,
     exprs: &Arena<AExpr>,
 ) -> Option<(bool, bool)> {
-    if let Some((input, name)) = same_column(node, name, ir, exprs) {
-        return sort_of(input, name, ir, exprs);
-    }
+    let (node, name, _) = source_column(node, name, ir, exprs);
     match ir.get(node) {
         IR::Sort {
             by_column,
@@ -459,6 +495,9 @@ fn sort_of(
                 return None;
             };
             let derived = derived(options, function)?;
+            if derived.gathered.is_some() {
+                return None;
+            }
             let plan = (!derived.is_table).then(|| derived.optimized_plan())??;
             sort_of(plan.lp_top, name, &plan.lp_arena, &plan.expr_arena)
         },
@@ -473,9 +512,7 @@ fn sorted_flag(
     ir: &Arena<IR>,
     exprs: &Arena<AExpr>,
 ) -> Option<IsSorted> {
-    if let Some((input, name)) = same_column(node, name, ir, exprs) {
-        return sorted_flag(input, name, ir, exprs);
-    }
+    let (node, name, rows) = source_column(node, name, ir, exprs);
     let known = match ir.get(node) {
         IR::Sort {
             input,
@@ -491,12 +528,8 @@ fn sorted_flag(
             })
         },
         IR::DataFrameScan { df, .. } => df.column(name).ok().map(|c| c.is_sorted_flag()),
-        IR::Scan { scan_type, .. } => match scan_type.as_ref() {
-            FileScanIR::Anonymous { options, function } => {
-                derived(options, function).and_then(|derived| derived.sorted_flag(name))
-            },
-            _ => None,
-        },
+        IR::Scan { .. } => derived_rows(node, ir)
+            .and_then(|(derived, slice)| derived.sorted_flag(name, slice.or(rows))),
         _ => None,
     };
     known.or_else(|| {
@@ -792,14 +825,21 @@ fn is_pinned_file(plan: &DslPlan) -> bool {
     matches!(plan, DslPlan::Scan { sources, .. } if sources.is_pinned())
 }
 
-fn is_derived_frame(plan: &DslPlan) -> bool {
+fn derived_frame(plan: &DslPlan) -> Option<(&Arc<dyn AnonymousScan>, &DerivedFrame)> {
     let DslPlan::Scan { scan_type, .. } = plan else {
-        return false;
+        return None;
     };
-    matches!(
-        scan_type.as_ref(),
-        FileScanDsl::Anonymous { options, function, .. } if derived(options, function).is_some()
-    )
+    let FileScanDsl::Anonymous {
+        options, function, ..
+    } = scan_type.as_ref()
+    else {
+        return None;
+    };
+    Some((function, derived(options, function)?))
+}
+
+fn is_derived_frame(plan: &DslPlan) -> bool {
+    derived_frame(plan).is_some()
 }
 
 /// The most plans that a deferred concatenation has.
@@ -824,6 +864,13 @@ const MAX_GATHER_PARTS: usize = 16;
 
 /// The parts of the rows that are gathered have at least this many rows, unless there is only one.
 const MIN_GATHER_ROWS: usize = 512 * 1024;
+
+/// A program that goes through the parts of a DataFrame gets the rows of the next parts together: at
+/// first this many rows, and more each time up to this many rows and bytes, without variable-size
+/// data.
+const MIN_WINDOW_ROWS: usize = 64 * 1024;
+const MAX_WINDOW_ROWS: usize = 1024 * 1024;
+const MAX_WINDOW_BYTES: usize = 32 << 20;
 
 /// Plans that compute more are not run again for every operation on their result.
 const MAX_CHEAP_OPERATIONS: usize = 8;
@@ -1445,7 +1492,7 @@ impl LazyFrame {
         for (name, stored) in &columns {
             match stored {
                 Some(Stored::InFile(files, file_name)) => {
-                    from_source.push(col(file_name.clone()).alias(name.clone()));
+                    from_source.push(column(file_name.clone()).alias(name.clone()));
                     // A join reads other files too.
                     let cache = files.file_cache();
                     let mut plans = self.logical_plan.into_iter();
@@ -1469,7 +1516,7 @@ impl LazyFrame {
                     } else if let Some(column) = contents.columns.get(derived_name) {
                         in_memory.push(column.clone().with_name(name.clone()));
                     } else {
-                        from_source.push(col(derived_name.clone()).alias(name.clone()));
+                        from_source.push(column(derived_name.clone()).alias(name.clone()));
                         let scan = scan_derived(scan.clone(), derived.schema.clone())?;
                         source = Some(scan.logical_plan);
                     }
@@ -1509,7 +1556,7 @@ impl LazyFrame {
                 ..Default::default()
             },
         };
-        let names = columns.into_iter().map(|(name, _)| col(name));
+        let names = columns.into_iter().map(|(name, _)| column(name));
         Ok(LazyFrame::from(all).select(names.collect::<Vec<_>>()))
     }
 
@@ -1899,6 +1946,111 @@ impl LazyFrame {
         let table = builder.finish();
         release_unused_memory();
         Ok(Collected::Compressed(table))
+    }
+
+    /// Returns a plan that reads the rows of this one group by group, in the order of the groups.
+    /// The rows of a group stay in order.
+    ///
+    /// `groups` has one column with the number of the group of every row, and `lengths` the number
+    /// of rows of each group. This only finds out where the rows of each group are. The columns
+    /// are read, but not sorted, when an operation needs them.
+    ///
+    /// If `keep_flags` is set, a column that is flagged as sorted is so in each group too.
+    pub fn in_order_of_groups(
+        mut self,
+        groups: LazyFrame,
+        lengths: &[IdxSize],
+        keep_flags: bool,
+    ) -> PolarsResult<LazyFrame> {
+        let schema = self.collect_schema()?;
+        let height = lengths.iter().map(|n| *n as usize).sum();
+        let rows = match groups.clone().collect_schema()?.get_at_index(0) {
+            Some((_, DataType::UInt8)) => rows_by_group::<UInt8Type>(groups, lengths, height),
+            Some((_, DataType::UInt16)) => rows_by_group::<UInt16Type>(groups, lengths, height),
+            _ => rows_by_group::<IdxType>(groups, lengths, height),
+        }?;
+        let contents = DerivedColumns {
+            height: Some(height),
+            ..Default::default()
+        };
+        let mut derived = DerivedFrame::new(self.logical_plan, schema.clone(), contents);
+        derived.order = Some(Arc::new(RowOrder::new(&rows)));
+        derived.gathered = Some(lengths.iter().map(|n| *n as usize).collect());
+        if keep_flags && let Some(plan) = derived.optimized_plan() {
+            let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+            let flags = schema.iter_names().filter_map(|name| {
+                let flag = sorted_flag(plan.lp_top, name, ir, exprs);
+                (flag != Some(IsSorted::Not))
+                    .then(|| (name.clone(), flag.map(OnceLock::from).unwrap_or_default()))
+            });
+            derived.sorted = Arc::new(flags.collect());
+        }
+        drop(rows);
+        release_unused_memory();
+        scan_derived(Arc::new(derived), schema)
+    }
+
+    /// Returns a plan that reads some of the rows of a plan from
+    /// [`in_order_of_groups`](Self::in_order_of_groups).
+    ///
+    /// Any number of these hardly take memory: what they read is kept for the one that was used
+    /// last.
+    pub fn part(&self, rows: Range<usize>) -> PolarsResult<LazyFrame> {
+        let (function, whole) = self.derived_frame()?;
+        let schema = whole.schema.clone();
+        let contents = DerivedColumns {
+            height: Some(rows.len()),
+            ..Default::default()
+        };
+        let slice = self.clone().slice((rows.start, rows.len()));
+        let mut derived = DerivedFrame::new(slice.logical_plan, schema.clone(), contents);
+        derived.gathered = Some(Arc::new([rows.len()]));
+        derived.sorted = whole.sorted.clone();
+        derived.part_of = Some((function.clone(), rows));
+        scan_derived(Arc::new(derived), schema)
+    }
+
+    /// Reads some rows of a [`part`](Self::part) of this plan, and all columns if there are no
+    /// names. If `copy` is set, a few rows do not keep the others in memory.
+    pub fn read_part(
+        &self,
+        part: Range<usize>,
+        rows: Range<usize>,
+        names: Option<&[PlSmallStr]>,
+        copy: bool,
+    ) -> PolarsResult<DataFrame> {
+        let (_, whole) = self.derived_frame()?;
+        match names {
+            None => whole.read_part(part, rows, &whole.schema, copy),
+            Some(names) => {
+                let schema = whole.schema.try_project(names)?;
+                whole.read_part(part, rows, &schema, copy)
+            },
+        }
+    }
+
+    /// Reads the parts of DataFrames that an eager operation needs, see [`part`](Self::part), so
+    /// that it runs on DataFrames in memory. Returns `None` if there are none.
+    pub fn with_parts_in_memory(&self) -> PolarsResult<Option<LazyFrame>> {
+        let is_part =
+            |plan: &DslPlan| derived_frame(plan).is_some_and(|(_, d)| d.part_of.is_some());
+        if !self.has_source(is_part) {
+            return Ok(None);
+        }
+        let mut plan = self.logical_plan.clone();
+        Ok(read_parts(&mut plan, None)?.then(|| plan.into()))
+    }
+
+    /// Whether a column has the flag that it is sorted, as far as that is known.
+    pub fn is_flagged_as_sorted(&self, name: &PlSmallStr) -> PolarsResult<bool> {
+        let plan = self.deferred_ir()?;
+        let flag = sorted_flag(plan.lp_top, name, &plan.lp_arena, &plan.expr_arena);
+        Ok(flag.is_some_and(|flag| flag != IsSorted::Not))
+    }
+
+    fn derived_frame(&self) -> PolarsResult<(&Arc<dyn AnonymousScan>, &DerivedFrame)> {
+        let derived = derived_frame(last_node(&self.logical_plan));
+        derived.ok_or_else(|| polars_err!(InvalidOperation: "not a derived DataFrame"))
     }
 
     fn has_source(&self, f: impl Fn(&DslPlan) -> bool) -> bool {
@@ -2587,10 +2739,17 @@ fn chunks(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> PlHashMap<PlSmall
             unified_scan_args,
             ..
         } => {
+            let slice = unified_scan_args.pre_slice.as_ref();
             let lengths = match scan_type.as_ref() {
                 FileScanIR::Anonymous { options, function } => {
-                    return derived(options, function)
-                        .map_or_else(Default::default, DerivedFrame::chunks);
+                    let Some(derived) = derived(options, function) else {
+                        return Default::default();
+                    };
+                    let mut output = derived.chunks();
+                    if let Some(slice) = slice {
+                        slice_all_chunks(&mut output, slice);
+                    }
+                    return output;
                 },
                 #[cfg(feature = "ipc")]
                 FileScanIR::Ipc {
@@ -2606,7 +2765,7 @@ fn chunks(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> PlHashMap<PlSmall
                 offset: 0,
                 len: usize::MAX,
             };
-            let slice = unified_scan_args.pre_slice.as_ref().unwrap_or(&all);
+            let slice = slice.unwrap_or(&all);
             let lengths = slice_chunks(&lengths, slice);
             let names = file_info.schema.iter_names_cloned();
             names.map(|name| (name, lengths.clone())).collect()
@@ -2645,11 +2804,28 @@ fn chunks(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> PlHashMap<PlSmall
         IR::HConcat { inputs, .. } => (inputs.iter())
             .flat_map(|input| chunks(*input, ir, exprs))
             .collect(),
+        IR::Union { inputs, options } if options.slice.is_none() => {
+            let mut inputs = inputs.iter().map(|input| chunks(*input, ir, exprs));
+            let Some(first) = inputs.next() else {
+                return Default::default();
+            };
+            let first = first.into_iter();
+            let mut output: PlHashMap<_, _> = first.map(|(name, n)| (name, n.to_vec())).collect();
+            for input in inputs {
+                output.retain(|name, lengths| match input.get(name) {
+                    Some(others) => {
+                        lengths.extend_from_slice(others);
+                        true
+                    },
+                    None => false,
+                });
+            }
+            let output = output.into_iter();
+            output.map(|(name, n)| (name, n.into())).collect()
+        },
         IR::Slice { input, slice } => {
             let mut output = chunks(*input, ir, exprs);
-            for lengths in output.values_mut() {
-                *lengths = slice_chunks(lengths, slice);
-            }
+            slice_all_chunks(&mut output, slice);
             output
         },
         _ => Default::default(),
@@ -2658,7 +2834,7 @@ fn chunks(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> PlHashMap<PlSmall
 
 /// The lengths of the chunks, without empty ones, of a slice of a column.
 fn slice_chunks(lengths: &[usize], slice: &Slice) -> Arc<[usize]> {
-    let kept = slice.clone().resolve(lengths.iter().sum());
+    let kept = slice.resolve(lengths.iter().sum());
     let mut first = 0;
     let sliced = lengths.iter().map(|n| {
         let rows = first.max(kept.start)..(first + n).min(kept.end);
@@ -2666,6 +2842,18 @@ fn slice_chunks(lengths: &[usize], slice: &Slice) -> Arc<[usize]> {
         rows.len()
     });
     sliced.filter(|n| *n > 0).collect()
+}
+
+fn slice_all_chunks(chunks: &mut PlHashMap<PlSmallStr, Arc<[usize]>>, slice: &Slice) {
+    // Most columns have the same chunks.
+    let mut last: Option<(Arc<[usize]>, Arc<[usize]>)> = None;
+    for lengths in chunks.values_mut() {
+        let sliced = match &last {
+            Some((other, sliced)) if Arc::ptr_eq(other, lengths) => sliced.clone(),
+            _ => slice_chunks(lengths, slice),
+        };
+        last = Some((std::mem::replace(lengths, sliced.clone()), sliced));
+    }
 }
 
 /// See [`chunks`], for a column that is computed from others.
@@ -2691,6 +2879,196 @@ fn chunks_of_expr(
 
 fn chunk_lengths(column: &Column) -> Option<Arc<[usize]>> {
     Some(column.as_series()?.chunk_lengths().collect())
+}
+
+/// Replaces the parts of DataFrames that a plan reads by their contents, see
+/// [`LazyFrame::with_parts_in_memory`]. Returns whether there are any.
+///
+/// Reads only the columns in `needed` if that is given. Leaves out the inputs of operations that are
+/// never eager ones.
+fn read_parts(plan: &mut DslPlan, needed: Option<&PlHashSet<PlSmallStr>>) -> PolarsResult<bool> {
+    let read_input = |input: &mut Arc<DslPlan>, needed: Option<&PlHashSet<PlSmallStr>>| {
+        let mut new = last_node(input).clone();
+        let has_parts = read_parts(&mut new, needed)?;
+        if has_parts {
+            *input = Arc::new(new);
+        }
+        PolarsResult::Ok(has_parts)
+    };
+    match plan {
+        DslPlan::Scan { .. } => {
+            let Some((_, derived)) = derived_frame(plan) else {
+                return Ok(false);
+            };
+            let Some((whole, rows)) = &derived.part_of else {
+                return Ok(false);
+            };
+            let whole: &DerivedFrame = whole.as_any().downcast_ref().unwrap();
+            let schema = match needed {
+                // The usual error shows the columns that there are.
+                Some(names) if names.iter().all(|name| derived.schema.contains(name)) => {
+                    let names = derived
+                        .schema
+                        .iter_names()
+                        .filter(|name| names.contains(*name));
+                    &derived.schema.try_project(names)?
+                },
+                _ => derived.schema.as_ref(),
+            };
+            let df = whole.read_part(rows.clone(), rows.clone(), schema, false)?;
+            *plan = df.lazy().logical_plan;
+            Ok(true)
+        },
+        DslPlan::Select { input, expr, .. } => read_input(input, columns_of(expr.iter()).as_ref()),
+        DslPlan::GroupBy {
+            input,
+            keys,
+            predicates,
+            aggs,
+            options,
+            apply: None,
+            ..
+        } if !options.is_rolling() && !options.is_dynamic() => {
+            let exprs = keys.iter().chain(predicates.iter()).chain(aggs.iter());
+            read_input(input, columns_of(exprs).as_ref())
+        },
+        DslPlan::IR { dsl, .. } => {
+            let mut new = dsl.as_ref().clone();
+            let has_parts = read_parts(&mut new, needed)?;
+            if has_parts {
+                *plan = new;
+            }
+            Ok(has_parts)
+        },
+        DslPlan::Filter { input, .. }
+        | DslPlan::HStack { input, .. }
+        | DslPlan::GroupBy { input, .. }
+        | DslPlan::Distinct { input, .. }
+        | DslPlan::Sort { input, .. }
+        | DslPlan::Slice { input, .. }
+        | DslPlan::MapFunction { input, .. } => read_input(input, None),
+        DslPlan::Join {
+            input_left,
+            input_right,
+            ..
+        } => Ok(read_input(input_left, None)? | read_input(input_right, None)?),
+        DslPlan::Union { inputs, .. } | DslPlan::HConcat { inputs, .. } => {
+            let mut has_parts = false;
+            for input in inputs {
+                has_parts |= read_parts(input, None)?;
+            }
+            Ok(has_parts)
+        },
+        _ => Ok(false),
+    }
+}
+
+/// The column with this name. In [`col`], names like `*` and `^x$` stand for other columns.
+fn column(name: PlSmallStr) -> Expr {
+    let names = Arc::new([name]);
+    Expr::Selector(Selector::ByName {
+        names,
+        strict: true,
+    })
+}
+
+/// The columns that expressions read, or `None` if they can read others too.
+fn columns_of<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Option<PlHashSet<PlSmallStr>> {
+    let mut names = PlHashSet::new();
+    for e in exprs.flatten() {
+        match e {
+            Expr::Column(name) => {
+                names.insert(name.clone());
+            },
+            Expr::Cast { dtype, .. } if dtype.as_literal().is_some() => {},
+            Expr::Alias(..)
+            | Expr::Literal(_)
+            | Expr::BinaryExpr { .. }
+            | Expr::Sort { .. }
+            | Expr::Gather { .. }
+            | Expr::SortBy { .. }
+            | Expr::Agg(_)
+            | Expr::Ternary { .. }
+            | Expr::Function { .. }
+            | Expr::Explode { .. }
+            | Expr::Filter { .. }
+            | Expr::Over { .. }
+            | Expr::Slice { .. }
+            | Expr::KeepName(_)
+            | Expr::Len
+            | Expr::RenameAlias { .. } => {},
+            _ => return None,
+        }
+    }
+    Some(names)
+}
+
+/// Returns the numbers of the rows of every group, one group after another. See
+/// [`LazyFrame::in_order_of_groups`].
+fn rows_by_group<T>(
+    groups: LazyFrame,
+    lengths: &[IdxSize],
+    height: usize,
+) -> PolarsResult<Vec<IdxSize>>
+where
+    T: PolarsNumericType,
+    T::Native: Into<u64>,
+{
+    let group_of: Arc<Mutex<Vec<T::Native>>> = Arc::new(Mutex::new(Vec::with_capacity(height)));
+    let callback = {
+        let group_of = group_of.clone();
+        PlanCallback::new(move |df: DataFrame| {
+            let groups = df.columns()[0].as_materialized_series();
+            let groups: &ChunkedArray<T> = groups.unpack()?;
+            polars_ensure!(groups.null_count() == 0, ComputeError: "a row has no group");
+            let mut group_of = group_of.lock().unwrap();
+            groups
+                .downcast_iter()
+                .for_each(|groups| group_of.extend_from_slice(groups.values()));
+            Ok(false)
+        })
+    };
+    groups
+        .sink_batches(callback, true, None)?
+        .collect_with_engine(Engine::Streaming)?;
+    let group_of = std::mem::take(&mut *group_of.lock().unwrap());
+    assert_eq!(group_of.len(), height);
+
+    // Every thread finds the rows of some of the groups, about as many as the others.
+    let mut rows: Vec<IdxSize> = vec![0; height];
+    let part_rows = height.div_ceil(RAYON.current_num_threads());
+    let mut parts = Vec::new();
+    let mut rest = rows.as_mut_slice();
+    let mut first = 0;
+    while first < lengths.len() {
+        // Where the next row of each group belongs.
+        let mut places = Vec::new();
+        let mut n_rows = 0;
+        for length in &lengths[first..] {
+            if n_rows >= part_rows {
+                break;
+            }
+            places.push(n_rows);
+            n_rows += *length as usize;
+        }
+        let (part, others) = rest.split_at_mut(n_rows);
+        rest = others;
+        let n_groups = places.len();
+        parts.push((first, places, part));
+        first += n_groups;
+    }
+    RAYON.install(|| {
+        parts.into_par_iter().for_each(|(first, mut places, part)| {
+            for (row, group) in group_of.iter().enumerate() {
+                let group: u64 = (*group).into();
+                if let Some(place) = places.get_mut((group as usize).wrapping_sub(first)) {
+                    part[*place] = row as IdxSize;
+                    *place += 1;
+                }
+            }
+        })
+    });
+    Ok(rows)
 }
 
 /// A part of the result of [`LazyFrame::gather_rows`].
@@ -3200,8 +3578,29 @@ struct DerivedFrame {
     /// Whether all columns were there from the start, so that `plan` does not tell where they come
     /// from.
     is_table: bool,
+    /// If set, these are the rows of the plan in another order, see
+    /// [`LazyFrame::in_order_of_groups`].
+    order: Option<Arc<RowOrder>>,
+    /// If set, these are some of the rows of another [`DerivedFrame`], see [`LazyFrame::part`].
+    part_of: Option<(Arc<dyn AnonymousScan>, Range<usize>)>,
+    /// If set, Polars gathers the rows instead of leaving them where the plan has them. These are
+    /// the lengths of the chunks that it makes: one for each group.
+    gathered: Option<Arc<[usize]>>,
+    /// The flags that the columns have in each of these groups. Those that are not flagged as sorted
+    /// are left out. For some columns this is only known once they are read.
+    sorted: Arc<PlHashMap<PlSmallStr, OnceLock<IsSorted>>>,
     schema: SchemaRef,
     contents: Mutex<DerivedColumns>,
+    window: Mutex<Window>,
+}
+
+/// Rows of a [`DerivedFrame`] that are in memory for the part that was used last, see
+/// [`LazyFrame::part`].
+#[derive(Default)]
+struct Window {
+    rows: Range<usize>,
+    columns: PlHashMap<PlSmallStr, Column>,
+    last_part: Range<usize>,
 }
 
 #[derive(Default)]
@@ -3223,6 +3622,23 @@ fn derived<'a>(
 ) -> Option<&'a DerivedFrame> {
     // Not all implementations support `as_any`.
     (options.fmt_str == DERIVED).then(|| function.as_any().downcast_ref())?
+}
+
+/// The [`DerivedFrame`] that a scan reads, and which of its rows if it does not read all of them.
+fn derived_rows(node: Node, ir: &Arena<IR>) -> Option<(&DerivedFrame, Option<Slice>)> {
+    let IR::Scan {
+        scan_type,
+        unified_scan_args,
+        ..
+    } = ir.get(node)
+    else {
+        return None;
+    };
+    let FileScanIR::Anonymous { options, function } = scan_type.as_ref() else {
+        return None;
+    };
+    let derived = derived(options, function)?;
+    Some((derived, unified_scan_args.pre_slice))
 }
 
 fn scan_derived(derived: Arc<dyn AnonymousScan>, schema: SchemaRef) -> PolarsResult<LazyFrame> {
@@ -3286,6 +3702,42 @@ impl Collected {
         }
     }
 
+    /// The flag of a column, or `None` if it is not there.
+    fn sorted_flag(&self, name: &str) -> PolarsResult<Option<IsSorted>> {
+        Ok(match self {
+            Self::Plain(df) => df.column(name).ok().map(|column| column.is_sorted_flag()),
+            Self::Compressed(table) if !table.contains(name) => None,
+            Self::Compressed(table) => Some(match table.sorted_flag(name) {
+                Some(flag) => flag,
+                None if !table.may_be_flagged_as_sorted(name) => IsSorted::Not,
+                // The values where one block ends and the next one starts decide.
+                None => {
+                    let column = table.select([&PlSmallStr::from_str(name)].into_iter());
+                    let df = column.read(0..table.height(), &column.schema())?;
+                    df.columns()[0].is_sorted_flag()
+                },
+            }),
+        })
+    }
+
+    /// Sets the flag of a column, if it is there.
+    fn set_sorted_flag(&mut self, name: &str, sorted: IsSorted) {
+        match self {
+            Self::Plain(df) => {
+                if let Some(i) = df.get_column_index(name) {
+                    // SAFETY: the column keeps its name and length.
+                    let columns = unsafe { df.columns_mut_retain_schema() };
+                    columns[i].set_sorted_flag(sorted);
+                }
+            },
+            Self::Compressed(table) => {
+                if table.contains(name) {
+                    table.set_sorted_flag(name, sorted);
+                }
+            },
+        }
+    }
+
     fn compress(self) -> CompressedTable {
         match self {
             Self::Plain(df) => {
@@ -3297,6 +3749,9 @@ impl Collected {
                 let mut table = builder.finish();
                 for column in df.columns() {
                     table.set_sorted_flag(column.name(), column.is_sorted_flag());
+                    if let Some(lengths) = chunk_lengths(column) {
+                        table.set_chunk_lengths(column.name(), lengths);
+                    }
                 }
                 table
             },
@@ -3332,7 +3787,7 @@ fn collect_stored(
         .filter_map(|name| Some((name.clone(), sorted_flag(plan.lp_top, name, ir, exprs)?)))
         .collect();
     drop(plan);
-    match run_and_store(ldf, schema, can_stream, min_compressed_bytes)? {
+    let mut rows = match run_and_store(ldf, schema, can_stream, min_compressed_bytes)? {
         Collected::Compressed(mut table) => {
             // The next operation adds to the memory that is in use now.
             release_unused_memory();
@@ -3341,25 +3796,14 @@ fn collect_stored(
                     table.set_chunk_lengths(&name, lengths);
                 }
             }
-            for (name, sorted) in sorted {
-                if table.contains(&name) {
-                    table.set_sorted_flag(&name, sorted);
-                }
-            }
-            Ok(Collected::Compressed(table))
+            Collected::Compressed(table)
         },
-        Collected::Plain(df) => {
-            let mut df = match_all_chunks(df, &chunks)?;
-            for (name, sorted) in sorted {
-                if let Some(i) = df.get_column_index(&name) {
-                    // SAFETY: the column keeps its name and length.
-                    let columns = unsafe { df.columns_mut_retain_schema() };
-                    columns[i].set_sorted_flag(sorted);
-                }
-            }
-            Ok(Collected::Plain(df))
-        },
+        Collected::Plain(df) => Collected::Plain(match_all_chunks(df, &chunks)?),
+    };
+    for (name, sorted) in sorted {
+        rows.set_sorted_flag(&name, sorted);
     }
+    Ok(rows)
 }
 
 fn match_all_chunks(
@@ -3497,8 +3941,13 @@ impl DerivedFrame {
             plan,
             optimized: OnceLock::new(),
             is_table: false,
+            order: None,
+            part_of: None,
+            gathered: None,
+            sorted: Default::default(),
             schema,
             contents: Mutex::new(contents),
+            window: Default::default(),
         }
     }
 
@@ -3508,8 +3957,116 @@ impl DerivedFrame {
         self.optimized.get_or_init(optimize).as_ref()
     }
 
-    /// See [`sorted_flag`].
-    fn sorted_flag(&self, name: &PlSmallStr) -> Option<IsSorted> {
+    /// Returns some rows of a part of this DataFrame, see [`LazyFrame::read_part`].
+    fn read_part(
+        &self,
+        part: Range<usize>,
+        rows: Range<usize>,
+        schema: &Schema,
+        copy: bool,
+    ) -> PolarsResult<DataFrame> {
+        let set_flag = |column: &mut Column| {
+            if let Some(flag) = self.sorted.get(column.name()).and_then(|flag| flag.get()) {
+                column.set_sorted_flag(*flag);
+            }
+        };
+        let mut window = self.window.lock().unwrap();
+        let is_inside = window.rows.start <= rows.start && rows.end <= window.rows.end;
+        if !is_inside {
+            let last = std::mem::replace(&mut window.last_part, part.clone());
+            // The program can leave out some parts.
+            let end = last.end.max(window.rows.end) + 4 * last.len().max(part.len());
+            let is_next = last.start <= part.start && part.start <= end;
+            let max_rows = if is_next {
+                // It most likely needs the same columns as before.
+                let is_needed =
+                    |name: &PlSmallStr| schema.contains(name) || window.columns.contains_key(name);
+                let needed = self.schema.iter().filter(|(name, _)| is_needed(name));
+                let row_width: f64 = needed.map(|(_, dtype)| width(dtype)).sum();
+                (4 * window.rows.len())
+                    .clamp(MIN_WINDOW_ROWS, MAX_WINDOW_ROWS)
+                    .min((MAX_WINDOW_BYTES as f64 / row_width) as usize)
+            } else {
+                0
+            };
+            window.rows = if part.len() <= max_rows / 4 {
+                let height = self.contents.lock().unwrap().height.unwrap();
+                part.start..(part.start + max_rows).min(height)
+            } else if rows.len() >= part.len() / 2 {
+                part
+            } else {
+                drop(window);
+                let mut df = self.read_rows(rows, schema)?;
+                // SAFETY: the columns keep their names and lengths.
+                let columns = unsafe { df.columns_mut_retain_schema() };
+                columns.iter_mut().for_each(set_flag);
+                return Ok(df);
+            };
+            window.columns.clear();
+        }
+
+        let window_rows = window.rows.clone();
+        let stored = schema.iter_names().map(|name| window.columns.get(name));
+        let mut columns: Vec<Option<Column>> = stored.map(|column| column.cloned()).collect();
+        let missing = (schema.iter().zip(&columns)).filter(|(_, column)| column.is_none());
+        let missing: Schema = missing
+            .map(|((name, dtype), _)| (name.clone(), dtype.clone()))
+            .collect();
+        drop(window);
+        if !missing.is_empty() {
+            // Other threads can read in the meantime.
+            let new = self
+                .read_rows(window_rows.clone(), &missing)?
+                .into_columns();
+            let mut window = self.window.lock().unwrap();
+            if window.rows == window_rows {
+                let named = new
+                    .iter()
+                    .map(|column| (column.name().clone(), column.clone()));
+                window.columns.extend(named);
+            }
+            let mut new = new.into_iter();
+            for column in columns.iter_mut().filter(|column| column.is_none()) {
+                *column = new.next();
+            }
+        }
+
+        let start = rows.start - window_rows.start;
+        let select = |column: Column| {
+            let mut column = match copy {
+                true => select_rows(column, start, rows.len()),
+                false => column.slice((start, rows.len())),
+            };
+            set_flag(&mut column);
+            column
+        };
+        DataFrame::new(
+            rows.len(),
+            columns.into_iter().flatten().map(select).collect(),
+        )
+    }
+
+    /// Returns some rows, in one chunk as Polars gathers them.
+    fn read_rows(&self, rows: Range<usize>, schema: &Schema) -> PolarsResult<DataFrame> {
+        let mut df = match self.select(schema)? {
+            Collected::Plain(df) => df.slice((rows.start, rows.len())),
+            Collected::Compressed(table) => table.read(rows, schema)?,
+        };
+        df.rechunk_mut_par();
+        Ok(df)
+    }
+
+    /// See [`sorted_flag`]. This is about some of the rows if `rows` is set.
+    fn sorted_flag(&self, name: &PlSmallStr, rows: Option<Slice>) -> Option<IsSorted> {
+        if let Some(lengths) = &self.gathered {
+            let Some(flag) = self.sorted.get(name) else {
+                return Some(IsSorted::Not);
+            };
+            // Polars compares the values where one group ends and the next one starts.
+            let is_one_group = lengths.len() <= 1
+                || rows.is_some_and(|rows| slice_chunks(lengths, &rows).len() <= 1);
+            return flag.get().copied().filter(|_| is_one_group);
+        }
         let contents = self.contents.lock().unwrap();
         let known = (contents.table.as_ref()).and_then(|table| table.sorted_flag(name));
         drop(contents);
@@ -3522,6 +4079,10 @@ impl DerivedFrame {
 
     /// See [`chunks`].
     fn chunks(&self) -> PlHashMap<PlSmallStr, Arc<[usize]>> {
+        if let Some(lengths) = &self.gathered {
+            let names = self.schema.iter_names_cloned();
+            return names.map(|name| (name, lengths.clone())).collect();
+        }
         let mut output = PlHashMap::new();
         let contents = self.contents.lock().unwrap();
         for name in self.schema.iter_names() {
@@ -3541,7 +4102,89 @@ impl DerivedFrame {
         output
     }
 
+    /// Returns those of the columns that the plan takes from where they are stored, in the order of
+    /// the plan, and removes them from `missing`.
+    fn stored_columns(&self, missing: &mut Schema) -> PolarsResult<Vec<Collected>> {
+        let plan = self.optimized_plan();
+        let stored = plan.and_then(|p| stored_columns(p.lp_top, &p.lp_arena, &p.expr_arena));
+        let mut output = Vec::new();
+        // The columns to take from each derived DataFrame, by their names there and here.
+        type Names = Vec<(PlSmallStr, PlSmallStr)>;
+        let mut from_derived: Vec<(Arc<dyn AnonymousScan>, Names)> = Vec::new();
+        for (name, stored) in stored.unwrap_or_default() {
+            if !missing.contains(&name) {
+                continue;
+            }
+            match stored {
+                Some(Stored::InMemory(column)) => {
+                    let column = column.with_name(name.clone());
+                    output.push(Collected::Plain(column.into_frame()));
+                },
+                Some(Stored::InDerived(scan, stored_name)) => {
+                    let names = (stored_name, name.clone());
+                    let same = |(other, _): &&mut (_, _)| Arc::ptr_eq(other, &scan);
+                    match from_derived.iter_mut().find(same) {
+                        Some((_, others)) => others.push(names),
+                        None => from_derived.push((scan, vec![names])),
+                    }
+                },
+                Some(Stored::InFile(sources, stored_name)) => {
+                    let Some(cache) = sources.file_cache() else {
+                        continue;
+                    };
+                    match &ColumnCache::lock(cache).columns {
+                        Some(table) if table.contains(&stored_name) => {
+                            let column = table.select_as(&stored_name, name.clone());
+                            output.push(Collected::Compressed(column));
+                        },
+                        _ => continue,
+                    }
+                },
+                None => continue,
+            }
+            missing.shift_remove(&name);
+        }
+        for (scan, names) in from_derived {
+            let derived: &DerivedFrame = scan.as_any().downcast_ref().unwrap();
+            let needed = names.iter().map(|(name, _)| name);
+            match derived.select(&derived.schema.try_project(needed)?)? {
+                Collected::Plain(df) => {
+                    let columns = names.into_iter().map(|(stored_name, name)| {
+                        Ok(df.column(&stored_name)?.clone().with_name(name))
+                    });
+                    let columns = columns.collect::<PolarsResult<_>>()?;
+                    output.push(Collected::Plain(DataFrame::new(df.height(), columns)?));
+                },
+                Collected::Compressed(table) => {
+                    let columns = names.into_iter().map(|(stored_name, name)| {
+                        Collected::Compressed(table.select_as(&stored_name, name))
+                    });
+                    output.extend(columns);
+                },
+            }
+        }
+        Ok(output)
+    }
+
+    /// Keeps the flags of columns that are not in the order of the groups yet.
+    fn find_flags(&self, rows: &Collected) -> PolarsResult<()> {
+        for (name, flag) in self.sorted.iter() {
+            if flag.get().is_none()
+                && let Some(found) = rows.sorted_flag(name)?
+            {
+                // Another thread can have found the same one.
+                let _ = flag.set(found);
+            }
+        }
+        Ok(())
+    }
+
     fn select(&self, schema: &Schema) -> PolarsResult<Collected> {
+        if let Some((whole, rows)) = &self.part_of {
+            let whole: &DerivedFrame = whole.as_any().downcast_ref().unwrap();
+            let df = whole.read_part(rows.clone(), rows.clone(), schema, false)?;
+            return Ok(Collected::Plain(df));
+        }
         let run = |exprs: Vec<Expr>| {
             LazyFrame::from(self.plan.clone())
                 .select(exprs)
@@ -3568,16 +4211,51 @@ impl DerivedFrame {
                     missing = others;
                 }
             }
-            let ldf = run(missing.iter_names().map(|name| col(name.clone())).collect());
+            if let Some(order) = &self.order {
+                for rows in self.stored_columns(&mut missing)? {
+                    self.find_flags(&rows)?;
+                    contents.insert(in_order(rows, order)?)?;
+                }
+            }
+            let ldf = run(missing.iter_names().cloned().map(column).collect());
             let can_stream = matches!(engine_for(&ldf)?, Some((Engine::Streaming, _)));
-            let rows = collect_stored(ldf, &missing, can_stream, min_compressed_bytes())?;
-            contents.insert(rows)?;
+            if !missing.is_empty() {
+                let mut rows = collect_stored(ldf, &missing, can_stream, min_compressed_bytes())?;
+                if let Some(order) = &self.order {
+                    self.find_flags(&rows)?;
+                    rows = in_order(rows, order)?;
+                }
+                contents.insert(rows)?;
+            }
         }
         if contents.height.is_none() {
             contents.height = Some(LazyFrame::from(self.plan.clone()).count_rows()?);
         }
         contents.select(schema.iter_names())
     }
+}
+
+/// Puts rows in another order. The result needs hardly any memory if they are compressed.
+fn in_order(rows: Collected, order: &Arc<RowOrder>) -> PolarsResult<Collected> {
+    let table = match rows {
+        Collected::Plain(df)
+            if df.estimated_size(false) < min_compressed_bytes() || !can_compress(df.schema()) =>
+        {
+            let rows = IdxCa::from_vec(PlSmallStr::EMPTY, order.rows());
+            return Ok(Collected::Plain(df.take(&rows)?));
+        },
+        rows => rows.compress(),
+    };
+    let (ordered, others): (Vec<_>, Vec<_>) =
+        (table.names().cloned()).partition(|name| table.can_be_ordered(name));
+    let mut output = table.select(ordered.iter()).in_order(order);
+    if !others.is_empty() {
+        // These have to be copied.
+        let others = scan_table(table.select(others.iter()))?;
+        let others = others.gather_rows(&order.rows(), table.height(), 0)?;
+        output.extend(others.compress());
+    }
+    Ok(Collected::Compressed(output))
 }
 
 impl AnonymousScan for DerivedFrame {
@@ -3601,6 +4279,10 @@ impl AnonymousScan for DerivedFrame {
     }
 
     fn allows_projection_pushdown(&self) -> bool {
+        true
+    }
+
+    fn is_stored(&self) -> bool {
         true
     }
 }
@@ -3631,9 +4313,40 @@ impl ColumnCache {
     }
 }
 
+/// Leaves out the rows of deferred DataFrames that are not needed. The optimizer does not push slices
+/// down if an operation sees the order of the rows.
+fn slice_derived_scans(plan: &mut IRPlan) {
+    let nodes: Vec<Node> = plan
+        .lp_arena
+        .iter(plan.lp_top)
+        .map(|(node, _)| node)
+        .collect();
+    for node in nodes {
+        let IR::Slice { input, slice } = plan.lp_arena.get(node) else {
+            continue;
+        };
+        if !matches!(derived_rows(*input, &plan.lp_arena), Some((_, None))) {
+            continue;
+        }
+        let slice = *slice;
+        // Other nodes can read the same scan.
+        let mut scan = plan.lp_arena.get(*input).clone();
+        if let IR::Scan {
+            predicate: None,
+            unified_scan_args,
+            ..
+        } = &mut scan
+        {
+            unified_scan_args.pre_slice = Some(slice);
+            plan.lp_arena.replace(node, scan);
+        }
+    }
+}
+
 /// Replaces the scans of deferred DataFrames whose columns are in memory, and loads those that
 /// it pays to keep.
 pub(super) fn use_stored_columns(plan: &mut IRPlan) -> PolarsResult<()> {
+    slice_derived_scans(plan);
     let scans: Vec<Node> = plan
         .lp_arena
         .iter(plan.lp_top)
@@ -3693,11 +4406,22 @@ fn use_derived_columns(
     plan: &mut IRPlan,
 ) -> PolarsResult<()> {
     let derived: &DerivedFrame = function.as_any().downcast_ref().unwrap();
-    let IR::Scan { output_schema, .. } = plan.lp_arena.get(node) else {
+    let IR::Scan {
+        output_schema,
+        unified_scan_args,
+        ..
+    } = plan.lp_arena.get(node)
+    else {
         unreachable!()
     };
     let output_schema = output_schema.as_ref().unwrap_or(&derived.schema).clone();
-    let rows = derived.select(&output_schema)?;
+    let mut rows = derived.select(&output_schema)?;
+    for name in derived.sorted.keys() {
+        // Other rows than these can have no flag.
+        if let Some(flag) = derived.sorted_flag(name, unified_scan_args.pre_slice) {
+            rows.set_sorted_flag(name, flag);
+        }
+    }
     replace_scan(node, rows, output_schema, plan);
     Ok(())
 }

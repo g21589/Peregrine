@@ -281,6 +281,7 @@ fn is_plain_scan(ir: &IR) -> bool {
             crate::dsl::FileScanIR::Csv { .. } => true,
             #[cfg(feature = "json")]
             crate::dsl::FileScanIR::NDJson { .. } => true,
+            crate::dsl::FileScanIR::Anonymous { function, .. } => function.is_stored(),
             _ => false,
         },
         _ => false,

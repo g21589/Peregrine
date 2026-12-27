@@ -849,6 +849,67 @@ impl PyLazyFrame {
         })
     }
 
+    /// See [`LazyFrame::in_order_of_groups`].
+    #[cfg(feature = "streaming")]
+    fn in_order_of_groups(
+        &self,
+        py: Python<'_>,
+        groups: PyLazyFrame,
+        lengths: PySeries,
+        keep_flags: bool,
+    ) -> PyResult<Self> {
+        let ldf = self.ldf.read().clone();
+        let groups = groups.ldf.into_inner();
+        let lengths = lengths.series.into_inner();
+        py.enter_polars(|| {
+            let lengths = lengths.idx()?.rechunk();
+            ldf.in_order_of_groups(groups, lengths.downcast_as_array().values(), keep_flags)
+        })
+        .map(Into::into)
+    }
+
+    /// See [`LazyFrame::is_flagged_as_sorted`].
+    #[cfg(feature = "streaming")]
+    fn is_flagged_as_sorted(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        let ldf = self.ldf.read().clone();
+        py.enter_polars(|| ldf.is_flagged_as_sorted(&name.into()))
+    }
+
+    /// See [`LazyFrame::part`].
+    #[cfg(feature = "streaming")]
+    fn part(&self, offset: usize, length: usize) -> PyResult<Self> {
+        let part = self.ldf.read().part(offset..offset + length);
+        Ok(part.map_err(PyPolarsErr::from)?.into())
+    }
+
+    /// Reads rows of a part, both given by their offset and length. See [`LazyFrame::read_part`].
+    #[cfg(feature = "streaming")]
+    #[pyo3(signature = (part, rows, name, copy))]
+    fn read_part(
+        &self,
+        py: Python<'_>,
+        part: (usize, usize),
+        rows: (usize, usize),
+        name: Option<PyBackedStr>,
+        copy: bool,
+    ) -> PyResult<PyDataFrame> {
+        let ldf = self.ldf.read().clone();
+        let name = name.map(|name| PlSmallStr::from_str(&name));
+        let [part, rows] = [part, rows].map(|(offset, length)| offset..offset + length);
+        py.enter_polars_df(|| {
+            let names = name.as_ref().map(std::slice::from_ref);
+            ldf.read_part(part, rows, names, copy)
+        })
+    }
+
+    /// See [`LazyFrame::with_parts_in_memory`].
+    #[cfg(feature = "streaming")]
+    fn with_parts_in_memory(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = self.ldf.read().clone();
+        let ldf = py.enter_polars(|| ldf.with_parts_in_memory())?;
+        Ok(ldf.map(Into::into))
+    }
+
     /// Returns the number of rows that `unique` keeps, and which they are, unless it keeps all. See
     /// [`LazyFrame::distinct_rows`].
     #[cfg(feature = "streaming")]

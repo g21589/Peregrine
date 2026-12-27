@@ -110,8 +110,10 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   of them at a time. If a program takes rows from all over the place many times, the contents are
   read into memory.
 - `sample()` and `df[indices]` first put the rows that end up near each other together, and then
-  order a part of them at a time. The DataFrames that `partition_by` and `group_by` divide the
-  rows into are only decompressed while they are used.
+  order a part of them at a time.
+- `for key, group in df.group_by("category")` and `partition_by` only work out which rows each group
+  has. That takes about two bytes per row, or three with many groups. The columns stay where they are,
+  and those that the program uses are read for a few groups at a time.
 - `unique`, `n_unique`, `is_duplicated` and the like first keep eight bytes per row, a hash of its
   values. Only rows with the same hash are then compared, and `unique` reads the rows that stay
   when they are needed.
@@ -213,9 +215,10 @@ a buffer, where Peregrine cannot leave the data in a file, a process holds 1,302
 
 Peak memory and run time of every operation in the public API that works on data, with Polars 2.2.0
 and `pereg` 2.2.0, which has the same engine as 0.0.1. The tables on groups, statistics of groups,
-text, lists, structs and the whole programs without TPC-H are newer. They are of the `main` branch
-after 0.0.1, which is faster at `all`, `head`, `tail` and `n_unique` after a `group_by`. Each
-operation is one line of code, measured on its own together with reading the table that it uses:
+text, lists, structs and the whole programs without TPC-H are newer, as is the row of `partition_by`.
+They are of the `main` branch after 0.0.1, which is faster at `all`, `head`, `tail` and `n_unique`
+after a `group_by`, and at going through the groups. Each operation is one line of code, measured on
+its own together with reading the table that it uses:
 
 ```python
 df = pl.read_parquet("fact.parquet")
@@ -245,9 +248,9 @@ df.sort("price")
 |---|--:|--:|--:|--:|
 | Reading files | 61% | 3 of 12 | 1.0× | 3 of 12 |
 | Writing files, and converting to and from other formats | 72% | 12 of 34 | 1.1× | 1 of 34 |
-| DataFrames: rows and columns | 89% | 77 of 90 | 1.6× | 4 of 90 |
+| DataFrames: rows and columns | 89% | 77 of 90 | 1.6× | 3 of 90 |
 | Joins, and putting tables together | 81% | 12 of 23 | 1.1× | 5 of 23 |
-| Groups: methods of `group_by` | 92% | 19 of 24 | 2.2× | 1 of 24 |
+| Groups: methods of `group_by` | 92% | 21 of 24 | 2.7× | 0 of 24 |
 | Statistics of 500 groups, `df.group_by("key_low").agg(…)` | 98% | 46 of 46 | 4.3× | 0 of 46 |
 | Statistics of 5 million groups, `df.group_by("key_high").agg(…)` | 92% | 46 of 46 | 2.6× | 0 of 46 |
 | Window functions, `df.select(…)` | 84% | 13 of 17 | 1.7× | 1 of 17 |
@@ -265,9 +268,9 @@ df.sort("price")
 | Single columns: `df["price"]` | 90% | 27 of 32 | 3.9× | 0 of 32 |
 | Functions | 91% | 34 of 45 | 2.6× | 3 of 45 |
 | Lazy queries | 1% | no goal | 1.0× | 1 of 19 |
-| Whole programs | 89% | 34 of 36 | 1.7× | 3 of 40 |
+| Whole programs | 89% | 34 of 36 | 1.7× | 2 of 40 |
 | The 22 queries of TPC-H | 93% | 18 of 20 | 2.8× | 0 of 20 |
-| **All single operations, except lazy queries** | 92% | 683 of 797 | 2.9× | 21 of 797 |
+| **All single operations, except lazy queries** | 92% | 685 of 797 | 2.9× | 19 of 797 |
 
 19 operations need about as much memory as with Polars. They save less than 10%:
 
@@ -459,7 +462,7 @@ All results:
 | `nested.select("id", "numbers").explode("numbers")` | 3,150 | 342 | 89% | 1.35 | 0.41 | 3.3× |
 | `nested.select("id", "point").unnest("point")` | 2,426 | 298 | 88% | 0.85 | 0.44 | 1.9× |
 | `df.select("ts", "price").unique("ts", keep="first", maintain_order=True).upsample("ts", every="1s")` | 4,194 | 1,238 | **70%** | 2.84 | 2.25 | 1.3× |
-| `df.partition_by("category")` | 4,724 | 942 | 80% | 2.34 | 3.23 | **0.7×** |
+| `df.partition_by("category")` | 4,657 | 547 | 88% | 3.24 | 3.16 | 1.0× |
 | `df.sql("SELECT category, MAX(price) FROM self GROUP BY category ORDER BY category")` | 1,882 | 136 | 93% | 0.52 | 0.15 | 3.4× |
 
 </details>
@@ -518,8 +521,8 @@ All results:
 | `df.group_by("key_low").max()` | 1,897 | 170 | 91% | 0.86 | 0.70 | 1.2× |
 | `df.group_by("key_low").n_unique()` | 3,362 | 815 | **76%** | 2.13 | 2.11 | 1.0× |
 | `df.group_by("key_high").having(pl.len() > 6).agg(pl.col("price").sum())` | 3,827 | 294 | 92% | 1.73 | 0.63 | 2.8× |
-| `df.group_by("key_low").map_groups(lambda group: group.head(1))` | 3,647 | 2,282 | **37%** | 5.31 | 3.29 | 1.6× |
-| `[(key, group["qty"].sum()) for (key,), group in df.group_by("category", maintain_order=True)]` | 3,857 | 928 | **76%** | 1.91 | 2.82 | **0.7×** |
+| `df.group_by("key_low").map_groups(lambda group: group.head(1))` | 3,634 | 559 | 85% | 5.14 | 1.21 | 4.2× |
+| `[(key, group["qty"].sum()) for (key,), group in df.group_by("category", maintain_order=True)]` | 3,844 | 236 | 94% | 1.93 | 0.47 | 4.1× |
 | `df.group_by("key_low", maintain_order=True).agg(pl.col("price").max())` | 3,364 | 103 | 97% | 1.04 | 0.22 | 4.8× |
 | `df.group_by_dynamic("ts", every="1h").agg(pl.col("price").max())` | 3,232 | 58 | 98% | 0.94 | 0.22 | 4.2× |
 | `df.group_by_dynamic("ts", every="1d", group_by="category").agg(pl.col("price").max())` | 6,295 | 2,977 | **53%** | 7.15 | 6.41 | 1.1× |
@@ -1333,7 +1336,7 @@ All results:
 | `describe` | 2,031 | 248 | 88% | 1.00 | 0.92 | 1.1× |
 | `pivot` | 2,813 | 448 | 84% | 3.70 | 0.71 | 5.2× |
 | `reshape` | 7,330 | 166 | 98% | 2.73 | 1.63 | 1.7× |
-| `groups` | 2,989 | 863 | **71%** | 2.99 | 3.43 | **0.9×** |
+| `groups` | 2,970 | 629 | **79%** | 3.30 | 2.74 | 1.2× |
 | `chunks` | 2,100 | 261 | 88% | 0.73 | 1.22 | **0.6×** |
 | `series_filter` | 2,582 | 83 | 97% | 0.96 | 0.39 | 2.4× |
 | `series_values` | 3,014 | 486 | 84% | 5.41 | 2.20 | 2.5× |

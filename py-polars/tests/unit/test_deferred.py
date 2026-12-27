@@ -8,6 +8,7 @@ import math
 import os
 import pickle
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -602,15 +603,15 @@ def test_windows(
     assert deferred._deferred._contents is not None
 
 
-@pytest.mark.parametrize("min_part_size", [0, 100, 10_000])
+@pytest.mark.parametrize("max_part_size", [0, 3000, 10_000])
 def test_parts(
     path: Path,
     df: pl.DataFrame,
     plmonkeypatch: pytest.MonkeyPatch,
-    min_part_size: int,
+    max_part_size: int,
 ) -> None:
     plmonkeypatch.setattr(_deferred, "WINDOW_SIZE", 3000)
-    plmonkeypatch.setattr(_deferred, "MIN_PART_SIZE", min_part_size)
+    plmonkeypatch.setattr(_deferred, "MAX_PART_SIZE", max_part_size)
     operations = [
         lambda part: part,
         lambda part: part["a"],
@@ -646,6 +647,323 @@ def test_parts(
         pl.read_parquet(path).partition_by(
             "b", maintain_order=False, include_key=False, as_dict=True
         )
+
+
+@pytest.fixture(params=[1000, 250_000])
+def groups_df(request: pytest.FixtureRequest) -> pl.DataFrame:
+    # The larger one has several blocks when it is compressed.
+    n = request.param
+    i = pl.int_range(n, eager=True).alias("id")
+    text = pl.format("a longer text with number {}", i * 17 % 1000).alias("text")
+    x = pl.Series("x", np.random.default_rng(3).normal(size=n))
+    return (
+        i.to_frame()
+        .with_columns(
+            x,
+            pl.when(i % 9 > 0).then(text),
+            k=(i * 7919 % 13).cast(pl.Int32),
+            price=(x.abs() * 1000).round(2),
+            short=pl.when(i % 7 > 0).then(pl.format("key {}", i % 5)),
+            f=pl.when(i % 11 == 0)
+            .then(math.nan)
+            .when(i % 3 == 0)
+            .then(-0.0)
+            .otherwise((i % 4) / 2),
+            flag=pl.when(i % 10 < 9).then(i % 3 == 0),
+            small=(i % 200).cast(pl.UInt8),
+            time=i.cast(pl.Datetime("us")),
+            decimal=(i % 1000).cast(pl.Decimal(10, 2)),
+            wide=(i.cast(pl.String) + "0" * 25).cast(pl.Int128),
+            half=(x * 100).cast(pl.Float16),
+            unsigned=i.cast(pl.UInt64) * (7 * 10**13),
+            zoned=i.cast(pl.Datetime("ms", "Asia/Taipei")),
+            enum=pl.when(i % 3 < 2)
+            .then((i % 2).cast(pl.String).replace_strict({"0": "u", "1": "v"}))
+            .cast(pl.Enum(["u", "v"])),
+            category=pl.format("c{}", i % 17).cast(pl.Categorical),
+            binary=(i % 50).cast(pl.String).cast(pl.Binary),
+            list=pl.when(i % 5 > 0).then(pl.int_ranges(0, i % 4)),
+            struct=pl.struct(p=i, q=(i % 3).cast(pl.String)),
+            null=pl.lit(None),
+        )
+        .with_columns(
+            # These names have a meaning in expressions.
+            i.alias("^x$"),
+            (i % 2).alias("*"),
+        )
+    )
+
+
+GROUP_OPERATIONS: dict[str, Callable[[pl.DataFrame], Any]] = {
+    "clone": lambda g: g.clone(),
+    "schema": lambda g: (g.schema, g.shape, len(g)),
+    "series": lambda g: [g[name] for name in g.columns],
+    "get_columns": lambda g: g.get_columns(),
+    "slices": lambda g: [g.head(3), g.tail(2), g[1:4], g[::2], g.slice(-2, 1), g[N:]],
+    "rows": lambda g: (g.head(20).rows(), g.row(-1)),
+    "sums": lambda g: (g["x"].sum(), g["price"].mean(), g["x"].std()),
+    "filter": lambda g: g.filter(pl.col("x") > 0),
+    "filter by series": lambda g: g.filter(g["x"] > 0),
+    # The last digit of a sum of floats would vary from run to run in Polars too.
+    "select": lambda g: g.select(
+        pl.col("x").max(), pl.col("id").sum(), pl.col("text").first(), pl.len()
+    ),
+    "select all": lambda g: g.select(pl.all().last()),
+    "with_columns": lambda g: g.with_columns(y=pl.col("x").cum_sum()),
+    "sort": lambda g: g.sort("x", descending=True),
+    "group_by": lambda g: g.group_by("small", maintain_order=True).agg(
+        pl.col("x").sum(), pl.col("text").n_unique()
+    ),
+    "groups": lambda g: [
+        value
+        for _, h in g.head(500).group_by("small", maintain_order=True)
+        for value in (h["x"].sum(), h.head(1))
+    ],
+    "join": lambda g: g.select("id", "x").join(
+        g.select("id", "price"), on="id", maintain_order="left"
+    ),
+    "lazy": lambda g: g.lazy().filter(pl.col("x") > 0).select("id", "text").collect(),
+    "in place": lambda g: (
+        g.clone()
+        .insert_column(0, g["x"].alias("new"))
+        .extend(g.with_columns(pl.col("x").alias("new")).select("new", *g.columns))
+    ),
+    "vstack": lambda g: g.vstack(g),
+    "partition_by": lambda g: g.partition_by("flag", maintain_order=True),
+    "pickle": lambda g: pickle.loads(pickle.dumps(g)),
+    "arrow": lambda g: pl.from_arrow(g.select("x", "text", "list").to_arrow()),
+    "missing column": lambda g: g.select("missing"),
+    "missing series": lambda g: g["missing"],
+}
+
+
+GROUP_KEYS: dict[str, list[Any]] = {
+    "integer": ["k"],
+    "string": ["short"],
+    "two": ["k", "short"],
+    "float": ["f"],
+    "expression": [pl.col("id") % 3],
+    "expression and boolean": [pl.col("id") // 400, "flag"],
+    "categorical": ["category"],
+    "enum": ["enum"],
+    "binary": ["binary"],
+    "null": ["null"],
+    "small integer": ["small"],
+    "list": ["list"],
+    "struct": [pl.struct("k", "flag")],
+}
+
+
+def result_or_error(operation: Callable[[pl.DataFrame], Any], df: pl.DataFrame) -> Any:
+    try:
+        return operation(df)
+    except PolarsError as error:
+        return type(error), str(error)
+
+
+def assert_same_result(actual: Any, expected: Any) -> None:
+    if isinstance(expected, pl.DataFrame):
+        assert_frame_equal(actual, expected, check_exact=True)
+    elif isinstance(expected, pl.Series):
+        assert_series_equal(actual, expected, check_exact=True)
+        assert actual.flags == expected.flags
+        assert expected.dtype == pl.Null or actual.n_chunks() == expected.n_chunks()
+    elif isinstance(expected, list):
+        for value, other in zip(actual, expected, strict=True):
+            assert_same_result(value, other)
+    else:
+        assert str(actual) == str(expected)
+
+
+@pytest.mark.parametrize("min_compressed", ["0", "16"])
+@pytest.mark.parametrize("keys", GROUP_KEYS)
+def test_groups(
+    tmp_path: Path,
+    groups_df: pl.DataFrame,
+    plmonkeypatch: pytest.MonkeyPatch,
+    keys: str,
+    min_compressed: str,
+) -> None:
+    by = GROUP_KEYS[keys]
+    # Sums of larger groups add up in another order.
+    plmonkeypatch.setattr(_deferred, "MAX_PART_SIZE", 2**30)
+    plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", min_compressed)
+    path = tmp_path / "data.parquet"
+    groups_df.write_parquet(path, row_group_size=len(groups_df) // 5)
+    actual = list(pl.read_parquet(path).group_by(by, maintain_order=True))
+    expected = list(groups_df.group_by(by, maintain_order=True))
+    assert str([key for key, _ in actual]) == str([key for key, _ in expected])
+    assert all(is_deferred(group) for _, group in actual)
+
+    # In any order, with several uses of the same group.
+    n = len(expected)
+    for operation in GROUP_OPERATIONS.values():
+        for i in dict.fromkeys([0, 1 % n, 2 % n, n - 1, n // 2, 0]):
+            # Some operations read all columns into memory.
+            group = actual[i][1].clone()
+            assert is_deferred(group)
+            result = result_or_error(operation, group)
+            assert_same_result(result, result_or_error(operation, expected[i][1]))
+
+    # One group after another.
+    deferred = pl.read_parquet(path).group_by(by, maintain_order=True)
+    for (_, group), (_, other) in zip(deferred, expected, strict=True):
+        assert_same_result(
+            GROUP_OPERATIONS["sums"](group), GROUP_OPERATIONS["sums"](other)
+        )
+        assert_same_result(group.filter(pl.col("x") > 1), other.filter(pl.col("x") > 1))
+
+    for step in (1, 2, -1):
+        result = pl.concat([group for _, group in actual[::step]])
+        df = pl.concat([group for _, group in expected[::step]])
+        assert_same_result(result["x"].sum(), df["x"].sum())
+        for name in df.columns:
+            assert_same_result(result[name], df[name])
+
+
+def test_groups_do_not_take_memory(tmp_path: Path) -> None:
+    # Reading a column of all groups at once would need 8 MB.
+    path = tmp_path / "data.parquet"
+    i = pl.int_range(1_000_000, eager=True)
+    df = pl.DataFrame({"k": i % 10, "x": i.shuffle(1), "y": i.shuffle(2)})
+    df.write_parquet(path)
+    groups = [group for _, group in pl.read_parquet(path).group_by("k")]
+    results = [group.head(1) for group in groups]
+    for group in groups:
+        assert group["x"].sum() > 0
+        assert group.filter(pl.col("y") > 5).height > 0
+        assert group.get_columns()[1].len() == 100_000
+        assert is_deferred(group)
+    # A few rows do not keep the others.
+    assert sum(result.estimated_size() for result in results) == 10 * 3 * 8
+
+
+def test_groups_in_threads(tmp_path: Path, groups_df: pl.DataFrame) -> None:
+    path = tmp_path / "data.parquet"
+    groups_df.write_parquet(path)
+    groups = pl.read_parquet(path).partition_by("k", "short")
+    expected = groups_df.partition_by("k", "short")
+
+    def check(i: int) -> None:
+        group, other = groups[i % len(groups)], expected[i % len(groups)]
+        assert group["x"].sum() == other["x"].sum()
+        assert_frame_equal(group.filter(pl.col("x") > 1), other.filter(pl.col("x") > 1))
+
+    with ThreadPoolExecutor(8) as executor:
+        list(executor.map(check, range(400)))
+
+
+def test_groups_of_changed_frames(path: Path, df: pl.DataFrame) -> None:
+    def results(df: pl.DataFrame) -> list[Any]:
+        frames = [
+            df,
+            df.filter(pl.col("a") % 3 > 0),
+            df.with_columns(a=pl.col("d") + 1, new=pl.col("c")),
+            df.sort("b", "c"),
+            df[100:900],
+            pl.concat([df, df[:10]]),
+            df.rename({"b": "a", "a": "b"}).with_columns(b=pl.col("a") % 4),
+        ]
+        output = []
+        for frame in frames:
+            for key, group in frame.group_by("b", maintain_order=True):
+                output += [str(key), group["a"].sum(), group.sort("d", "a"), group["c"]]
+        return output
+
+    assert_same_result(results(pl.read_parquet(path)), results(df))
+
+
+@pytest.mark.parametrize("n_groups", [255, 256, 65_536])
+def test_numbers_of_groups(tmp_path: Path, n_groups: int) -> None:
+    i = pl.int_range(200_000, eager=True)
+    df = pl.DataFrame({"k": i * 7919 % n_groups, "x": i})
+    df.write_parquet(tmp_path / "data.parquet")
+    deferred = pl.read_parquet(tmp_path / "data.parquet")
+    heights = {}
+    for (key,), group in deferred.group_by("k", maintain_order=True):
+        heights[key] = group.height
+        if key % 5000 == 0:
+            assert_frame_equal(group, df.filter(pl.col("k") == key))
+    assert len(heights) == n_groups
+    lengths = df.group_by("k", maintain_order=True).len()
+    assert list(heights.items()) == lengths.rows()
+
+
+@pytest.mark.parametrize("max_part_size", [0, 2**30])
+@pytest.mark.parametrize("by", [["k"], ["t"], ["flag"], ["m"], ["k", "flag"]])
+@pytest.mark.parametrize("sort_by", ["i", "k", "t", "flag", "m", "enum", None])
+@pytest.mark.parametrize("descending", [True, False])
+def test_flags_of_groups(
+    tmp_path: Path,
+    plmonkeypatch: pytest.MonkeyPatch,
+    max_part_size: int,
+    by: list[str],
+    sort_by: str | None,
+    descending: bool,
+) -> None:
+    plmonkeypatch.setattr(_deferred, "MAX_PART_SIZE", max_part_size)
+    i = pl.int_range(2000, eager=True).alias("i")
+    keys = i.to_frame().select(
+        "i",
+        k=i * 7 % 13,
+        t=(i * 7 % 11 + 100).cast(pl.String),
+        flag=i % 3 == 0,
+        m=pl.when(i % 3 > 0).then(i % 7),
+        enum=(i % 2).cast(pl.String).cast(pl.Enum(["0", "1"])),
+    )
+    keys.write_parquet(tmp_path / "data.parquet")
+    # Files are read without flags.
+    keys = pl.DataFrame(keys.to_dict(as_series=False), schema=keys.schema)
+
+    def flags(group: pl.DataFrame) -> list[Any]:
+        rows = [group, group[2:9]]
+        # An operation of the engine, and one that reads a column.
+        rows.append(group.filter(pl.col("i") > 500))
+        flags = [[(s.name, s.flags) for s in df.get_columns()] for df in rows]
+        last = group.select(pl.all().arg_max()).row(0)
+        return [group["i"].to_list(), flags, group["k"].flags, last]
+
+    def flags_of_groups(df: pl.DataFrame) -> dict[str, Any]:
+        if sort_by is not None:
+            df = df.sort(sort_by, descending=descending, maintain_order=True)
+        mapped = []
+
+        def add(group: pl.DataFrame) -> pl.DataFrame:
+            mapped.append(flags(group))
+            return group
+
+        df.group_by(by, maintain_order=True).map_groups(add)
+        return {
+            "partition_by": [flags(group) for group in df.partition_by(by)],
+            "loop": [flags(g) for _, g in df.group_by(by, maintain_order=True)],
+            "map_groups": mapped,
+        }
+
+    actual = flags_of_groups(pl.read_parquet(tmp_path / "data.parquet"))
+    expected = flags_of_groups(keys)
+    for way, groups in expected.items():
+        assert actual[way] == groups, way
+
+
+@pytest.mark.parametrize("max_part_size", [0, 2**30])
+def test_flags_of_groups_that_are_set(
+    tmp_path: Path, plmonkeypatch: pytest.MonkeyPatch, max_part_size: int
+) -> None:
+    # Whether these columns are flagged is only known once they are read.
+    plmonkeypatch.setattr(_deferred, "MAX_PART_SIZE", max_part_size)
+    i = pl.int_range(200_000, eager=True)
+    df = pl.DataFrame({"i": i, "k": i * 7 % 13, "x": -i // 9, "y": i % 1000})
+    df.write_parquet(tmp_path / "data.parquet", row_group_size=30_000)
+    deferred = pl.read_parquet(tmp_path / "data.parquet").with_columns(
+        pl.col("i").set_sorted(), pl.col("x").set_sorted(descending=True)
+    )
+    for group in deferred.partition_by("k"):
+        assert group["i"].flags["SORTED_ASC"]
+        assert group["x"].flags["SORTED_DESC"]
+        assert not any(group["y"].flags.values())
+        assert group["x"].arg_min() == group.height - 1
+    for _, group in deferred.group_by("k"):
+        assert not any(group["i"].flags.values())
 
 
 def test_zeros_as_keys_of_parts(tmp_path: Path) -> None:
