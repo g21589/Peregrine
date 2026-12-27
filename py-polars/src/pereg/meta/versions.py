@@ -21,7 +21,7 @@ def show_versions() -> None:
     --------
     >>> pl.show_versions()  # doctest: +SKIP
     --------Version info---------
-    Peregrine:            0.0.2
+    Peregrine:            0.0.3
     Polars:               2.2.0
     Build:                a1b2c3d4e5f
     Index type:           UInt32
