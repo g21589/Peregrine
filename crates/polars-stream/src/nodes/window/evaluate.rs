@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use polars_arrow::array::builder::ShareStrategy;
 use polars_core::frame::builder::DataFrameBuilder;
+use polars_core::prelude::row_encode::_get_rows_encoded;
 use polars_core::prelude::sort::arg_sort;
 use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
@@ -804,6 +805,7 @@ fn evaluate_partition(
     drop(all_rows);
 
     // The rows sorted by the order key, stable if ties must stay in input order.
+    let mut order_rows = None;
     let order_idx = match &params.order_by {
         None => None,
         Some((order_by, options)) => {
@@ -811,12 +813,23 @@ fn evaluate_partition(
                 .iter()
                 .map(|name| df.column(name).cloned())
                 .collect::<PolarsResult<Vec<_>>>()?;
+            if params.ordered_eval && !options.maintain_order {
+                order_rows = Some(_get_rows_encoded(
+                    &keys,
+                    &options.descending,
+                    &options.nulls_last,
+                )?);
+            }
             let options = SortMultipleOptions {
                 maintain_order: params.ordered_eval,
                 ..options.clone()
             };
-            let order_idx = arg_sort(&keys, options)?;
-            Some(order_idx.rechunk().downcast_as_array().values().clone())
+            if order_rows.is_some() {
+                None
+            } else {
+                let order_idx = arg_sort(&keys, options)?;
+                Some(order_idx.rechunk().downcast_as_array().values().clone())
+            }
         },
     };
 
@@ -831,7 +844,7 @@ fn evaluate_partition(
         sum += *offset;
         *offset = sum;
     }
-    let gathered_row_for_sorted_row = if num_groups == 1 {
+    let mut gathered_row_for_sorted_row = if num_groups == 1 {
         order_idx.map_or_else(|| (0..height as IdxSize).collect(), |idx| idx.to_vec())
     } else {
         let mut gathered_rows = vec![0 as IdxSize; height];
@@ -852,6 +865,24 @@ fn evaluate_partition(
         gathered_rows
     };
     drop(group_idxs);
+    if let Some(rows) = order_rows {
+        // The in-memory engine sorts each partition on its own with this sort, which decides how it
+        // orders ties.
+        let mut partitions = Vec::with_capacity(num_groups);
+        let mut rest = gathered_row_for_sorted_row.as_mut_slice();
+        for w in offsets.windows(2) {
+            let partition;
+            (partition, rest) = rest.split_at_mut((w[1] - w[0]) as usize);
+            partitions.push(partition);
+        }
+        RAYON.install(|| {
+            partitions.into_par_iter().for_each(|partition| {
+                // SAFETY: the rows are below the height.
+                let row = |i: IdxSize| unsafe { rows.value_unchecked(i as usize) };
+                partition.sort_unstable_by(|a, b| row(*a).cmp(row(*b)));
+            })
+        });
+    }
 
     let is_identity = gathered_row_for_sorted_row
         .iter()

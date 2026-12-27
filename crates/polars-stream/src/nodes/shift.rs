@@ -5,6 +5,7 @@ use polars_async::executor::TaskMetricAggregator;
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::*;
 use polars_core::schema::Schema;
+use polars_expr::dispatch::shift_and_fill;
 use polars_ooc::{MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
 
 use super::compute_node_prelude::*;
@@ -149,6 +150,19 @@ impl ShiftState {
     }
 }
 
+/// Converts the fill value to the type of the column that is shifted. Raises the errors of the
+/// in-memory engine if this is not possible.
+fn with_output_type(fill: DataFrame, output_schema: &Schema) -> PolarsResult<DataFrame> {
+    if fill.height() == 0 {
+        return Ok(DataFrame::empty_with_schema(output_schema));
+    }
+    let (name, dtype) = output_schema.get_at_index(0).unwrap();
+    let row = Column::full_null(name.clone(), 1, dtype);
+    let n = Column::new_scalar(PlSmallStr::from_static("n"), Scalar::from(1i64), 1);
+    let fill = fill.columns()[0].head(Some(1));
+    Ok(shift_and_fill(&[row, n, fill])?.into_frame())
+}
+
 impl ShiftNode {
     pub fn new(
         output_schema: Arc<Schema>,
@@ -211,7 +225,7 @@ impl ComputeNode for ShiftNode {
                 };
 
                 let fill_frame = if let Some(fill) = fill {
-                    fill.get_output()?.unwrap()
+                    with_output_type(fill.get_output()?.unwrap(), output_schema)?
                 } else {
                     DataFrame::empty_with_schema(output_schema)
                 };

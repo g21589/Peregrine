@@ -46,7 +46,8 @@ fn shift_and_fill_with_mask(s: &Column, n: i64, fill_value: &Column) -> PolarsRe
     s.shift(n).zip_with_same_type(&mask, fill_value)
 }
 
-pub(super) fn shift_and_fill(args: &[Column]) -> PolarsResult<Column> {
+/// Shifts `args[0]` by `args[1]` rows, and fills the gap with `args[2]`.
+pub fn shift_and_fill(args: &[Column]) -> PolarsResult<Column> {
     let s = &args[0];
     let n_s = &args[1].cast(&DataType::Int64)?;
     let n = n_s.i64()?;

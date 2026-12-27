@@ -150,7 +150,8 @@ impl ComputeNode for PeakMinMaxNode {
                             },
                             State::Done => unreachable!(),
                         };
-                        let end = &column.get(0).unwrap();
+                        // Physical, as the values of the column that they are compared with.
+                        let end = &column.get(0).unwrap().to_physical();
                         let out = peaks::peak_min_max(prev_column, start, end, self.is_peak_max)?
                             .into_column();
 

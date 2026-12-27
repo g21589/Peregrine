@@ -150,6 +150,7 @@ impl CompressedTableBuilder {
                 order: None,
                 chunk_lengths: None,
                 sorted: None,
+                constant: None,
             };
             (name.clone(), column)
         });
@@ -308,6 +309,8 @@ struct TableColumn {
     order: Option<ColumnOrder>,
     chunk_lengths: Option<Arc<[usize]>>,
     sorted: Option<IsSorted>,
+    /// See [`CompressedTable::set_constant`].
+    constant: Option<Scalar>,
 }
 
 /// Columns that are kept compressed, in blocks that can be read one at a time.
@@ -363,7 +366,8 @@ impl CompressedTable {
     pub fn may_be_flagged_as_sorted(&self, name: &str) -> bool {
         let column = &self.columns[name];
         let mut blocks = column.blocks.iter();
-        column.order.is_none() && blocks.all(|block| block.is_flagged_as_sorted())
+        column.constant.is_some()
+            || (column.order.is_none() && blocks.all(|block| block.is_flagged_as_sorted()))
     }
 
     /// Whether [`in_order`](Self::in_order) supports a column. Panics if it is missing.
@@ -406,11 +410,41 @@ impl CompressedTable {
     /// The flag that the column has in Polars, if it is known. Those of the blocks do not tell
     /// whether the whole column is sorted.
     pub fn sorted_flag(&self, name: &str) -> Option<IsSorted> {
-        self.columns.get(name)?.sorted
+        let column = self.columns.get(name)?;
+        match column.constant {
+            Some(_) => Some(IsSorted::Ascending),
+            None => column.sorted,
+        }
     }
 
     pub fn set_sorted_flag(&mut self, name: &str, sorted: IsSorted) {
         self.columns.get_mut(name).unwrap().sorted = Some(sorted);
+    }
+
+    /// The value of all rows, if the column is read as a scalar.
+    pub fn constant(&self, name: &str) -> Option<&Scalar> {
+        self.columns.get(name)?.constant.as_ref()
+    }
+
+    /// Reads a column as a scalar from now on, as the in-memory engine has it: that engine picks
+    /// other rows by a scalar than by a column with as many equal values. All rows have to have
+    /// this value.
+    pub fn set_constant(&mut self, name: &str, value: Scalar) {
+        self.columns.get_mut(name).unwrap().constant = Some(value);
+    }
+
+    /// The value of all rows, if they have the same.
+    pub fn find_constant(&self, name: &str) -> Option<Scalar> {
+        let column = self.select(std::iter::once(&PlSmallStr::from_str(name)));
+        let mut value = None;
+        for block in self.blocks_of(&(0..self.height)) {
+            let rows = column.read_block(block, &(0..self.height));
+            let found = constant_value(&rows.columns()[0])?;
+            if value.get_or_insert_with(|| found.clone()) != &found {
+                return None;
+            }
+        }
+        value
     }
 
     /// Adds the columns of a table with as many rows.
@@ -483,6 +517,9 @@ impl CompressedTable {
             .columns
             .iter()
             .map(|(name, column)| {
+                if let Some(value) = &column.constant {
+                    return Column::new_scalar(name.clone(), value.clone(), end - start);
+                }
                 let values = match &column.order {
                     None => {
                         let values = column.blocks[block].decompress_column_at(0);
@@ -589,6 +626,30 @@ impl CompressedTable {
         }
         Ok(df)
     }
+}
+
+/// The value of all rows of a column, if they have the same. Returns `None` for types that cannot be
+/// compared.
+pub fn constant_value(column: &Column) -> Option<Scalar> {
+    if let Column::Scalar(column) = column {
+        return (!column.is_empty()).then(|| column.scalar().clone());
+    }
+    if column.is_empty() || column.dtype().contains_objects() {
+        return None;
+    }
+    let value = Scalar::new(column.dtype().clone(), column.get(0).ok()?.into_static());
+    let is_constant = if value.is_null() {
+        column.null_count() == column.len()
+    } else {
+        let is_same = |rows: Column| {
+            let constant = Column::new_scalar(rows.name().clone(), value.clone(), rows.len());
+            let is_same = rows.equal_missing(&constant);
+            rows.null_count() == 0 && is_same.is_ok_and(|is_same| is_same.all())
+        };
+        // Most columns that are not constant end with another value.
+        is_same(column.tail(Some(1))) && is_same(column.clone())
+    };
+    is_constant.then_some(value)
 }
 
 /// Selects some of the rows of a column. Copies them if they are few, as a slice would keep all rows
@@ -699,6 +760,52 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_constants() {
+        let height = CompressedTable::BLOCK_ROWS + 7;
+        let table = |values: Vec<Column>| {
+            let df = DataFrame::new(height, values).unwrap();
+            let mut builder = CompressedTableBuilder::default();
+            for start in (0..height).step_by(CompressedTable::BLOCK_ROWS) {
+                builder.push(df.slice((start as i64, CompressedTable::BLOCK_ROWS)));
+            }
+            builder.finish()
+        };
+        let full = |value: Option<f64>| {
+            Float64Chunked::from_iter_options("x".into(), std::iter::repeat_n(value, height))
+        };
+        let constant = |values: Column| table(vec![values]).find_constant("x");
+        assert_eq!(constant(full(Some(2.5)).into_column()), Some(2.5f64.into()));
+        let null = constant(full(None).into_column()).unwrap();
+        assert!(null.is_null() && null.dtype() == &DataType::Float64);
+        // Another value or null in one row, in either block.
+        for row in [0, 5, height - 1] {
+            for value in [None, Some(3.0)] {
+                let values = (0..height).map(|i| if i == row { value } else { Some(2.5) });
+                let values = Float64Chunked::from_iter_options("x".into(), values);
+                assert_eq!(constant(values.into_column()), None);
+            }
+        }
+
+        let mut table = table(vec![
+            full(Some(2.5)).into_column(),
+            Column::new("row".into(), (0..height as u64).collect::<Vec<_>>()),
+        ]);
+        assert_eq!(table.find_constant("row"), None);
+        assert_eq!(table.constant("x"), None);
+        table.set_constant("x", 2.5f64.into());
+        assert_eq!(table.sorted_flag("x"), Some(IsSorted::Ascending));
+        assert_eq!(table.sorted_flag("row"), None);
+        for rows in [0..height, 3..9, height - 2..height] {
+            let df = table.read(rows.clone(), &table.schema()).unwrap();
+            let x = df.column("x").unwrap();
+            assert!(x.equals(&full(Some(2.5)).into_column().slice(0..rows.len())));
+            let expected: Vec<u64> = rows.map(|row| row as u64).collect();
+            let expected = Column::new("row".into(), expected);
+            assert!(df.column("row").unwrap().equals(&expected));
+        }
     }
 
     #[test]

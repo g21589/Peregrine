@@ -1410,9 +1410,27 @@ sums of floats and what is computed from them (see
   memory. This affects rows with equal keys if `top_k` and `bottom_k` go by text or by a sorted
   column, and joins on two columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on
   it. A descending sort can order equal keys differently after `pl.concat` of several filtered
-  DataFrames that each have one row or none left.
+  DataFrames that each have one row or none left. `df.select(pl.col("a").top_k(100))` returns the
+  values in order, while Polars does that only for a few of them.
+- The numbers that `to_physical` returns for a categorical column depend on the order in which
+  categories are first seen. If several files are read, this can be another file than in Polars.
+- `reverse` keeps the type of a list column in which all lists are null. Polars makes it
+  `List(Null)`.
 - The streaming engine of Polars does not notice when `rolling` gets unsorted data from
   `pl.concat`, and gives a result. Peregrine raises the error that the other engine raises.
+- If a sort follows another one, the optimizer of Polars drops the first, also if the second goes by
+  a value that depends on the order of the rows, such as `pl.col("a").cum_sum()`. A `LazyFrame` then
+  gives another result than a `DataFrame`. Peregrine keeps both sorts.
+- A `LazyFrame` that reads a Parquet file and compares an enum with a text that is none of its
+  categories raises an error in Polars. In Peregrine no row matches, as in a `DataFrame`.
+- `pl.scan_parquet(...).filter(-pl.col("a") > 0)` can lose rows in Polars, and so can filters on
+  `pl.col("a") * 2`, `pl.col("a") + 100` and the like, and `top_k` of them, if some of the integers
+  overflow: `-pl.col("a")` does for -128 in an `Int8` column. Polars then skips parts of the file
+  that have matching rows. Peregrine reads them.
+- The streaming engine of Polars stops with an error or gives other values or types than the other
+  engine for some operations: `peak_max` of a decimal or enum, `shift` with a fill value of another
+  type, `interpolate` of a boolean column, and `cum_prod` of a literal, or of a column with a zero
+  before large numbers. In Peregrine, both engines give the same.
 - Polars takes a sorted column for sorted after `cast(..., wrap_numerical=True)`, even if values
   wrapped around, so that a later sort does nothing. Peregrine sorts it.
 - `group_by` with a Series of one row as the only key and `len()` as the only result counts one
@@ -1445,7 +1463,7 @@ the run. To release a version:
 
 1. Change it in `py-polars/pyproject.toml`, in a pull request. PyPI does not take a version twice.
 2. Start [Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) on `main` with
-   `release`, or push the tag: `git tag 0.0.4 && git push origin 0.0.4`.
+   `release`, or push the tag: `git tag 0.0.5 && git push origin 0.0.5`.
 
 This builds and tests the wheels, installs them on every version of Python, tags the commit, uploads
 the wheels to PyPI, installs them again from there, and adds them to a

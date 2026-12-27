@@ -14,6 +14,7 @@ from pereg.testing import assert_frame_equal
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from pereg._typing import TimeUnit
     from tests.conftest import PlMonkeyPatch
 
 N_ROW_GROUPS = 200
@@ -264,3 +265,85 @@ def test_expression_that_raises_is_evaluated(
     q = pl.scan_parquet(path).with_columns(k=expr).filter(pl.col("k").is_null())
     with pytest.raises(pl.exceptions.PolarsError):
         q.collect()
+
+
+T = pl.col("t")
+
+
+@pytest.mark.parametrize("dtype", [pl.Int8, pl.UInt8, pl.Int32, pl.Int64, pl.UInt64])
+@pytest.mark.parametrize("rows_per_group", [4, 50])
+def test_overflow_does_not_skip_row_groups(
+    dtype: pl.DataType, rows_per_group: int, tmp_path: Path
+) -> None:
+    rng = random.Random(2)
+    low, high = pl.select(low=dtype.min(), high=dtype.max()).row(0)
+    small = [rng.randint(max(low, -20), 20) for _ in range(40)]
+    values = [low, low + 1, low + 2, *small, high - 2, high - 1, high]
+    values += [rng.randint(low, high) for _ in range(40)] + [None] * 5
+    path = tmp_path / "data.parquet"
+    df = pl.DataFrame({"t": values}, schema={"t": dtype})
+    df.write_parquet(path, row_group_size=rows_per_group)
+
+    exprs = [T + 100, T - 100, 100 - T, T * 2, T * 3 + 5, (T + 1) // 2, (T - 1) // 3]
+    if low < 0:
+        exprs += [-T, T * -1, T * -3, T // -1, T // -2, -(T + 1), -T - 1]
+    k = pl.col("k")
+    for expr in exprs:
+        lf = pl.scan_parquet(path).select(k=expr)
+        expected = df.lazy().select(k=expr)
+        for value in [0, 3, high - 1]:
+            for predicate in [k < value, k >= value, k == value, k != value]:
+                assert_frame_equal(
+                    lf.filter(predicate).collect(),
+                    expected.filter(predicate).collect(engine="in-memory"),
+                )
+        for descending in [False, True]:
+            assert_frame_equal(
+                lf.sort("k", descending=descending, nulls_last=True)
+                .head(5)
+                .collect(engine="streaming"),
+                expected.sort("k", descending=descending, nulls_last=True)
+                .head(5)
+                .collect(engine="in-memory"),
+            )
+
+
+@pytest.mark.parametrize("time_unit", ["ms", "us", "ns"])
+def test_overflow_of_times_does_not_skip_row_groups(
+    time_unit: TimeUnit, tmp_path: Path
+) -> None:
+    second = {"ms": 10**3, "us": 10**6, "ns": 10**9}[time_unit]
+    limit = 2**63
+    values = [-limit, -limit + 1, 0, second, 2 * second, limit - 1, None, -second]
+    duration = pl.Duration(time_unit)
+    offset = pl.lit(timedelta(milliseconds=5), dtype=duration)
+    path = tmp_path / "data.parquet"
+    for dtype, exprs in [
+        (duration, [-T, T + offset, T - offset, offset - T]),
+        (pl.Datetime(time_unit), [T + offset, T - offset]),
+    ]:
+        df = pl.DataFrame({"t": pl.Series(values, dtype=pl.Int64).cast(dtype)})
+        df.write_parquet(path, row_group_size=3)
+        for expr in exprs:
+            lf = pl.scan_parquet(path).select(k=expr)
+            expected = df.lazy().select(k=expr)
+            for value in [0, second, -second]:
+                bound = pl.lit(value, dtype=pl.Int64).cast(dtype)
+                for predicate in [pl.col("k") < bound, pl.col("k") >= bound]:
+                    assert_frame_equal(
+                        lf.filter(predicate).collect(),
+                        expected.filter(predicate).collect(engine="in-memory"),
+                    )
+
+
+def test_row_groups_without_overflow_are_skipped(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "data.parquet"
+    # Only the first of five row groups has a value that overflows in `-t`.
+    df = pl.DataFrame({"t": range(-128, 122)}, schema={"t": pl.Int8})
+    df.write_parquet(path, row_group_size=50)
+    q = pl.scan_parquet(path).filter(-T <= -100)
+    out, log = reader_log(q, plmonkeypatch, capfd)
+    assert "reading 2 / 5 row groups" in log
+    assert out["t"].to_list() == [-128, *range(100, 122)]

@@ -47,7 +47,8 @@ impl_reverse!(BinaryOffsetType, BinaryOffsetChunked);
 
 impl ChunkReverse for ListChunked {
     fn reverse(&self) -> Self {
-        if self.is_empty() {
+        // The type of the values gets lost below if there are none.
+        if self.null_count() == self.len() {
             return self.clone();
         };
         let ca: Self = self.series_iter().rev().collect_trusted();

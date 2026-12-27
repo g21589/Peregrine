@@ -13,7 +13,7 @@ use polars_error::{polars_ensure, polars_warn};
 use polars_expr::prelude::PhysicalExpr;
 use polars_expr::{ExpressionConversionState, create_physical_expr};
 use polars_io::predicates::{
-    ColumnIoExpr, DynamicPredicateSource, RuntimeRangeHint, ScanIOPredicate,
+    ColumnIoExpr, DynamicPredicateSource, OrderKeepingIoExpr, RuntimeRangeHint, ScanIOPredicate,
 };
 use polars_plan::dsl::default_values::{DefaultFieldValues, IcebergDefaultFieldValues};
 use polars_plan::dsl::deletion::DeletionFilesList;
@@ -336,7 +336,8 @@ fn runtime_range_hint(
             constant: None,
         }));
     }
-    let Some(OrderKeeping { column, .. }) = order_keeping_column(input, expr_arena, schema) else {
+    let Some(OrderKeeping { column, range, .. }) = order_keeping_column(input, expr_arena, schema)
+    else {
         return Ok(None);
     };
     let expr = create_physical_expr(
@@ -347,7 +348,10 @@ fn runtime_range_hint(
     )?;
     Ok(Some(RuntimeRangeHint {
         column,
-        order_keeping_expr: Some(Arc::new(OrderKeepingExpr(expr))),
+        order_keeping_expr: Some(OrderKeepingIoExpr {
+            expr: Arc::new(OrderKeepingExpr(expr)),
+            range,
+        }),
         source,
         constant: None,
     }))

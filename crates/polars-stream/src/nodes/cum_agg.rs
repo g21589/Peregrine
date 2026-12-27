@@ -7,7 +7,8 @@ use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::prelude::{AnyValue, DataType, IntoColumn, Scalar, Series};
 use polars_error::PolarsResult;
 use polars_ops::series::{
-    cum_count, cum_max, cum_max_with_init, cum_min, cum_min_with_init, cum_prod, cum_sum,
+    cum_count, cum_max, cum_max_with_init, cum_min, cum_min_with_init, cum_prod,
+    cum_prod_with_init, cum_sum,
 };
 use polars_utils::kahan_sum::KahanSum;
 use polars_utils::pl_str::PlSmallStr;
@@ -23,6 +24,7 @@ use crate::{DEFAULT_DISTRIBUTOR_BUFFER_SIZE, DEFAULT_LINEARIZER_BUFFER_SIZE};
 
 /// Computes the cumulative aggregate of each morsel in parallel, then combines
 /// each of them with the aggregate of all preceding morsels, again in parallel.
+/// Products of floats are computed one morsel after another.
 pub struct CumAggNode {
     kind: CumAggKind,
     dtype: DataType,
@@ -50,6 +52,13 @@ impl CumAggKind {
             Self::Count => cum_count(s, false),
             Self::Prod => cum_prod(s, false),
         }
+    }
+
+    /// Whether the values have to be combined one by one. The product of a morsel of
+    /// floats can overflow to infinity where the product of all values does not, and
+    /// zero times infinity is NaN.
+    fn is_sequential(self, dtype: &DataType) -> bool {
+        matches!(self, Self::Prod) && dtype.is_float()
     }
 
     /// Combines every value of a local cumulative aggregate with the aggregate
@@ -157,6 +166,7 @@ impl ComputeNode for CumAggNode {
 
         let kind = self.kind;
         let dtype = &self.dtype;
+        let is_sequential = kind.is_sequential(dtype);
         let running_agg = &mut self.running_agg;
 
         // Compute the cumulative aggregate within each morsel, and its last non-null value.
@@ -169,14 +179,16 @@ impl ComputeNode for CumAggNode {
 
                     let consume_token = morsel.take_consume_token();
                     let mut last = Scalar::null(DataType::Null);
-                    let morsel = morsel
-                        .try_map(|df| {
-                            assert_eq!(df.width(), 1);
-                            let local = kind.local_cum_agg(df[0].as_materialized_series())?;
-                            last = local.last_non_null();
-                            PolarsResult::Ok(local.into_column().into_frame())
-                        })
-                        .await?;
+                    if !is_sequential {
+                        morsel = morsel
+                            .try_map(|df| {
+                                assert_eq!(df.width(), 1);
+                                let local = kind.local_cum_agg(df[0].as_materialized_series())?;
+                                last = local.last_non_null();
+                                PolarsResult::Ok(local.into_column().into_frame())
+                            })
+                            .await?;
+                    }
 
                     if inserter
                         .insert(Priority(Reverse(morsel.seq()), (morsel, last)))
@@ -194,9 +206,23 @@ impl ComputeNode for CumAggNode {
 
         // Determine the aggregate of all preceding morsels, in order.
         join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-            while let Some(Priority(_, (morsel, last))) = linearizer.get().await {
-                let preceding = running_agg.as_ref().map(RunningAgg::to_scalar);
-                if !last.is_null() {
+            while let Some(Priority(_, (mut morsel, mut last))) = linearizer.get().await {
+                let mut preceding = running_agg.as_ref().map(RunningAgg::to_scalar);
+                if is_sequential {
+                    let init = preceding.take().unwrap_or_default();
+                    morsel = morsel
+                        .try_map(|df| {
+                            assert_eq!(df.width(), 1);
+                            let s = df[0].as_materialized_series();
+                            let product = cum_prod_with_init(s, false, init.value())?;
+                            last = product.last_non_null();
+                            PolarsResult::Ok(product.into_column().into_frame())
+                        })
+                        .await?;
+                    if !last.is_null() {
+                        *running_agg = Some(RunningAgg::new(kind, last));
+                    }
+                } else if !last.is_null() {
                     match running_agg {
                         Some(agg) => agg.combine(kind, last)?,
                         None => *running_agg = Some(RunningAgg::new(kind, last)),

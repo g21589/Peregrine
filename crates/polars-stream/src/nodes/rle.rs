@@ -199,10 +199,11 @@ impl ComputeNode for RleNode {
                             values.push_any_value(last);
                         }
 
-                        // Actually gather the remaining values.
+                        // Actually gather the remaining values. This needs a single chunk, and a
+                        // morsel can have several.
                         unsafe {
                             values.gather_extend(
-                                column.as_materialized_series(),
+                                &column.as_materialized_series().rechunk(),
                                 &idxs,
                                 ShareStrategy::Always,
                             )

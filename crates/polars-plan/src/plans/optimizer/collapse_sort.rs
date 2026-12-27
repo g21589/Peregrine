@@ -3,7 +3,7 @@ use polars_core::prelude::*;
 use polars_utils::arena::{Arena, Node};
 
 use super::OptimizationRule;
-use crate::plans::{AExpr, is_sorted};
+use crate::plans::{AExpr, is_elementwise_rec, is_sorted};
 use crate::prelude::*;
 
 pub struct CollapseSort {}
@@ -62,6 +62,14 @@ fn try_collapse_sorts(node: Node, lp_arena: &Arena<IR>, expr_arena: &Arena<AExpr
     else {
         return None;
     };
+
+    // Values such as `cum_sum` depend on the order of the rows, which the first sort decides.
+    if !by_column
+        .iter()
+        .all(|by| is_elementwise_rec(by.node(), expr_arena))
+    {
+        return None;
+    }
 
     assert!(descending.len() == by_column.len() && nulls_last.len() == by_column.len());
     assert!(in_descending.len() == in_by_column.len() && in_nulls_last.len() == in_by_column.len());
