@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title desc">
+<title id="title">Peregrine</title>
+<desc id="desc">The head of a peregrine falcon on white. The bars on its breast are filled to a fifth.</desc>
+<rect x="3" y="3" width="506" height="506" rx="112" fill="#ffffff" stroke="#d9dee5" stroke-width="6"/>
+<!-- The bars on the breast: all rows, and the fifth of the memory that they should take. -->
+<g fill="none" stroke-width="24" stroke-linecap="round">
+<path stroke="#cfe2fb" d="M196 358H352M178 396H378M150 434H390"/>
+<path stroke="#257de0" d="M196 358H208M178 396H198.8M150 434H178.8"/>
+</g>
+<!-- Hood, nape and moustache. The cheek and the throat are the white of the background. -->
+<path fill="#16283f" d="M366 158C334 100 284 66 224 66C142 66 86 126 86 208C86 288 92 356 60 424C116 412 152 370 160 310C165 274 172 246 197 237C221 229 240 243 244 272C248 302 250 330 268 356C300 330 318 298 322 258C340 200 352 180 366 158Z"/>
+<!-- Beak -->
+<path fill="#ffb21a" d="M358 145C374 146 384 148 397 153C384 176 381 210 388 242C362 238 341 246 321 262C322 214 333 176 358 145Z"/>
+<path fill="#16283f" d="M396 153C428 164 446 188 448 220C449 243 444 262 434 278C427 258 411 245 387 242C380 210 383 176 396 153Z"/>
+<!-- Eye, under the brow -->
+<circle cx="282" cy="176" r="36" fill="#ffb21a"/>
+<circle cx="282" cy="176" r="25" fill="#0b1420"/>
+<circle cx="292" cy="172" r="7.5" fill="#ffffff"/>
+<path fill="#16283f" d="M236 143L330 162L324 126L250 116Z"/>
+</svg>

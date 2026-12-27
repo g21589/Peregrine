@@ -1,15 +1,78 @@
-# Peregrine
+<p align="center">
+  <img src="docs/logo/icon.svg" width="160" height="160" alt="Icon: the head of a peregrine falcon. The bars on its breast are filled to a fifth.">
+</p>
 
-A fork of [Polars](https://github.com/pola-rs/polars) that aims to use 80% less memory on
+<h1 align="center">Peregrine</h1>
+
+<p align="center">
+  <b>A fork of Polars for large data in little memory</b>
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/pereg/"><img src="https://img.shields.io/pypi/v/pereg?color=257de0" alt="Version on PyPI"></a>
+  <a href="https://pypi.org/project/pereg/"><img src="https://img.shields.io/pypi/pyversions/pereg?color=257de0" alt="Versions of Python"></a>
+  <a href="https://github.com/g21589/Peregrine/actions/workflows/ci.yml"><img src="https://github.com/g21589/Peregrine/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-257de0" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <a href="#using-it">Using it</a> ·
+  <a href="#how-it-saves-memory">How it saves memory</a> ·
+  <a href="#compared-with-polars-operation-by-operation">Compared with Polars</a> ·
+  <a href="#differences-from-polars">Differences</a> ·
+  <a href="#releases">Releases</a>
+</p>
+
+Peregrine is a fork of [Polars](https://github.com/pola-rs/polars) that aims to use 80% less memory on
 large data, at the same speed, with identical output and without external storage.
 Existing Python Polars code should run on it after changing the import. It is a package of its own,
 which does not need Polars and does not affect it.
 
 [Compared with Polars, operation by operation](#compared-with-polars-operation-by-operation) lists the
-memory and the time of about 800 operations.
+memory and the time of about 800 operations. Half of them take less than a tenth of the memory that
+they take with Polars, and half of them are more than twice as fast. It also lists those that save
+little.
 
 It is based on Polars 2.2.0. [`acceptance/`](acceptance/README.md) defines what it has to
 achieve.
+
+## Using it
+
+The package is called `pereg`. It needs neither Polars nor any other package, and runs on Python
+3.10 to 3.15:
+
+```sh
+pip install pereg
+```
+
+Change the import, and the rest of a program stays as it is:
+
+```python
+import pereg as pl
+
+pl.read_parquet("data.parquet").group_by("key").agg(pl.col("value").sum())
+```
+
+The same goes for the modules in it, such as `from pereg.testing import assert_frame_equal`.
+
+Polars can be installed in the same environment, and a program can use both. They share no files,
+types, options or caches. Data goes from one to the other without a copy, through Arrow:
+`pl.DataFrame(df)` turns a DataFrame of either into one of the other.
+
+- `Config` applies to only one of them. Peregrine reads the `POLARS_*` environment variables too,
+  so that settings such as `POLARS_MAX_THREADS` keep working, but its `Config` writes to
+  `PEREG_*` variables, which take precedence.
+- Packages that look for Polars objects, such as great_tables, do not know those of Peregrine. Give
+  them a DataFrame of Polars, or let the whole program use Peregrine as Polars, without changing
+  it:
+
+  ```python
+  import pereg.as_polars  # Before anything imports Polars.
+
+  import polars as pl  # Peregrine, in this program only.
+  ```
+
+- A pickled DataFrame of Polars can only be read with Polars.
 
 ## How it saves memory
 
@@ -1318,44 +1381,6 @@ sums of floats and what is computed from them (see
 [below](#differences-from-polars)), and two that differ between two runs of Polars too:
 `approx_quantile`, and the numbers that `cat.physical` returns.
 
-## Using it
-
-The package is called `pereg`. It needs neither Polars nor any other package, and runs on Python
-3.10 to 3.15:
-
-```sh
-pip install pereg
-```
-
-Change the import, and the rest of a program stays as it is:
-
-```python
-import pereg as pl
-
-pl.read_parquet("data.parquet").group_by("key").agg(pl.col("value").sum())
-```
-
-The same goes for the modules in it, such as `from pereg.testing import assert_frame_equal`.
-
-Polars can be installed in the same environment, and a program can use both. They share no files,
-types, options or caches. Data goes from one to the other without a copy, through Arrow:
-`pl.DataFrame(df)` turns a DataFrame of either into one of the other.
-
-- `Config` applies to only one of them. Peregrine reads the `POLARS_*` environment variables too,
-  so that settings such as `POLARS_MAX_THREADS` keep working, but its `Config` writes to
-  `PEREG_*` variables, which take precedence.
-- Packages that look for Polars objects, such as great_tables, do not know those of Peregrine. Give
-  them a DataFrame of Polars, or let the whole program use Peregrine as Polars, without changing
-  it:
-
-  ```python
-  import pereg.as_polars  # Before anything imports Polars.
-
-  import polars as pl  # Peregrine, in this program only.
-  ```
-
-- A pickled DataFrame of Polars can only be read with Polars.
-
 ## Differences from Polars
 
 - When memory runs low, Polars writes intermediate data to disk. Peregrine never does: it
@@ -1403,8 +1428,8 @@ distribution since 2014, but not Alpine.
 Peregrine has version numbers of its own, starting with 0.0.1. `pl.__version__` is that of Peregrine,
 and `pl.__polars_version__` that of the Polars it is based on. With `pereg.as_polars`,
 `polars.__version__` is the latter, as many packages refuse old versions of Polars. The very first
-release still had the number of Polars, 2.2.0. It is older than 0.0.1, but pip takes it for newer:
-`pip install 'pereg<2'` replaces it.
+release still had the number of Polars, 2.2.0. It is older than 0.0.1 and has been withdrawn, so pip
+no longer installs it. Where it is installed already, `pip install 'pereg<2'` replaces it.
 
 [CI](https://github.com/g21589/Peregrine/actions/workflows/ci.yml) checks every pull request. If it
 changes the package, this builds the wheels, runs the tests of Polars with them, and keeps them with
@@ -1447,3 +1472,9 @@ ruff check --fix src tests && ruff format src tests
 Then merge `upstream` into `main` with a merge commit. A squash would lose the common ancestor that
 the next merge needs. Last, change `POLARS_VERSION` in `acceptance/__init__.py` and the versions of
 Polars that the workflows and `acceptance/` install.
+
+## License
+
+[MIT](LICENSE), like Polars, whose makers wrote most of the code. Peregrine is an independent project,
+not affiliated with or endorsed by them. Report problems with it
+[in this repository](https://github.com/g21589/Peregrine/issues), not to Polars.
