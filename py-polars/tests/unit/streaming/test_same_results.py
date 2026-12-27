@@ -56,6 +56,9 @@ OPERATIONS: dict[str, Callable[[Any], Any]] = {
     ),
     "top_k": lambda df: df.select(pl.col("value").top_k(3)),
     "bottom_k": lambda df: df.select(pl.col("value").bottom_k(3)),
+    "reverse nulls": lambda df: df.select(
+        pl.when(pl.col("k") > 99).then(pl.concat_list("k")).reverse()
+    ),
     # Every row is null, although the column is kept as a single value.
     "constant list": lambda df: (
         df.with_columns(x=pl.lit(None, dtype=pl.List(pl.Int64)))

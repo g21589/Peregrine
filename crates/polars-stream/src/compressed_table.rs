@@ -801,7 +801,7 @@ mod tests {
         for rows in [0..height, 3..9, height - 2..height] {
             let df = table.read(rows.clone(), &table.schema()).unwrap();
             let x = df.column("x").unwrap();
-            assert!(x.equals(&full(Some(2.5)).into_column().slice(0, rows.len())));
+            assert!(x.equals(&full(Some(2.5)).into_column().slice(0..rows.len())));
             let expected: Vec<u64> = rows.map(|row| row as u64).collect();
             let expected = Column::new("row".into(), expected);
             assert!(df.column("row").unwrap().equals(&expected));
