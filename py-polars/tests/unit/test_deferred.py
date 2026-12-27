@@ -1254,14 +1254,21 @@ def test_selections_from_joins_and_windows(path: Path, df: pl.DataFrame) -> None
             "e", *df.columns
         ),
         lambda df: df.filter(pl.col("a") > 5).select(
-            "c", "a", x=pl.col("d").sum().over("b"), b="d", d=pl.nth(1).cum_sum()
+            "c", "a", e=pl.col("d").sum().over("b"), b="d", d=pl.nth(1).cum_sum()
         ),
         lambda df: df.group_by("b", maintain_order=True).agg(pl.all().last()),
     ]:
         expected = prepare(df)
         for operation in SELECTIONS:
-            actual = operation(prepare(pl.read_parquet(path)))
-            assert_frame_equal(actual, operation(expected))
+            deferred = prepare(pl.read_parquet(path))
+            try:
+                result = operation(expected)
+            except PolarsError as exc:
+                # Some do not fit these columns.
+                with pytest.raises(type(exc)):
+                    operation(deferred)
+            else:
+                assert_frame_equal(operation(deferred), result)
 
 
 @pytest.mark.parametrize("how", ["left", "inner"])
