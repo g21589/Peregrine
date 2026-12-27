@@ -14,7 +14,7 @@ use polars_core::chunked_array::temporal::string::patterns::Pattern;
 use polars_core::prelude::*;
 use polars_utils::format_pl_smallstr;
 
-use super::splitfields::SplitFields;
+use super::splitfields::LineFields;
 use super::{CsvParseOptions, NullValues};
 use crate::utils::{BOOLEAN_RE, FLOAT_RE, FLOAT_RE_DECIMAL, INTEGER_RE};
 
@@ -32,6 +32,10 @@ pub(super) fn infer_file_schema_impl(
     ignore_extra_columns: bool,
     insert_missing_columns: bool,
 ) -> PolarsResult<Schema> {
+    parse_options
+        .separator
+        .validate(parse_options.quote_char, parse_options.eol_char)?;
+
     let mut headers = if let Some(header_line) = header_line {
         infer_headers(header_line, parse_options)?
     } else {
@@ -109,9 +113,9 @@ fn infer_headers(
         header_line = &header_line[..len - 1];
     }
 
-    let byterecord = SplitFields::new(
+    let byterecord = LineFields::new(
         header_line,
-        parse_options.separator,
+        &parse_options.separator,
         parse_options.quote_char,
         parse_options.eol_char,
     );
@@ -177,9 +181,9 @@ fn infer_types_from_line(
         line = &line[..line_len - 1];
     }
 
-    let record = SplitFields::new(
+    let record = LineFields::new(
         line,
-        parse_options.separator,
+        &parse_options.separator,
         parse_options.quote_char,
         parse_options.eol_char,
     );

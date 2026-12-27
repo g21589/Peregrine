@@ -6,7 +6,7 @@ use std::sync::Arc;
 use polars_buffer::Buffer;
 use polars_core::datatypes::{DataType, Field};
 use polars_core::schema::{Schema, SchemaRef};
-use polars_error::PolarsResult;
+use polars_error::{PolarsResult, polars_ensure};
 use polars_utils::pl_str::PlSmallStr;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,7 @@ const fn nonzero_usize_max() -> NonZeroUsize {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
 pub struct CsvParseOptions {
-    pub separator: u8,
+    pub separator: CsvSeparator,
     pub quote_char: Option<u8>,
     pub eol_char: u8,
     pub encoding: CsvEncoding,
@@ -108,7 +108,7 @@ impl Default for CsvReadOptions {
 impl Default for CsvParseOptions {
     fn default() -> Self {
         Self {
-            separator: b',',
+            separator: CsvSeparator::Single(b','),
             quote_char: Some(b'"'),
             eol_char: b'\n',
             encoding: Default::default(),
@@ -285,10 +285,10 @@ impl CsvReadOptions {
 }
 
 impl CsvParseOptions {
-    /// The character used to separate fields in the CSV file. This
+    /// The character or string used to separate fields in the CSV file. This
     /// is most often a comma ','.
-    pub fn with_separator(mut self, separator: u8) -> Self {
-        self.separator = separator;
+    pub fn with_separator<T: Into<CsvSeparator>>(mut self, separator: T) -> Self {
+        self.separator = separator.into();
         self
     }
 
@@ -365,6 +365,62 @@ pub enum CsvEncoding {
     Utf8,
     /// Utf8 encoding and unknown bytes are replaced with �.
     LossyUtf8,
+}
+
+/// What separates the fields of a line.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+// Serialized as the byte or the string itself, so that plans with a separator of one byte can be
+// exchanged with Polars. This is why `dsl-schema-hashes.json` does not list this type.
+#[cfg_attr(feature = "serde", serde(untagged))]
+pub enum CsvSeparator {
+    /// A single byte, such as a comma.
+    Single(u8),
+    /// A string of two or more bytes, such as `||`. It is found from left to right, so that the
+    /// fields of `a|||b` are `a` and `|b`.
+    Multi(PlSmallStr),
+}
+
+impl CsvSeparator {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            CsvSeparator::Single(c) => std::slice::from_ref(c),
+            CsvSeparator::Multi(s) => s.as_bytes(),
+        }
+    }
+
+    /// Raises an error if lines cannot be split at this separator.
+    pub fn validate(&self, quote_char: Option<u8>, eol_char: u8) -> PolarsResult<()> {
+        // Polars accepts every single byte.
+        if let CsvSeparator::Multi(s) = self {
+            polars_ensure!(!s.is_empty(), InvalidOperation: "`separator` cannot be empty");
+            polars_ensure!(
+                !s.as_bytes().contains(&eol_char),
+                InvalidOperation: "`separator` cannot contain the `eol_char`"
+            );
+            polars_ensure!(
+                quote_char.is_none_or(|c| !s.as_bytes().contains(&c)),
+                InvalidOperation: "`separator` cannot contain the `quote_char`"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl From<u8> for CsvSeparator {
+    fn from(value: u8) -> Self {
+        CsvSeparator::Single(value)
+    }
+}
+
+impl From<&str> for CsvSeparator {
+    fn from(value: &str) -> Self {
+        match value.as_bytes() {
+            [c] => CsvSeparator::Single(*c),
+            _ => CsvSeparator::Multi(PlSmallStr::from_str(value)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]

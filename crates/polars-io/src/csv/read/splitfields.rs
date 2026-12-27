@@ -447,9 +447,156 @@ mod inner {
 
 pub(crate) use inner::SplitFields;
 
+use super::options::CsvSeparator;
+
+/// Splits a line at separators of two or more bytes, which contain neither the quote char nor the
+/// end of line char. Follows the same rules as [`SplitFields`].
+pub(crate) struct MultiByteSplitFields<'a> {
+    v: &'a [u8],
+    separator: &'a [u8],
+    finished: bool,
+    quote_char: Option<u8>,
+    eol_char: u8,
+}
+
+impl<'a> MultiByteSplitFields<'a> {
+    pub(crate) fn new(
+        slice: &'a [u8],
+        separator: &'a [u8],
+        quote_char: Option<u8>,
+        eol_char: u8,
+    ) -> Self {
+        Self {
+            v: slice,
+            separator,
+            finished: false,
+            quote_char,
+            eol_char,
+        }
+    }
+}
+
+impl<'a> Iterator for MultiByteSplitFields<'a> {
+    // the bool is used to indicate that it requires escaping
+    type Item = (&'a [u8], bool);
+
+    #[inline]
+    fn next(&mut self) -> Option<(&'a [u8], bool)> {
+        if self.finished {
+            return None;
+        }
+        // Quotes only count in fields that start with one.
+        let quote_char = self.quote_char.filter(|q| self.v.first() == Some(q));
+        let mut in_quotes = false;
+        let mut pos = 0;
+        loop {
+            let rest = &self.v[pos..];
+            let found = match quote_char {
+                Some(q) if in_quotes => memchr::memchr(q, rest),
+                Some(q) => memchr::memchr3(self.separator[0], self.eol_char, q, rest),
+                None => memchr::memchr2(self.separator[0], self.eol_char, rest),
+            };
+            let Some(found) = found else {
+                self.finished = true;
+                return Some((self.v, quote_char.is_some()));
+            };
+            pos += found;
+
+            if Some(self.v[pos]) == quote_char {
+                in_quotes = !in_quotes;
+            } else if self.v[pos] == self.eol_char {
+                self.finished = true;
+                return Some((&self.v[..pos], quote_char.is_some()));
+            } else if self.v[pos..].starts_with(self.separator) {
+                let field = &self.v[..pos];
+                self.v = &self.v[pos + self.separator.len()..];
+                return Some((field, quote_char.is_some()));
+            }
+            pos += 1;
+        }
+    }
+}
+
+/// Splits lines, one after another, into their fields.
+pub(crate) trait LineSplitter<'a>: Iterator<Item = (&'a [u8], bool)> {
+    /// Start splitting the next line.
+    fn next_line(&mut self, slice: &'a [u8]);
+
+    /// Returns the length of what ends a field, a separator or an end of line char, from its
+    /// first byte. This is `None` at the end of the input.
+    fn end_len(&self, end: Option<u8>) -> usize;
+}
+
+impl<'a> LineSplitter<'a> for SplitFields<'a> {
+    #[inline]
+    fn next_line(&mut self, slice: &'a [u8]) {
+        SplitFields::next_line(self, slice)
+    }
+
+    #[inline(always)]
+    fn end_len(&self, _end: Option<u8>) -> usize {
+        1
+    }
+}
+
+impl<'a> LineSplitter<'a> for MultiByteSplitFields<'a> {
+    #[inline]
+    fn next_line(&mut self, slice: &'a [u8]) {
+        self.v = slice;
+        self.finished = false;
+    }
+
+    #[inline(always)]
+    fn end_len(&self, end: Option<u8>) -> usize {
+        match end {
+            Some(c) if c != self.eol_char => self.separator.len(),
+            _ => 1,
+        }
+    }
+}
+
+/// The fields of one line, split at any separator.
+pub(crate) enum LineFields<'a> {
+    Single(SplitFields<'a>),
+    Multi(MultiByteSplitFields<'a>),
+}
+
+impl<'a> LineFields<'a> {
+    pub(crate) fn new(
+        slice: &'a [u8],
+        separator: &'a CsvSeparator,
+        quote_char: Option<u8>,
+        eol_char: u8,
+    ) -> Self {
+        match separator {
+            CsvSeparator::Single(c) => {
+                Self::Single(SplitFields::new(slice, *c, quote_char, eol_char))
+            },
+            CsvSeparator::Multi(s) => Self::Multi(MultiByteSplitFields::new(
+                slice,
+                s.as_bytes(),
+                quote_char,
+                eol_char,
+            )),
+        }
+    }
+}
+
+impl<'a> Iterator for LineFields<'a> {
+    type Item = (&'a [u8], bool);
+
+    #[inline]
+    fn next(&mut self) -> Option<(&'a [u8], bool)> {
+        match self {
+            Self::Single(fields) => fields.next(),
+            Self::Multi(fields) => fields.next(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
-    use super::SplitFields;
+    use super::{MultiByteSplitFields, SplitFields};
 
     #[test]
     fn test_splitfields() {
@@ -467,5 +614,25 @@ mod test {
         assert_eq!(fields2.next(), Some(("\"baz\"".as_bytes(), true)));
         assert_eq!(fields2.next(), Some(("12345".as_bytes(), false)));
         assert_eq!(fields2.next(), None);
+    }
+
+    #[test]
+    fn test_multi_byte_splitfields() {
+        let split = |line: &'static str, quote_char| {
+            MultiByteSplitFields::new(line.as_bytes(), b"||", quote_char, b'\n')
+                .map(|(field, escaped)| (std::str::from_utf8(field).unwrap(), escaped))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(split("", None), [("", false)]);
+        assert_eq!(
+            split("a|b|||c||\nd", None),
+            [("a|b", false), ("|c", false), ("", false)]
+        );
+        assert_eq!(
+            split("\"a||\nb\"||c\"||d|", Some(b'"')),
+            [("\"a||\nb\"", true), ("c\"", false), ("d|", false)]
+        );
+        assert_eq!(split("\"a||b||", Some(b'"')), [("\"a||b||", true)]);
     }
 }

@@ -1,3 +1,5 @@
+<img src="https://raw.githubusercontent.com/g21589/Peregrine/main/docs/logo/icon.png" width="128" height="128" alt="Icon: the head of a peregrine falcon. The bars on its breast are filled to a fifth.">
+
 # Peregrine
 
 A fork of [Polars](https://github.com/pola-rs/polars) that uses less memory on large data, with the
@@ -41,8 +43,8 @@ import polars as pl  # Peregrine, in this program only.
 ## Versions
 
 Peregrine has version numbers of its own. `pl.__polars_version__` is the version of Polars that it
-is based on. The very first release still had the number of Polars, 2.2.0, so pip takes it for the
-newest. `pip install "pereg<2"` replaces it.
+is based on. The very first release still had the number of Polars, 2.2.0. It has been withdrawn, so
+pip no longer installs it. Where it is installed already, `pip install "pereg<2"` replaces it.
 
 ## Platforms
 
