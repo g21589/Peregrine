@@ -113,7 +113,7 @@ pub struct InFlightLimit {
     own_permits: Arc<Semaphore>,
     /// For all senders.
     shared_permits: Arc<Semaphore>,
-    /// How many more permits there can be, see [`growing_by`](Self::growing_by).
+    /// How many permits there are to be added, see [`growing_by`](Self::growing_by).
     max_more: usize,
     /// How often half of the workers had nothing to do while there was no permit, minus how often
     /// they had.
@@ -124,8 +124,8 @@ pub struct InFlightLimit {
 pub type InFlightPermit = Arc<OwnedSemaphorePermit>;
 
 impl InFlightLimit {
-    /// There is one more permit after the workers had nothing to do this many times.
-    const MAX_STARVED: usize = 4;
+    /// There are more permits after the workers had nothing to do this many times.
+    const MAX_STARVED: usize = 6;
 
     /// The number of morsels that is enough for `num_pipelines` tasks that process them at the same
     /// time. More than the tasks: others go on while one takes longer than usual, or waits for its
@@ -150,7 +150,7 @@ impl InFlightLimit {
         }
     }
 
-    /// Allows up to `max_more` more if they are needed to keep the workers busy. This is so if the
+    /// Allows `max_more` more if they are needed to keep the workers busy. This is so if the
     /// rows are quickly made, but wait for a node that takes them one after another.
     pub fn growing_by(mut self, max_more: usize) -> Self {
         self.max_more = max_more;
@@ -186,16 +186,14 @@ impl InFlightLimit {
                 return Some(Arc::new(permit));
             }
         }
-        if self.max_more >= n as usize {
+        if self.max_more > 0 {
             self.num_starved = if is_half_idle() {
                 self.num_starved + 1
             } else {
                 self.num_starved.saturating_sub(1)
             };
             if self.num_starved == Self::MAX_STARVED {
-                self.num_starved = 0;
-                self.max_more -= n as usize;
-                own.add_permits(n as usize);
+                own.add_permits(std::mem::take(&mut self.max_more));
             }
         }
         // Workers can be busy with what waits for this morsel, such as a function of the user that
