@@ -19,6 +19,7 @@ pub(crate) mod hashing;
 mod into_groups;
 mod position;
 
+pub use hashing::with_expected_groups;
 pub use into_groups::*;
 pub use position::*;
 

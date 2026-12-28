@@ -196,6 +196,9 @@ fn moving_realloc_counts_old_allocation_for_dirty_limit_only() {
     const NEW: usize = 64 * MIB;
     const DIRTY: usize = 48 * MIB;
 
+    // The limit that is tested is the other one.
+    set_env("POLARS_OOC_MAX_DIRTY_MB", Some("1000".to_string()));
+
     // The first flush of a thread installs the hook.
     drop(vec![
         0u8;

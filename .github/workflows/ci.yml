@@ -80,6 +80,8 @@ jobs:
       matrix:
         include:
           - crate: polars-ooc
+            features: fast_alloc
+            targets: --lib --tests
           - crate: polars-stream
             features: parquet # Without it, the tests of the file sources are left out.
           - crate: polars-plan
@@ -92,7 +94,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 'false'
     steps:
       - uses: actions/checkout@v7
-      - run: cargo test -p ${{ matrix.crate }} --lib --features "${{ matrix.features }}"
+      - run: cargo test -p ${{ matrix.crate }} ${{ matrix.targets || '--lib' }} --features "${{ matrix.features }}"
 
   linux:
     needs: changes

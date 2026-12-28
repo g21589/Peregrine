@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use hashbrown::hash_map::Entry;
 use polars_utils::hashing::{DirtyHash, hash_to_partition};
 use polars_utils::idx_vec::IdxVec;
@@ -21,6 +23,19 @@ fn get_init_size() -> usize {
     } else {
         0
     }
+}
+
+thread_local! {
+    static EXPECTED_GROUPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Runs `f`, whose first group-by on this thread is likely to find about this many groups. Its hash
+/// table then has room for them from the start, instead of growing.
+pub fn with_expected_groups<R>(num_groups: usize, f: impl FnOnce() -> R) -> R {
+    EXPECTED_GROUPS.set(num_groups);
+    let result = f();
+    EXPECTED_GROUPS.set(0);
+    result
 }
 
 /// The indices within each group of `out` must be ascending,
@@ -80,11 +95,11 @@ pub(crate) fn group_by<K>(keys: impl Iterator<Item = K>, sorted: bool) -> Groups
 where
     K: TotalHash + TotalEq,
 {
-    let init_size = get_init_size();
+    let init_size = get_init_size().max(EXPECTED_GROUPS.take());
     let (mut first, mut groups);
     if sorted {
-        groups = Vec::with_capacity(get_init_size());
-        first = Vec::with_capacity(get_init_size());
+        groups = Vec::with_capacity(init_size);
+        first = Vec::with_capacity(init_size);
         let mut hash_tbl = PlHashMap::with_capacity(init_size);
         for (idx, k) in keys.enumerate_idx() {
             match hash_tbl.entry(TotalOrdWrap(k)) {

@@ -12,7 +12,7 @@ use polars_core::runtime::RAYON;
 use polars_core::series::IsSorted;
 use polars_core::series::builder::SeriesBuilder;
 use polars_core::utils::accumulate_dataframes_vertical;
-pub use polars_ooc::{CompressedFrame, release_unused_memory};
+pub use polars_ooc::{CompressedFrame, PeakGuard, release_unused_memory};
 use polars_ooc::{RowRef, RowRun, Rows};
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::{AnonymousScan, AnonymousScanArgs, FileInfo, IR, ScanStats};

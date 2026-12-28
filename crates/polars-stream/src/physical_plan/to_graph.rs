@@ -666,6 +666,7 @@ fn to_graph_rec<'a>(
             )?;
             let keys = keys.clone();
             let output_schema = node.output_schema(0).clone();
+            let max_rows = super::max_rows_in_memory(input.node, ctx.phys_sm);
             let input_key = to_graph_rec(input.node, ctx)?;
             ctx.graph.add_node(
                 nodes::partitioned_group_by::PartitionedGroupByNode::new(
@@ -675,6 +676,7 @@ fn to_graph_rec<'a>(
                     input_schema,
                     output_schema,
                     ctx.num_pipelines,
+                    max_rows,
                     *rows_per_group,
                     key_ranges,
                 ),

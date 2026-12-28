@@ -39,7 +39,7 @@ use polars_plan::prelude::*;
 use polars_plan::utils::{aexpr_to_leaf_names_iter, expr_to_leaf_column_names_iter, has_aexpr};
 use polars_stream::adds_floats;
 use polars_stream::compressed_table::{
-    CompressedFrame, CompressedScan, CompressedTable, CompressedTableBuilder, RowOrder,
+    CompressedFrame, CompressedScan, CompressedTable, CompressedTableBuilder, PeakGuard, RowOrder,
     constant_value, release_unused_memory, select_rows,
 };
 use polars_utils::arena::{Arena, Node};
@@ -4798,6 +4798,8 @@ fn run_and_store(
     can_stream: bool,
     collector: Collector,
 ) -> PolarsResult<Collected> {
+    // Also while the parts of the result are put together.
+    let _peak = PeakGuard::new();
     let can_compress = can_compress(schema);
     if !can_compress || !can_stream {
         let df = ldf.collect()?;
@@ -4835,6 +4837,8 @@ fn run_and_store(
 struct QueryRows {
     schema: SchemaRef,
     collector: Arc<Mutex<Option<Collector>>>,
+    /// Until the parts of the result are put together.
+    _peak: PeakGuard,
 }
 
 impl QueryRows {
@@ -4869,7 +4873,11 @@ impl QueryRows {
         if let IR::Sink { payload, .. } = plan.lp_arena.get_mut(plan.lp_top) {
             *payload = sink;
         }
-        Some(Self { schema, collector })
+        Some(Self {
+            schema,
+            collector,
+            _peak: PeakGuard::new(),
+        })
     }
 
     fn finish(self) -> PolarsResult<Collected> {
