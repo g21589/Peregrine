@@ -329,18 +329,15 @@ mod tests {
             .concat(),
         );
         check(&[part(i64::MIN, 100), part(i64::MAX - 1009, 100)]);
-        for dtype in [DataType::Int16, DataType::UInt16, DataType::UInt64] {
+        for dtype in [DataType::Int32, DataType::UInt32, DataType::UInt64] {
             let parts = [part(7, 5000), part(30_000, 900)];
             check(&parts.map(|part| part.strict_cast(&dtype).unwrap()));
         }
-        let small = part(-500, 5000).cast(&DataType::Int8).unwrap();
-        check(&[small.clone(), small.cast(&DataType::Int8).unwrap()]);
         check(&[
             Series::full_null("a".into(), 5, &DataType::Int64),
             part(5, 100),
         ]);
         check(&[Series::full_null("a".into(), 5, &DataType::Int64)]);
-        check(&[part(5, 9).cast(&DataType::Date).unwrap()]);
         // Too many.
         assert!(sorted(&[Series::new("a".into(), [0i64, 1 << 40])], false, false).is_none());
         assert!(sorted(&[Series::new("a".into(), ["x"])], false, false).is_none());

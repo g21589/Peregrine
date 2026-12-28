@@ -1071,7 +1071,7 @@ impl ComputeNode for SortNode {
                 let (sorted, output, row_numbers) = (&*sorted, &*output, row_numbers.as_ref());
                 let first_key = output.contains(&keys[0].name).then_some(&keys[0]);
                 // A morsel uses all threads, so that some take much longer than others.
-                let limit = 2 * senders.len();
+                let limit = 3 * senders.len();
                 spawn_in_memory_senders(
                     scope,
                     senders,
