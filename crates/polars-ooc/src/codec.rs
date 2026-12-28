@@ -10,6 +10,7 @@
 use std::hash::BuildHasher;
 use std::mem::MaybeUninit;
 use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 use fsst::{Compressor, Decompressor, Symbol};
 use polars_arrow::array::{Array, BinaryViewArray, PrimitiveArray, View};
@@ -212,6 +213,7 @@ impl Ints {
             }
             let num_packs = values.len().div_ceil(PACK);
             let size = num_packs * PACK / 8 * block.num_bits as usize;
+            self.reserve_for(size);
             self.data.resize(block.start + size, 0);
             encode(
                 values,
@@ -220,6 +222,20 @@ impl Ints {
             );
         }
         self.blocks.push(block);
+    }
+
+    /// Makes room for the data of the next block. Also for the ones after it, as if they were like
+    /// those so far: columns are compressed in small parts, and growing in many steps takes as long
+    /// as the compression.
+    fn reserve_for(&mut self, size: usize) {
+        let (len, capacity) = (self.data.len(), self.data.capacity());
+        if len + size <= capacity {
+            return;
+        }
+        let num_blocks = self.len.div_ceil(BLOCK);
+        let expected = (len + size) * num_blocks / (self.blocks.len() + 1);
+        let expected = (expected + expected / 16).max(capacity + capacity / 4);
+        self.data.reserve_exact(expected + PADDING - len);
     }
 
     fn from_values(mut values: Vec<u64>) -> Self {
@@ -493,10 +509,12 @@ unsafe fn prefetch<'a>(rows: &[RowRef], i: usize, ints: impl Fn(usize) -> &'a In
     }
 }
 
-/// The values that tell whether they repeat.
-const SAMPLED_NUMBERS: usize = 1024;
-/// With random values from a set, more different ones in the sample are from too large a set.
-const MAX_DIFFERENT_NUMBERS: usize = 1000;
+/// At most so many values tell whether they repeat.
+const MAX_SAMPLED_NUMBERS: usize = 1024;
+/// With random values from a set, fewer that are in the sample again are from too large a set.
+const MIN_REPEATED_NUMBERS: usize = 24;
+/// Fewer values are not worth a dictionary.
+const MIN_NUMBERS: usize = 4096;
 
 pub struct CompressedPrimitive {
     /// The values, or their numbers in `dictionary`.
@@ -537,24 +555,28 @@ impl CompressedPrimitive {
         validity: Option<&Bitmap>,
         max_size: usize,
     ) -> Option<(Ints, Box<[u64]>)> {
-        if values.len() < 4 * SAMPLED_NUMBERS {
+        if values.len() < MIN_NUMBERS {
             return None;
         }
-        let sample = values.iter().step_by(values.len() / SAMPLED_NUMBERS);
-        let mut sample: Vec<u64> = sample
-            .take(SAMPLED_NUMBERS)
-            .map(|value| value.to_bits())
+        // If there are `n` different values, about `k * k / (2 * n)` of `k` in the sample repeat.
+        // This `k` finds up to a sixth as many different values as there are values.
+        let num_sampled = (8 * values.len()).isqrt().min(MAX_SAMPLED_NUMBERS);
+        let hash = |bits: u64| {
+            folded_multiply(bits ^ 0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F) as usize
+        };
+        // Not always the same place in the steps, as values can repeat at some distance.
+        let step = values.len() / num_sampled;
+        let mut sample: Vec<u64> = (0..num_sampled)
+            .map(|i| values[i * step + hash(i as u64) % step].to_bits())
             .collect();
         sample.sort_unstable();
         sample.dedup();
-        if sample.len() > MAX_DIFFERENT_NUMBERS {
+        let num_repeated = num_sampled - sample.len();
+        if num_repeated < MIN_REPEATED_NUMBERS {
             return None;
         }
-        // If few values are in the sample more than once, there are about so many (see the birthday
-        // problem).
-        let num_repeated = SAMPLED_NUMBERS - sample.len();
-        let num_different = if num_repeated < SAMPLED_NUMBERS / 4 {
-            SAMPLED_NUMBERS * SAMPLED_NUMBERS / (2 * num_repeated)
+        let num_different = if num_repeated < num_sampled / 4 {
+            num_sampled * num_sampled / (2 * num_repeated)
         } else {
             sample.len()
         };
@@ -563,13 +585,10 @@ impl CompressedPrimitive {
             return None;
         }
 
-        let hash = |bits: u64| {
-            folded_multiply(bits ^ 0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F) as usize
-        };
         let mut different = Vec::new();
         // The numbers of the values from the place on where their hash points to. At least half of
         // the slots are free.
-        let mut slots = vec![NO_VALUE; 4 * SAMPLED_NUMBERS];
+        let mut slots = vec![NO_VALUE; 4 * MAX_SAMPLED_NUMBERS];
         let mut numbers = Vec::with_capacity(values.len());
         for (i, value) in values.iter().enumerate() {
             if validity.is_some_and(|validity| !validity.get_bit(i)) {
@@ -760,7 +779,7 @@ enum BinaryValues {
     Numbers(Template, Ints),
     /// The offset of every value and of the end, in bytes that are compressed if there are
     /// symbols.
-    Bytes(Ints, Vec<u8>, Option<Box<Symbols>>),
+    Bytes(Ints, Vec<u8>, Option<Arc<Symbols>>),
 }
 
 impl BinaryValues {
@@ -786,6 +805,82 @@ impl Symbols {
         // It writes whole words.
         let max_len = decompressor.max_decompression_capacity(value) + WORD;
         out.push_with(max_len, |bytes| decompressor.decompress_into(value, bytes));
+    }
+}
+
+/// Symbols for the values of several columns. To find new ones for a column that is as small as the
+/// sample takes much longer than to compress it.
+#[derive(Default)]
+pub struct SharedSymbols(Mutex<Option<Arc<FoundSymbols>>>);
+
+struct FoundSymbols {
+    compressor: Compressor,
+    symbols: Arc<Symbols>,
+    /// The size of the column that they were found for, relative to that before compression.
+    ratio: f64,
+}
+
+impl FoundSymbols {
+    fn new(values: &Vec<&[u8]>, num_bytes: usize) -> (Self, CompressedValues) {
+        let compressor = Compressor::train(values);
+        let mut symbols = Symbols {
+            symbols: [Symbol::ZERO; 255],
+            lengths: [1; 255],
+        };
+        let table = compressor.symbol_table();
+        symbols.symbols[..table.len()].copy_from_slice(table);
+        symbols.lengths[..table.len()].copy_from_slice(compressor.symbol_lengths());
+        let mut found = Self {
+            compressor,
+            symbols: Arc::new(symbols),
+            ratio: 1.0,
+        };
+        let compressed = found.compress(values, num_bytes);
+        found.ratio = compressed.bytes.len() as f64 / num_bytes as f64;
+        (found, compressed)
+    }
+
+    fn compress(&self, values: &[&[u8]], num_bytes: usize) -> CompressedValues {
+        let mut offsets = Vec::with_capacity(values.len() + 1);
+        offsets.push(0u64);
+        let mut bytes: Vec<u8> = Vec::with_capacity(num_bytes / 2);
+        for value in values {
+            // The largest size after compression, with room for a whole word at the end.
+            bytes.reserve(2 * value.len() + 8);
+            let start = bytes.len();
+            // SAFETY: enough space is reserved.
+            unsafe {
+                let len = (self.compressor).compress_into(value, bytes.spare_capacity_mut());
+                bytes.set_len(start + len);
+            }
+            offsets.push(bytes.len() as u64);
+        }
+        CompressedValues { offsets, bytes }
+    }
+}
+
+struct CompressedValues {
+    offsets: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+impl SharedSymbols {
+    /// Finds symbols if there are none, or if they do not fit these values.
+    fn compress(&self, values: &Vec<&[u8]>, num_bytes: usize) -> (CompressedValues, Arc<Symbols>) {
+        /// How much larger the result can be than with symbols of its own.
+        const TOLERANCE: f64 = 1.1;
+
+        let found = self.0.lock().unwrap().clone();
+        if let Some(found) = found {
+            let compressed = found.compress(values, num_bytes);
+            if compressed.bytes.len() as f64 <= TOLERANCE * found.ratio * num_bytes as f64 {
+                return (compressed, found.symbols.clone());
+            }
+        }
+        let (found, compressed) = FoundSymbols::new(values, num_bytes);
+        let symbols = found.symbols.clone();
+        *self.0.lock().unwrap() = Some(Arc::new(found));
+        (compressed, symbols)
     }
 }
 
@@ -1123,11 +1218,11 @@ fn values_iter(array: &BinaryViewArray) -> impl Iterator<Item = &[u8]> {
 }
 
 impl CompressedBinary {
-    pub fn new(array: &BinaryViewArray) -> Self {
+    pub fn new(array: &BinaryViewArray, symbols: &SharedSymbols) -> Self {
         let validity = array.validity().filter(|v| v.unset_bits() > 0);
         let values = Self::to_dictionary(array)
             .or_else(|| Self::to_numbers(array))
-            .unwrap_or_else(|| Self::to_bytes(array));
+            .unwrap_or_else(|| Self::to_bytes(array, symbols));
         Self {
             len: array.len(),
             values,
@@ -1230,44 +1325,23 @@ impl CompressedBinary {
         ))
     }
 
-    fn to_bytes(array: &BinaryViewArray) -> BinaryValues {
+    fn to_bytes(array: &BinaryViewArray, symbols: &SharedSymbols) -> BinaryValues {
         let num_bytes: usize = values_iter(array).map(|value| value.len()).sum();
-        let mut offsets = Vec::with_capacity(array.len() + 1);
-        offsets.push(0u64);
-
         if num_bytes >= MIN_COMPRESS_BYTES {
             let values: Vec<&[u8]> = values_iter(array).collect();
-            let compressor = Compressor::train(&values);
-            let mut bytes: Vec<u8> = Vec::with_capacity(num_bytes / 2);
-            for value in values {
-                // The largest size after compression, with room for a whole word at the end.
-                bytes.reserve(2 * value.len() + 8);
-                let start = bytes.len();
-                // SAFETY: enough space is reserved.
-                unsafe {
-                    let len = compressor.compress_into(value, bytes.spare_capacity_mut());
-                    bytes.set_len(start + len);
-                }
-                offsets.push(bytes.len() as u64);
-            }
-            if bytes.len() < num_bytes - num_bytes / 8 {
-                bytes.shrink_to_fit();
-                let mut symbols = Symbols {
-                    symbols: [Symbol::ZERO; 255],
-                    lengths: [1; 255],
-                };
-                let table = compressor.symbol_table();
-                symbols.symbols[..table.len()].copy_from_slice(table);
-                symbols.lengths[..table.len()].copy_from_slice(compressor.symbol_lengths());
+            let (mut compressed, symbols) = symbols.compress(&values, num_bytes);
+            if compressed.bytes.len() < num_bytes - num_bytes / 8 {
+                compressed.bytes.shrink_to_fit();
                 return BinaryValues::Bytes(
-                    Ints::compress(&offsets, None),
-                    bytes,
-                    Some(Box::new(symbols)),
+                    Ints::compress(&compressed.offsets, None),
+                    compressed.bytes,
+                    Some(symbols),
                 );
             }
-            offsets.truncate(1);
         }
 
+        let mut offsets = Vec::with_capacity(array.len() + 1);
+        offsets.push(0u64);
         let mut bytes = Vec::with_capacity(num_bytes);
         for value in values_iter(array) {
             bytes.extend_from_slice(value);
@@ -1380,7 +1454,10 @@ impl CompressedBinary {
             },
             BinaryValues::Numbers(_, numbers) => numbers.size(),
             BinaryValues::Bytes(offsets, bytes, symbols) => {
-                offsets.size() + bytes.len() + symbols.as_ref().map_or(0, |_| size_of::<Symbols>())
+                // Others can have the same symbols.
+                let size_of_symbols =
+                    |s: &Arc<Symbols>| size_of::<Symbols>() / Arc::strong_count(s);
+                offsets.size() + bytes.len() + symbols.as_ref().map_or(0, size_of_symbols)
             },
         };
         values + validity_size(self.validity.as_ref())
@@ -1702,14 +1779,17 @@ mod tests {
 
     fn roundtrip_binary(values: Vec<Option<String>>) -> (usize, CompressedBinary) {
         let array = BinaryViewArray::from_slice(&values);
-        let compressed = CompressedBinary::new(&array);
+        let compressed = CompressedBinary::new(&array, &SharedSymbols::default());
         assert_eq!(compressed.decompress(0..array.len()), array);
         for rows in some_ranges(array.len()) {
             let part = array.clone().sliced(rows.start, rows.len());
             assert_eq!(compressed.decompress(rows), part);
         }
         let other = array.clone().sliced(array.len() / 3, array.len() / 2);
-        let chunks = [&compressed, &CompressedBinary::new(&other)];
+        let chunks = [
+            &compressed,
+            &CompressedBinary::new(&other, &SharedSymbols::default()),
+        ];
         let lens = [array.len(), other.len()];
         let check = |places: &[RowRef], rows: Rows| {
             let taken = unsafe { CompressedBinary::take(&chunks, rows) };
@@ -1744,9 +1824,44 @@ mod tests {
         let random = |i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes();
         let values: Vec<Option<[u8; 8]>> = (0..4000).map(|i| Some(random(i))).collect();
         let array = BinaryViewArray::from_slice(values);
-        let compressed = CompressedBinary::new(&array);
+        let compressed = CompressedBinary::new(&array, &SharedSymbols::default());
         assert!(matches!(compressed.values, BinaryValues::Bytes(_, _, None)));
         assert_eq!(compressed.decompress(0..array.len()), array);
+    }
+
+    #[test]
+    fn shared_symbols() {
+        let shared = SharedSymbols::default();
+        let symbols = |values: &[String]| {
+            let array = BinaryViewArray::from_slice_values(values);
+            let compressed = CompressedBinary::new(&array, &shared);
+            assert_eq!(compressed.decompress(0..array.len()), array);
+            match compressed.values {
+                BinaryValues::Bytes(_, _, symbols) => symbols,
+                _ => unreachable!(),
+            }
+        };
+        let texts = |text: &str, start: usize| -> Vec<_> {
+            let number = |i: usize| (i + start) * 7919 % 100_003;
+            (0..2000).map(|i| format!("{text} {}", number(i))).collect()
+        };
+        let first = symbols(&texts("some text to compress", 0)).unwrap();
+        let second = symbols(&texts("some text to compress", 5000)).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        // The symbols do not fit these.
+        let other = symbols(&texts("QUITE DIFFERENT VALUES", 0)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        let mut state = 1u64;
+        let random: Vec<_> = (0..2000)
+            .map(|_| {
+                state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+                (0..12)
+                    .map(|i| char::from(33 + (state >> (5 * i)) as u8 % 90))
+                    .collect()
+            })
+            .collect();
+        assert!(symbols(&random).is_none());
+        assert!(symbols(&texts("some text to compress", 0)).is_some());
     }
 
     #[test]
@@ -1795,7 +1910,7 @@ mod tests {
             roundtrip_binary(values.to_vec());
             let array = BinaryViewArray::from_slice(values);
             // Compressing a long one is slower than anything else that is done with it.
-            let compressed = CompressedBinary::new(&array);
+            let compressed = CompressedBinary::new(&array, &SharedSymbols::default());
             assert!(matches!(compressed.values, BinaryValues::Dictionary(..)));
         }
     }

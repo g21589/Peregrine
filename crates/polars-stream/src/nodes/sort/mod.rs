@@ -2,10 +2,9 @@
 //!
 //! 1. The input is compressed as it arrives.
 //! 2. The rows are divided into up to 256 buckets by their keys, which takes two bytes for each row.
-//! 3. The rows are moved to their buckets, block after block, so that the memory of a bucket is
-//!    freed once its rows were returned.
-//! 4. For one morsel of the output after another, the keys of its bucket are packed into one
+//! 3. For one morsel of the output after another, the keys of its bucket are packed into one
 //!    integer per row, and sorted.
+//! 4. The other columns are read in the order of the input, and then put in that of the keys.
 //!
 //! Rows with equal keys are returned in the same order as by the in-memory engine. If that engine
 //! sorts them with an unstable sort, the numbers of all rows are sorted before the first morsel.
@@ -20,6 +19,7 @@ pub mod quantile;
 pub mod rank;
 mod tuning;
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -320,11 +320,38 @@ struct SharedBucket {
     morsels_left: AtomicUsize,
 }
 
-/// The rows of a bucket in their order.
+/// The rows of a bucket and their order.
 struct SortedBucket {
+    /// In the order of the input.
     rows: Vec<IdxSize>,
-    /// The key columns that are in the output.
+    /// The positions in `rows` of the sorted rows.
+    order: Vec<IdxSize>,
+    /// The key columns that are in the output, sorted.
     keys: Vec<Column>,
+}
+
+impl SortedBucket {
+    /// Some of the sorted rows, in the order of the input, and the positions there of the sorted
+    /// ones.
+    fn rows(&self, range: Range<usize>) -> (Cow<'_, [IdxSize]>, Cow<'_, [IdxSize]>) {
+        if range.len() == self.rows.len() {
+            return (Cow::Borrowed(&self.rows), Cow::Borrowed(&self.order));
+        }
+        // For each row the position in the range from one on, or zero if it is not there.
+        let mut positions = vec![0 as IdxSize; self.rows.len()];
+        for (i, row) in self.order[range.clone()].iter().enumerate() {
+            positions[*row as usize] = i as IdxSize + 1;
+        }
+        let mut rows = Vec::with_capacity(range.len());
+        let mut order = vec![0 as IdxSize; range.len()];
+        for (row, position) in self.rows.iter().zip(positions) {
+            if position > 0 {
+                order[position as usize - 1] = rows.len() as IdxSize;
+                rows.push(*row);
+            }
+        }
+        (Cow::Owned(rows), Cow::Owned(order))
+    }
 }
 
 /// The size of morsels with more columns than this is reduced.
@@ -636,12 +663,17 @@ impl Keys {
             .collect()
     }
 
-    /// The key columns of some rows.
+    /// The key columns of some rows, which go up.
     fn take(&self, chunks: &CompressedChunks, rows: &[IdxSize]) -> DataFrame {
-        let mut names: Vec<_> = self.keys.iter().map(|key| key.name.clone()).collect();
+        let mut names: Vec<_> = self.keys.iter().map(|key| &key.name).collect();
         names.sort_unstable();
         names.dedup();
-        chunks.take(rows, &names)
+        let found = chunks.find_ascending(rows);
+        let columns = names
+            .into_iter()
+            .map(|name| chunks.take_ascending(&found, name));
+        // SAFETY: the columns have different names and a value for every row.
+        unsafe { DataFrame::new_unchecked(rows.len(), columns.collect()) }
     }
 
     fn parts(&self, columns: &DataFrame) -> Vec<KeyPart> {
@@ -704,10 +736,8 @@ impl BucketSort {
             // SAFETY: these are positions in the bucket.
             unsafe { key.take_slice_unchecked(&order) }
         });
-        SortedBucket {
-            rows: order.iter().map(|i| rows[*i as usize]).collect(),
-            keys: output_keys.collect(),
-        }
+        let keys = output_keys.collect();
+        SortedBucket { rows, order, keys }
     }
 
     /// The rows of a bucket for one of the morsels that read it.
@@ -916,39 +946,56 @@ impl SortedChunks {
             return Some(df);
         }
         let chunks = self.chunks.as_ref().unwrap();
-        let (bucket_rows, sorted_bucket);
+        let sorted_bucket;
         let mut keys = &[][..];
+        let mut order = None;
         let rows = match &self.order {
-            RowOrder::Rows(rows) => &rows[range.clone()],
-            RowOrder::PackedRows(rows) => &rows.as_slice()[range.clone()],
+            RowOrder::Rows(rows) => Cow::Borrowed(&rows[range.clone()]),
+            RowOrder::PackedRows(rows) => Cow::Borrowed(&rows.as_slice()[range.clone()]),
             RowOrder::Buckets(sort) if sort.buckets.is_constant(*bucket) => {
-                bucket_rows = sort.buckets.rows(*bucket, range.clone());
-                &bucket_rows
+                Cow::Owned(sort.buckets.rows(*bucket, range.clone()))
             },
             RowOrder::Buckets(sort) => {
                 sorted_bucket = sort.sorted_bucket(chunks, *bucket);
                 keys = &sorted_bucket.keys;
-                &sorted_bucket.rows[range.clone()]
+                let (rows, positions) = sorted_bucket.rows(range.clone());
+                order = Some(positions);
+                rows
             },
             RowOrder::Values(_) => unreachable!(),
         };
         let is_key = |name: &PlSmallStr| keys.iter().any(|key| key.name() == name);
-        let stored = columns
-            .iter()
-            .filter(|name| !is_key(name) && Some(*name) != row_numbers);
-        let stored: Vec<_> = stored.cloned().collect();
-        let mut stored = if stored.is_empty() {
-            Vec::new().into_iter()
+        let is_stored = |name: &&PlSmallStr| !is_key(name) && Some(*name) != row_numbers;
+        // The rows of a bucket are read in the order of the input, which is faster, and then sorted.
+        let is_ascending = matches!(self.order, RowOrder::Buckets(_));
+        let mut stored = Vec::new().into_iter();
+        let mut ascending = None;
+        if is_ascending {
+            ascending = columns
+                .iter()
+                .any(|name| is_stored(&name))
+                .then(|| chunks.find_ascending(&rows));
         } else {
-            chunks.take(rows, &stored).into_columns().into_iter()
-        };
+            let names: Vec<_> = columns.iter().filter(is_stored).cloned().collect();
+            if !names.is_empty() {
+                stored = chunks.take(&rows, &names).into_columns().into_iter();
+            }
+        }
         let columns = columns.iter().map(|name| {
             if let Some(key) = keys.iter().find(|key| key.name() == name) {
-                key.slice(range.clone())
-            } else if Some(name) == row_numbers {
+                return key.slice(range.clone());
+            }
+            let column = if Some(name) == row_numbers {
                 IdxCa::from_vec(name.clone(), rows.to_vec()).into_column()
+            } else if let Some(rows) = &ascending {
+                chunks.take_ascending(rows, name)
             } else {
                 stored.next().unwrap()
+            };
+            match &order {
+                // SAFETY: these are positions in the rows.
+                Some(order) => unsafe { column.take_slice_unchecked(order) },
+                None => column,
             }
         });
         // SAFETY: all columns have this height, and the names are those of the output.
@@ -1086,6 +1133,30 @@ impl ComputeNode for SortNode {
                 );
             },
             SortState::Done => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rows_of_a_bucket() {
+        let rows: Vec<IdxSize> = (0..1000).map(|i| 3 * i + 2).collect();
+        let order: Vec<IdxSize> = (0..1000).map(|i| i * 77 % 1000).collect();
+        let bucket = SortedBucket {
+            rows,
+            order,
+            keys: Vec::new(),
+        };
+        for range in [0..1000, 0..1, 999..1000, 0..500, 123..877, 5..5] {
+            let (rows, order) = bucket.rows(range.clone());
+            assert!(rows.is_sorted());
+            assert_eq!(rows.len(), range.len());
+            let sorted = order.iter().map(|i| rows[*i as usize]);
+            let expected = &bucket.order[range];
+            assert!(sorted.eq(expected.iter().map(|i| bucket.rows[*i as usize])));
         }
     }
 }

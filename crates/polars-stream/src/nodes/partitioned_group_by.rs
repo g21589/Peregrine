@@ -150,7 +150,8 @@ impl PartitionedGroupByNode {
         let key_schema = input_schema
             .try_project(keys.iter().map(|(name, _)| name))
             .expect("the input has the keys");
-        let num_partitions = default_num_partitions(num_pipelines);
+        // With all of them, each partition gets so few rows at a time that it takes longer.
+        let num_partitions = default_num_partitions(num_pipelines) / 2;
         Self {
             params: Params {
                 keys,

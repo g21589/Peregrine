@@ -2,8 +2,8 @@
 //! that are computed per partition and put back in the order of the rows.
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use polars_arrow::array::builder::ShareStrategy;
@@ -14,15 +14,16 @@ use polars_core::prelude::{Column, IDX_DTYPE, IdxCa, IntoColumn, PlHashMap};
 use polars_core::series::Series;
 use polars_core::series::builder::SeriesBuilder;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
-use polars_ooc::CompressedFrame;
+use polars_ooc::{CompressedFrame, SharedTables};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::hash_shuffle::split::SplitRows;
 use crate::morsel::MorselSeq;
 
-/// The partitions buffer about this much together before they compress their rows.
-const BUFFER_BYTES: usize = 16 << 20;
+/// The partitions buffer about this much together before they compress their rows. With half of it,
+/// there are twice as many small pieces, and a group-by takes 15% longer.
+const BUFFER_BYTES: usize = 32 << 20;
 
 const MIN_PARTITIONS: usize = 64;
 const PARTITIONS_PER_PIPELINE: usize = 64;
@@ -258,12 +259,15 @@ impl OrderedRows {
 /// Rows in partitions, added by several threads.
 pub struct PartitionedRows {
     partitions: Vec<Mutex<Partition>>,
+    /// The frames are small, and their rows similar.
+    tables: OnceLock<SharedTables>,
 }
 
 impl PartitionedRows {
     pub fn new(num_partitions: usize) -> Self {
         Self {
             partitions: (0..num_partitions).map(|_| Mutex::default()).collect(),
+            tables: OnceLock::new(),
         }
     }
 
@@ -316,7 +320,8 @@ impl PartitionedRows {
                     let df = partition.freeze().unwrap();
                     (partition.frames.len() - 1, df)
                 };
-                let rows = FrameRows::Compressed(CompressedFrame::new(&df));
+                let tables = self.tables.get_or_init(|| SharedTables::new(df.width()));
+                let rows = FrameRows::Compressed(CompressedFrame::new_similar(&df, tables));
                 self.partitions[p].lock().frames[frame].rows = rows;
             }
         }
