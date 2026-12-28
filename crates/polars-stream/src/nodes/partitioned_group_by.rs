@@ -61,6 +61,10 @@ struct Params {
     rows_per_group: Option<RowsPerGroup>,
 }
 
+/// The partitions buffer about this much together before they compress their rows. With half of it,
+/// there are twice as many small pieces, and group-bys of many groups take 15% longer.
+const BUFFER_BYTES: usize = 32 << 20;
+
 struct Sink {
     /// The size of the input so far.
     bytes: AtomicU64,
@@ -74,7 +78,7 @@ impl Sink {
         Self {
             bytes: AtomicU64::new(0),
             whole: Mutex::default(),
-            partitions: PartitionedRows::new(num_partitions),
+            partitions: PartitionedRows::new(num_partitions, BUFFER_BYTES),
         }
     }
 

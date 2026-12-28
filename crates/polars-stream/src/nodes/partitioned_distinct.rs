@@ -38,7 +38,8 @@ use crate::hash_shuffle::split::{NullRows, split};
 use crate::morsel::{InFlightLimit, MorselSeq};
 use crate::pipe::{RecvPort, SendPort};
 use crate::utils::partitioned_rows::{
-    Partition, PartitionedRows, ResultsInOrder, SplitMorsel, default_num_partitions,
+    DEFAULT_BUFFER_BYTES, Partition, PartitionedRows, ResultsInOrder, SplitMorsel,
+    default_num_partitions,
 };
 
 /// The size of the input from which on it is partitioned.
@@ -254,7 +255,7 @@ impl Sink {
             whole_bytes: AtomicUsize::new(0),
             whole: Mutex::default(),
             is_partitioning: AtomicBool::new(false),
-            partitions: PartitionedRows::new(num_partitions),
+            partitions: PartitionedRows::new(num_partitions, DEFAULT_BUFFER_BYTES),
             morsels: Mutex::default(),
         }
     }

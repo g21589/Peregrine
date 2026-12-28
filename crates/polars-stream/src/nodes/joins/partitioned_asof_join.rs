@@ -30,7 +30,8 @@ use crate::nodes::NodeMemoryUsage;
 use crate::nodes::compute_node_prelude::*;
 use crate::nodes::in_memory_source::{InMemorySourceNode, spawn_in_memory_senders};
 use crate::utils::partitioned_rows::{
-    Partition, PartitionedRows, ResultsInOrder, SplitMorsel, default_num_partitions,
+    DEFAULT_BUFFER_BYTES, Partition, PartitionedRows, ResultsInOrder, SplitMorsel,
+    default_num_partitions,
 };
 
 /// The size of both inputs from which on they are partitioned.
@@ -146,7 +147,8 @@ impl Sink {
         Self {
             bytes: AtomicU64::new(0),
             whole: Default::default(),
-            partitions: [(); 2].map(|()| PartitionedRows::new(num_partitions)),
+            partitions: [(); 2]
+                .map(|()| PartitionedRows::new(num_partitions, DEFAULT_BUFFER_BYTES)),
             morsels: Mutex::default(),
         }
     }

@@ -21,9 +21,8 @@ use polars_utils::pl_str::PlSmallStr;
 use crate::hash_shuffle::split::SplitRows;
 use crate::morsel::MorselSeq;
 
-/// The partitions buffer about this much together before they compress their rows. With half of it,
-/// there are twice as many small pieces, and a group-by takes 15% longer.
-const BUFFER_BYTES: usize = 32 << 20;
+/// The partitions of most nodes buffer about this much together before they compress their rows.
+pub const DEFAULT_BUFFER_BYTES: usize = 16 << 20;
 
 const MIN_PARTITIONS: usize = 64;
 const PARTITIONS_PER_PIPELINE: usize = 64;
@@ -259,14 +258,18 @@ impl OrderedRows {
 /// Rows in partitions, added by several threads.
 pub struct PartitionedRows {
     partitions: Vec<Mutex<Partition>>,
+    /// The size of the frames before they are compressed.
+    frame_bytes: usize,
     /// The frames are small, and their rows similar.
     tables: OnceLock<SharedTables>,
 }
 
 impl PartitionedRows {
-    pub fn new(num_partitions: usize) -> Self {
+    /// The partitions buffer about `buffer_bytes` together before they compress their rows.
+    pub fn new(num_partitions: usize, buffer_bytes: usize) -> Self {
         Self {
             partitions: (0..num_partitions).map(|_| Mutex::default()).collect(),
+            frame_bytes: buffer_bytes / num_partitions,
             tables: OnceLock::new(),
         }
     }
@@ -280,11 +283,10 @@ impl PartitionedRows {
     pub fn insert(&self, seq: MorselSeq, df: &DataFrame, split: &SplitRows) {
         let num_partitions = self.partitions.len();
         let row_bytes = df.estimated_size(false) as f64 / df.height() as f64;
-        let frame_bytes = BUFFER_BYTES / num_partitions;
         // The partitions take the rows of one block after the other, which stays in the cache.
         let block_rows = ((BLOCK_BYTES as f64 / row_bytes.max(1.0)) as usize).max(MIN_BLOCK_ROWS);
         // With room for the last of these blocks.
-        let frame_rows = (frame_bytes as f64 / row_bytes.max(1.0)) as usize * 9 / 8;
+        let frame_rows = (self.frame_bytes as f64 / row_bytes.max(1.0)) as usize * 9 / 8;
         let mut done = vec![0; num_partitions];
         // Threads that work at the same time start at different partitions, to not wait for locks.
         let first = seq.to_u64() as usize;
@@ -314,7 +316,7 @@ impl PartitionedRows {
                         _ => partition.morsels.push((seq, rows.len())),
                     }
                     partition.builder_bytes += (rows.len() as f64 * row_bytes) as usize;
-                    if partition.builder_bytes < frame_bytes {
+                    if partition.builder_bytes < self.frame_bytes {
                         continue;
                     }
                     let df = partition.freeze().unwrap();
