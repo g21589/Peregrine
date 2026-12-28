@@ -9,7 +9,7 @@ use std::sync::Arc;
 use polars_error::{PolarsError, PolarsResult};
 
 use super::super::IpcField;
-use super::common::{DictionaryTracker, EncodedData, WriteOptions, encode_chunk};
+use super::common::{DictionaryTracker, EncodedData, WriteOptions, encode_chunk_amortized};
 use super::common_sync::{write_continuation, write_message};
 use super::{default_ipc_fields, schema_to_bytes};
 use crate::array::Array;
@@ -35,6 +35,9 @@ pub struct StreamWriter<W: Write> {
     custom_schema_metadata: Option<Arc<Metadata>>,
 
     ipc_fields: Option<Vec<IpcField>>,
+
+    /// Scrap space, so that not every record batch needs new memory
+    encoded_message: EncodedData,
 }
 
 impl<W: Write> StreamWriter<W> {
@@ -50,6 +53,7 @@ impl<W: Write> StreamWriter<W> {
             },
             ipc_fields: None,
             custom_schema_metadata: None,
+            encoded_message: EncodedData::default(),
         }
     }
 
@@ -101,18 +105,19 @@ impl<W: Write> StreamWriter<W> {
         #[allow(clippy::or_fun_call)]
         let fields = ipc_fields.unwrap_or(self.ipc_fields.as_ref().unwrap());
 
-        let (encoded_dictionaries, encoded_message) = encode_chunk(
+        let encoded_dictionaries = encode_chunk_amortized(
             columns,
             fields,
             &mut self.dictionary_tracker,
             &self.write_options,
+            &mut self.encoded_message,
         )?;
 
         for encoded_dictionary in encoded_dictionaries {
             write_message(&mut self.writer, &encoded_dictionary)?;
         }
 
-        write_message(&mut self.writer, &encoded_message)?;
+        write_message(&mut self.writer, &self.encoded_message)?;
         Ok(())
     }
 
