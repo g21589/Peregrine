@@ -377,11 +377,14 @@ unsafe impl Sync for GlobalZeroes {}
 static GLOBAL_ZEROES: GlobalZeroes =
     GlobalZeroes(UnsafeCell::new([Aligned([0; _]); GLOBAL_ZERO_CHUNKS]));
 
-// These don't have to be refcounted.
+/// These are never dropped, so that they don't have to be refcounted. Threads that make many small
+/// buffers would wait for each other to count the references.
 static GLOBAL_ZERO_STORAGE: LazyLock<SharedStorage<Aligned>> = LazyLock::new(|| {
     const { assert!(GLOBAL_ZERO_SIZE.is_multiple_of(size_of::<Aligned>())) };
     // SAFETY: nothing writes to them.
-    SharedStorage::from_static(unsafe { &*GLOBAL_ZEROES.0.get() })
+    let mut storage = SharedStorage::from_static(unsafe { &*GLOBAL_ZEROES.0.get() });
+    storage.leak();
+    storage
 });
 
 impl<T: Zeroable> Buffer<T> {
