@@ -1614,7 +1614,9 @@ impl LazyFrame {
             let is_whole = |node: &Node| *node == e.node();
             let first = scalars.len();
             find_scalars(e.node(), &operation.schema, &operation.arena, &mut scalars);
-            if scalars.last().is_some_and(is_whole) {
+            if scalars.last().is_some_and(is_whole)
+                || is_made_of_scalars(e.node(), &scalars[first..], &operation.arena)
+            {
                 scalars.truncate(first);
             }
         }
@@ -2531,6 +2533,32 @@ fn find_scalars(
         scalars.push(node);
     }
     has_scalars || is_scalar
+}
+
+/// Whether an expression combines the aggregates in `scalars` with each other only, not with rows,
+/// as in `col("x").sum() / col("y").sum()`. The engine needs one pass over the rows for these.
+fn is_made_of_scalars(node: Node, scalars: &[Node], exprs: &Arena<AExpr>) -> bool {
+    if has_aexpr(node, exprs, |ae| !reduces_in_parts(ae)) {
+        return false;
+    }
+    let mut stack = unitvec![node];
+    while let Some(node) = stack.pop() {
+        if scalars.contains(&node) {
+            continue;
+        }
+        let is_combined = matches!(
+            exprs.get(node),
+            AExpr::Literal(_)
+                | AExpr::BinaryExpr { .. }
+                | AExpr::Cast { .. }
+                | AExpr::Ternary { .. }
+        );
+        if !is_combined || !is_scalar_ae(node, exprs) {
+            return false;
+        }
+        exprs.get(node).children_rev(&mut stack);
+    }
+    true
 }
 
 /// A function that tells for each row whether others have the same keys.

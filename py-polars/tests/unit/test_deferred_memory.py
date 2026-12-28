@@ -587,3 +587,26 @@ def test_order_of_scanned_rows(
         lf.sink_parquet(out / "data.parquet")
         assert_frame_equal(pl.read_csv(out / "data.csv"), expected)
         assert_frame_equal(pl.read_parquet(out / "data.parquet"), expected)
+
+
+def test_expressions_of_aggregates(frames: tuple[pl.DataFrame, pl.DataFrame]) -> None:
+    price, ratio, qty = pl.col("price"), pl.col("ratio"), pl.col("qty")
+    exprs = {
+        "nulls": ratio.null_count() + qty.null_count(),
+        "weighted": (price * qty).sum() / qty.sum(),
+        "range": price.max() - price.min(),
+        "chosen": pl.when(qty.max() > 5).then(price.min()).otherwise(price.max()),
+        "cast": (price.sum().cast(pl.Int64) + pl.len()).cast(pl.Float32),
+        "share": (price > price.mean()).mean(),
+        "nested": (qty - qty.mean()).abs().max() + qty.min(),
+        "medians": price.median() + qty.median(),
+        "equal": price.eq_missing(ratio).all(),
+        "any": (price > 1e9).any() | (qty < 0).any(),
+    }
+    for name, expr in exprs.items():
+        assert_same(lambda df, e=expr, name=name: df.select(e.alias(name)), frames)
+        assert_same(lambda df, e=expr: df.select("id", total=e), frames)
+        assert_same(lambda df, e=expr: df.filter(price > e), frames)
+        assert_same(lambda df, e=expr: df.head(0).select(total=e), frames)
+    assert_same(lambda df: df.select(**exprs), frames)
+    assert_same(lambda df: df.select(price - price.mean(), **exprs), frames)
