@@ -1,7 +1,8 @@
 //! Quantiles of a column.
 //!
-//! The values are kept compressed. They are counted in many buckets, and only those of the few
-//! buckets that have the quantiles are read again.
+//! If there are few different values, it is enough to count them. Otherwise they are kept
+//! compressed. They are counted in many buckets, and only those of the few buckets that have the
+//! quantiles are read again.
 
 use std::sync::OnceLock;
 
@@ -27,14 +28,20 @@ const NUM_SAMPLES: usize = 1 << 12;
 struct Input {
     blocks: Mutex<InputBlocks>,
     bytes: AtomicU64,
+    /// Set if values of this type can be counted.
+    counter: Option<ValueCounter>,
     /// Set once there is a value.
     buckets: OnceLock<Buckets>,
 }
 
 #[derive(Default)]
 struct InputBlocks {
-    /// The values, not in the order in which they arrived.
-    blocks: Vec<BlockData>,
+    /// The first part of the input, enough of it to have all of a small one. The flag tells
+    /// whether the values were counted.
+    first: Vec<(DataFrame, bool)>,
+    /// Values that were not counted and are not in the first part, not in the order in which they
+    /// arrived.
+    blocks: Vec<CompressedFrame>,
     /// The number of values in each bucket.
     heights: Vec<usize>,
 }
@@ -335,10 +342,18 @@ impl QuantileNode {
         assert!(input_schema.len() == 1);
         assert!(quantiles.is_list || quantiles.fractions.len() == 1);
         assert!(has_quantiles(input_schema.get_at_index(0).unwrap().1));
+        let (name, dtype) = input_schema.get_at_index(0).unwrap();
+        let key = SortKey {
+            name: name.clone(),
+            descending: false,
+            nulls_last: true,
+        };
+        let counter = ValueCounter::new(key, dtype);
         Self {
             state: QuantileState::Buffer(Input {
                 blocks: Default::default(),
                 bytes: AtomicU64::new(0),
+                counter,
                 buckets: OnceLock::new(),
             }),
             quantiles,
@@ -354,25 +369,22 @@ impl QuantileNode {
             is_list,
         } = &self.quantiles;
         let (name, dtype) = self.input_schema.get_at_index(0).unwrap();
-        let blocks = input.blocks.into_inner();
-        let is_large = input.bytes.into_inner() > self.tuning.compress_threshold_bytes;
-        let quantiles: Vec<_> = match input.buckets.into_inner() {
-            Some(buckets) if is_large => {
-                RAYON.install(|| self.quantiles_of_blocks(blocks, buckets))?
-            },
-            _ => {
-                let empty = DataFrame::empty_with_schema(&self.input_schema);
-                let frames = blocks.blocks.into_iter().map(|block| match block {
-                    BlockData::Raw(df) => df,
-                    BlockData::Compressed(df) => df.decompress(),
-                });
-                let df =
-                    accumulate_dataframes_vertical_unchecked([empty].into_iter().chain(frames));
-                let values = df.columns()[0].as_materialized_series();
-                (fractions.iter())
-                    .map(|fraction| values.quantile_reduce(*fraction, *method))
-                    .collect::<PolarsResult<_>>()?
-            },
+        let is_large = input.bytes.load(Ordering::Relaxed) > self.tuning.compress_threshold_bytes;
+        let quantiles: Vec<_> = if is_large {
+            RAYON.install(|| self.quantiles_of_large_input(input))?
+        } else {
+            let empty = DataFrame::empty_with_schema(&self.input_schema);
+            let frames = input
+                .blocks
+                .into_inner()
+                .first
+                .into_iter()
+                .map(|(df, _)| df);
+            let df = accumulate_dataframes_vertical_unchecked([empty].into_iter().chain(frames));
+            let values = df.columns()[0].as_materialized_series();
+            (fractions.iter())
+                .map(|fraction| values.quantile_reduce(*fraction, *method))
+                .collect::<PolarsResult<_>>()?
         };
         let scalar = if *is_list {
             let no_values = Series::new_empty(PlSmallStr::EMPTY, dtype);
@@ -387,20 +399,71 @@ impl QuantileNode {
         Ok(scalar.into_column(name.clone()).into_frame())
     }
 
-    fn quantiles_of_blocks(
+    fn quantiles_of_large_input(&self, input: Input) -> PolarsResult<Vec<Scalar>> {
+        let (name, _) = self.input_schema.get_at_index(0).unwrap();
+        let counted = input.counter.and_then(ValueCounter::finish);
+        let mut blocks = input.blocks.into_inner();
+        blocks.first.retain(|(_, is_counted)| !is_counted);
+        if blocks.first.is_empty()
+            && blocks.blocks.is_empty()
+            && let Some(counted) = counted
+        {
+            let value_at = |position: &usize| {
+                let value = counted.rows(*position..position + 1);
+                value.take_materialized_series()
+            };
+            return self.quantiles_of(counted.len(), |positions| {
+                Ok(positions.iter().map(value_at).collect())
+            });
+        }
+
+        // The counted values and the others have to be in the same buckets.
+        let first = std::mem::take(&mut blocks.first);
+        let first = first.into_par_iter().map(|(df, _)| df);
+        let num_counted = counted.as_ref().map_or(0, |values| values.len());
+        let starts = (0..num_counted)
+            .into_par_iter()
+            .step_by(ROWS_PER_COUNTED_BLOCK);
+        let counted = starts.map(|start| {
+            let range = start..num_counted.min(start + ROWS_PER_COUNTED_BLOCK);
+            (counted.as_ref().unwrap().rows(range)).into_frame()
+        });
+        let others = (first.chain(counted))
+            .fold(InputBlocks::default, |mut blocks, df| {
+                blocks.push(&df, &input.buckets);
+                blocks
+            })
+            .reduce(InputBlocks::default, InputBlocks::append);
+        let InputBlocks {
+            blocks, heights, ..
+        } = blocks.append(others);
+        let chunks = Selection {
+            chunks: &blocks,
+            name,
+        };
+        self.quantiles_of(heights.iter().sum(), |positions| {
+            chunks.find(positions, input.buckets.into_inner().unwrap(), heights)
+        })
+    }
+
+    /// Computes the quantiles of so many values. `find` returns the values at some positions, which
+    /// are sorted.
+    fn quantiles_of(
         &self,
-        input: InputBlocks,
-        buckets: Buckets,
+        num_values: usize,
+        find: impl FnOnce(&[usize]) -> PolarsResult<Vec<Series>>,
     ) -> PolarsResult<Vec<Scalar>> {
         let Quantiles {
             fractions, method, ..
         } = &self.quantiles;
-        let (name, _) = self.input_schema.get_at_index(0).unwrap();
-        let num_values = input.heights.iter().sum();
-        let chunks: Vec<_> = (input.blocks.into_par_iter())
-            .map(|block| block.compress())
-            .collect();
-
+        if num_values == 0 {
+            let (name, dtype) = self.input_schema.get_at_index(0).unwrap();
+            let no_values = Series::new_empty(name.clone(), dtype);
+            let quantiles = fractions.iter();
+            return quantiles
+                .map(|fraction| no_values.quantile_reduce(*fraction, *method))
+                .collect();
+        }
         let indices: Vec<_> = (fractions.iter())
             .map(|fraction| quantile_indices(num_values, *fraction, *method))
             .collect();
@@ -410,11 +473,7 @@ impl QuantileNode {
             .collect();
         positions.sort_unstable();
         positions.dedup();
-        let chunks = Selection {
-            chunks: &chunks,
-            name,
-        };
-        let values = chunks.find(&positions, buckets, input.heights)?;
+        let values = find(&positions)?;
         let value_at = |position: usize| &values[positions.binary_search(&position).unwrap()];
         let quantiles = indices.into_iter().map(|(lower, upper, fraction)| {
             // The quantile of two values at this fraction is computed from both of them and the
@@ -431,6 +490,31 @@ impl QuantileNode {
     }
 }
 
+impl InputBlocks {
+    /// Adds values that were not counted.
+    fn push(&mut self, df: &DataFrame, buckets: &OnceLock<Buckets>) {
+        let values = df.columns()[0].as_materialized_series();
+        if buckets.get().is_none()
+            && let Some(new) = buckets_from(values)
+        {
+            buckets.get_or_init(|| new);
+        }
+        if let Some(buckets) = buckets.get() {
+            count(values, buckets, &mut self.heights);
+        }
+        self.blocks.push(CompressedFrame::new_indexable(df));
+    }
+
+    fn append(mut self, mut other: Self) -> Self {
+        self.first.append(&mut other.first);
+        self.blocks.append(&mut other.blocks);
+        if !other.heights.is_empty() {
+            self.heights = add(self.heights, other.heights);
+        }
+        self
+    }
+}
+
 impl Input {
     /// Starts to receive the input.
     fn spawn_receivers<'env, 's>(
@@ -443,36 +527,32 @@ impl Input {
         for mut recv in recv.parallel() {
             join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                 let mut input = InputBlocks::default();
+                let mut counts = ValueCounts::default();
                 while let Ok(mut morsel) = recv.recv().await {
                     morsel.take_consume_token();
                     let df = morsel.into_df().await;
                     if df.height() == 0 {
                         continue;
                     }
-                    let values = df.columns()[0].as_materialized_series();
-                    if self.buckets.get().is_none()
-                        && let Some(buckets) = buckets_from(values)
-                    {
-                        self.buckets.get_or_init(|| buckets);
-                    }
-                    if let Some(buckets) = self.buckets.get() {
-                        count(values, buckets, &mut input.heights);
-                    }
                     let size = df.estimated_size(false) as u64;
                     let total = self.bytes.fetch_add(size, Ordering::Relaxed) + size;
-                    input
-                        .blocks
-                        .push(if total > tuning.compress_threshold_bytes {
-                            BlockData::Compressed(CompressedFrame::new_indexable(&df))
-                        } else {
-                            BlockData::Raw(df)
-                        });
+                    let is_counted = self.counter.as_ref().is_some_and(|counter| {
+                        counter.count(df.columns()[0].as_materialized_series(), &mut counts)
+                    });
+                    if total <= tuning.compress_threshold_bytes {
+                        input.first.push((df, is_counted));
+                        continue;
+                    }
+                    input.first.retain(|(_, is_counted)| !is_counted);
+                    if !is_counted {
+                        input.push(&df, &self.buckets);
+                    }
+                }
+                if let Some(counter) = &self.counter {
+                    counter.add(counts);
                 }
                 let mut all = self.blocks.lock();
-                all.blocks.append(&mut input.blocks);
-                if !input.heights.is_empty() {
-                    all.heights = add(std::mem::take(&mut all.heights), input.heights);
-                }
+                *all = std::mem::take(&mut *all).append(input);
                 Ok(())
             }));
         }

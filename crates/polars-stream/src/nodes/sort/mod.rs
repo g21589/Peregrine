@@ -9,8 +9,11 @@
 //!
 //! Rows with equal keys are returned in the same order as by the in-memory engine. If that engine
 //! sorts them with an unstable sort, the numbers of all rows are sorted before the first morsel.
+//!
+//! If the only key is the whole output, its values are counted where that is possible.
 
 mod buckets;
+mod counts;
 mod keys;
 pub mod quantile;
 #[cfg(feature = "rank")]
@@ -45,6 +48,7 @@ use polars_utils::sync::SyncPtr;
 use rayon::prelude::*;
 
 use self::buckets::{Buckets, SAMPLES_PER_BUCKET, Splitter};
+use self::counts::{SortedValues, ValueCounter, ValueCounts};
 pub use self::keys::is_sortable;
 use self::keys::{KeyBlocks, KeyPart, PartRange, SortKey, SortedRows, sort_rows};
 use self::tuning::SortTuning;
@@ -93,11 +97,41 @@ struct Block {
     key_ends: Series,
     /// The nulls in the first key.
     key_nulls: usize,
+    /// Whether the values were counted, so that the block is not needed.
+    is_counted: bool,
+}
+
+impl Block {
+    fn new(
+        seq: MorselSeq,
+        df: DataFrame,
+        keys: &[SortKey],
+        compress: bool,
+        is_counted: bool,
+    ) -> Self {
+        let data = BlockData::Raw(df);
+        let (parts, _) = key_parts(|name| data.column(name), keys);
+        let key_ranges = parts.iter().map(PartRange::of).collect();
+        let (key_ends, key_nulls) = ends_and_nulls(&data.column(&keys[0].name));
+        Self {
+            seq,
+            data: match data {
+                data if compress => BlockData::Compressed(data.compress()),
+                data => data,
+            },
+            key_ranges,
+            key_ends,
+            key_nulls,
+            is_counted,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Buffer {
     blocks: Mutex<Vec<Block>>,
+    /// Set if it is enough to know how many rows have each value of the only key.
+    counter: Option<ValueCounter>,
     /// The size of the input before compression.
     bytes: AtomicU64,
 }
@@ -107,6 +141,8 @@ enum Buffered {
     Whole(DataFrame),
     /// The blocks in the order of the input.
     Blocks(Vec<Block>),
+    /// The values of the only column.
+    Values(SortedValues),
 }
 
 impl Buffer {
@@ -121,7 +157,8 @@ impl Buffer {
     ) {
         for mut recv in recv.parallel() {
             join_handles.push(scope.spawn_task(TaskPriority::High, async move {
-                let mut blocks = Vec::new();
+                let mut blocks: Vec<Block> = Vec::new();
+                let mut counts = ValueCounts::default();
                 while let Ok(mut morsel) = recv.recv().await {
                     morsel.take_consume_token();
                     let seq = morsel.seq();
@@ -131,23 +168,19 @@ impl Buffer {
                     }
                     let size = df.estimated_size(false) as u64;
                     let total = self.bytes.fetch_add(size, Ordering::Relaxed) + size;
-                    let data = BlockData::Raw(df);
-                    let (parts, _) = key_parts(|name| data.column(name), keys);
-                    let key_ranges = parts.iter().map(PartRange::of).collect();
-                    let (key_ends, key_nulls) = ends_and_nulls(&data.column(&keys[0].name));
-                    let data = match data {
-                        BlockData::Raw(df) if total > tuning.compress_threshold_bytes => {
-                            BlockData::Compressed(CompressedFrame::new_indexable(&df))
-                        },
-                        data => data,
-                    };
-                    blocks.push(Block {
-                        seq,
-                        data,
-                        key_ranges,
-                        key_ends,
-                        key_nulls,
+                    let is_large = total > tuning.compress_threshold_bytes;
+                    let is_counted = self.counter.as_ref().is_some_and(|counter| {
+                        let values = df.column(&keys[0].name).unwrap();
+                        counter.count(values.as_materialized_series(), &mut counts)
                     });
+                    if is_large && is_counted {
+                        blocks.retain(|block| !block.is_counted);
+                        continue;
+                    }
+                    blocks.push(Block::new(seq, df, keys, is_large, is_counted));
+                }
+                if let Some(counter) = &self.counter {
+                    counter.add(counts);
                 }
                 self.blocks.lock().append(&mut blocks);
                 Ok(())
@@ -155,13 +188,29 @@ impl Buffer {
         }
     }
 
-    fn finish(self, tuning: &SortTuning, input_schema: &Schema) -> Buffered {
+    fn finish(self, tuning: &SortTuning, input_schema: &Schema, keys: &[SortKey]) -> Buffered {
         let mut blocks = self.blocks.into_inner();
         blocks.sort_by_key(|block| block.seq);
+        let is_large = self.bytes.into_inner() > tuning.compress_threshold_bytes;
+        if is_large && let Some(values) = self.counter.and_then(ValueCounter::finish) {
+            blocks.retain(|block| !block.is_counted);
+            if blocks.is_empty() {
+                return Buffered::Values(values);
+            }
+            // The other blocks have to be sorted, and these values with them.
+            let height = values.height();
+            let starts = (0..height).into_par_iter().step_by(ROWS_PER_COUNTED_BLOCK);
+            blocks.par_extend(starts.map(|start| {
+                let range = start..height.min(start + ROWS_PER_COUNTED_BLOCK);
+                let df = values.rows(range).into_frame();
+                Block::new(MorselSeq::new(0), df, keys, true, false)
+            }));
+            return Buffered::Blocks(blocks);
+        }
         if blocks.is_empty() {
             return Buffered::Whole(DataFrame::empty_with_schema(input_schema));
         }
-        if self.bytes.into_inner() > tuning.compress_threshold_bytes {
+        if is_large {
             return Buffered::Blocks(blocks);
         }
         let frames = blocks.into_iter().map(|block| match block.data {
@@ -191,7 +240,8 @@ fn compress_blocks(blocks: Vec<Block>, keys: &[SortKey]) -> (CompressedChunks, K
 
 /// The input and the order to return it in.
 struct SortedChunks {
-    chunks: CompressedChunks,
+    /// `None` if the values were counted.
+    chunks: Option<CompressedChunks>,
     /// The number of rows of the input.
     height: usize,
     order: RowOrder,
@@ -208,6 +258,8 @@ enum RowOrder {
     PackedRows(RowNumbers),
     /// The rows of each bucket are sorted when they are needed.
     Buckets(BucketSort),
+    /// The rows themselves, which have only the key.
+    Values(SortedValues),
 }
 
 struct MorselRows {
@@ -278,6 +330,8 @@ struct SortedBucket {
 /// The size of morsels with more columns than this is reduced.
 const COLUMNS_PER_MORSEL: usize = 4;
 const MIN_MORSEL_ROWS: usize = 1 << 14;
+
+const ROWS_PER_COUNTED_BLOCK: usize = 1 << 18;
 
 /// How many row numbers of a bucket to look up at a time.
 const ROWS_PER_STEP: usize = 1 << 17;
@@ -398,9 +452,19 @@ impl SortNode {
                 descending: *descending,
                 nulls_last: *nulls_last,
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let counter = match keys.as_slice() {
+            // It does not matter which of equal rows comes first if they have nothing else.
+            [key] if output == [key.name.clone()] && row_numbers.is_none() && top_k.is_none() => {
+                ValueCounter::new(key.clone(), input_schema.get(&key.name).unwrap())
+            },
+            _ => None,
+        };
         Self {
-            state: SortState::Buffer(Buffer::default()),
+            state: SortState::Buffer(Buffer {
+                counter,
+                ..Default::default()
+            }),
             keys,
             input_schema,
             output,
@@ -423,7 +487,17 @@ impl SortNode {
 
     /// Turns the buffered input into the state that emits the sorted output.
     fn finish_buffer(&self, buffer: Buffer, num_pipelines: usize) -> PolarsResult<SortState> {
-        match buffer.finish(&self.tuning, &self.input_schema) {
+        match RAYON.install(|| buffer.finish(&self.tuning, &self.input_schema, &self.keys)) {
+            Buffered::Values(values) => {
+                let height = values.height();
+                Ok(SortState::Sorted(SortedChunks::new(
+                    None,
+                    height,
+                    RowOrder::Values(values),
+                    self.output_range(height),
+                    in_memory_morsel_size(height, num_pipelines),
+                )))
+            },
             Buffered::Blocks(blocks) => {
                 let sorted = RAYON.install(|| self.sort_blocks(blocks, num_pipelines));
                 Ok(SortState::Sorted(sorted))
@@ -540,13 +614,14 @@ impl SortNode {
                 sort.sort_all_unstable(&chunks)
             }
         };
-        let sorted = SortedChunks::new(chunks, height, order, range, morsel_size);
+        let size = chunks.size();
+        let sorted = SortedChunks::new(Some(chunks), height, order, range, morsel_size);
         if polars_core::config::verbose() {
             eprintln!(
                 "sort: ordered the keys of {} rows in {:.3}s, holding {} bytes",
                 sorted.height,
                 start.elapsed().as_secs_f64(),
-                sorted.chunks.size(),
+                size,
             );
         }
         sorted
@@ -777,7 +852,7 @@ fn split_mut<'a, T>(mut slice: &'a mut [T], lengths: &[usize]) -> Vec<&'a mut [T
 impl SortedChunks {
     /// The rows of the output are a range of the sorted rows.
     fn new(
-        chunks: CompressedChunks,
+        chunks: Option<CompressedChunks>,
         height: usize,
         mut order: RowOrder,
         range: Range<usize>,
@@ -796,7 +871,9 @@ impl SortedChunks {
         };
         match &mut order {
             _ if range.is_empty() => {},
-            RowOrder::Rows(_) | RowOrder::PackedRows(_) => _ = split(0, range),
+            RowOrder::Rows(_) | RowOrder::PackedRows(_) | RowOrder::Values(_) => {
+                _ = split(0, range)
+            },
             RowOrder::Buckets(sort) => {
                 let mut start = 0;
                 for (bucket, shared) in sort.shared.iter_mut().enumerate() {
@@ -833,7 +910,12 @@ impl SortedChunks {
         first_key: Option<&SortKey>,
     ) -> Option<DataFrame> {
         let MorselRows { bucket, range } = self.morsels.get(seq as usize)?;
-        let chunks = &self.chunks;
+        if let RowOrder::Values(values) = &self.order {
+            let mut df = values.rows(range.clone()).into_frame();
+            flag_as_sorted(&mut df, first_key);
+            return Some(df);
+        }
+        let chunks = self.chunks.as_ref().unwrap();
         let (bucket_rows, sorted_bucket);
         let mut keys = &[][..];
         let rows = match &self.order {
@@ -848,6 +930,7 @@ impl SortedChunks {
                 keys = &sorted_bucket.keys;
                 &sorted_bucket.rows[range.clone()]
             },
+            RowOrder::Values(_) => unreachable!(),
         };
         let is_key = |name: &PlSmallStr| keys.iter().any(|key| key.name() == name);
         let stored = columns

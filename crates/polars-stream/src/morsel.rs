@@ -126,9 +126,10 @@ impl InFlightLimit {
         2 * num_pipelines
     }
 
-    /// For morsels that take much longer to read than what follows, so that fewer wait.
-    pub fn size_for_slow_source(num_pipelines: usize) -> usize {
-        num_pipelines + num_pipelines.div_ceil(2)
+    /// The same for batches of lines, which are small. One of them can take much longer than the
+    /// others, and all have to be written in order.
+    pub fn size_for_lines(num_pipelines: usize) -> usize {
+        4 * num_pipelines
     }
 
     /// For one sender.

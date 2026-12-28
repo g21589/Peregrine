@@ -17,7 +17,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 //   delivered bandwidth times the slack, and the count limit is 8192 once a file follows a store
 //   (otherwise the default x2, at most 2048).
 // - Local file fetches grow to as many row groups as it takes to give every decoder a task, plus
-//   one being read. Their count is limited to the same number, as is that of in-memory sources,
+//   two. Their count is limited to the same number, as is that of in-memory sources,
 //   unless an env var sets the limit.
 // - In-memory sources and limits set by env vars keep a fixed window.
 // - A fetch larger than the window grows it if it can, else runs alone (`OversizedPermit`).
@@ -196,7 +196,7 @@ struct LogStats {
 pub(crate) enum WindowGrowth<'a> {
     /// The window keeps its limits.
     Fixed,
-    /// As many fetches as it takes to give every decoder a task, plus one being read.
+    /// As many fetches as it takes to give every decoder a task, plus two.
     Local,
     /// Derived from the in-flight byte budget of the fetch's store (see `grow_window`).
     Store(&'a InFlightBudget),
@@ -440,8 +440,9 @@ impl PipelineBudget {
     ) -> PipelinePermit {
         let may_grow = self.can_grow_kbytes && !matches!(window, WindowGrowth::Fixed);
         let inflight = window.inflight();
-        // Enough fetches to give every decoder a task, plus one being read.
-        let fetches = self.num_pipelines.div_ceil(decode_tasks.max(1)) + 1;
+        // Enough fetches to give every decoder a task, plus one being read and one that waits for
+        // others to be put in order.
+        let fetches = self.num_pipelines.div_ceil(decode_tasks.max(1)) + 2;
         if matches!(window, WindowGrowth::Local) {
             self.local_target
                 .fetch_max(fetches.saturating_mul(n_bytes), Ordering::Relaxed);

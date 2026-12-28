@@ -76,7 +76,7 @@ impl RankNode {
     }
 
     fn finish_buffer(&self, buffer: Buffer, num_pipelines: usize) -> RankState {
-        let df = match buffer.finish(&self.tuning, &self.input_schema) {
+        let df = match buffer.finish(&self.tuning, &self.input_schema, &self.keys) {
             Buffered::Blocks(blocks) => {
                 let height: usize = blocks.iter().map(|block| block.data.height()).sum();
                 // Room for twice the rank.
@@ -91,6 +91,7 @@ impl RankNode {
                 accumulate_dataframes_vertical_unchecked(blocks)
             },
             Buffered::Whole(df) => df,
+            Buffered::Values(_) => unreachable!("the buffer has no counter"),
         };
         let ranks = Arc::new(self.rank_in_memory(&df));
         RankState::Source(InMemorySourceNode::new(ranks, MorselSeq::new(0)))

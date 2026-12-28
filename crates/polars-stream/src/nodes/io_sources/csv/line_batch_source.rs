@@ -147,7 +147,7 @@ impl LineBatchSource {
             }));
 
         let mut slicer = BatchSlicer::new(pre_slice, needs_full_row_count);
-        let mut limit = InFlightLimit::new(InFlightLimit::size_for_slow_source(num_pipelines));
+        let mut limit = InFlightLimit::new(InFlightLimit::size_for_lines(num_pipelines));
 
         // Ramp up the lookahead so that small slices don't analyze far beyond what they need.
         let max_blocks_in_flight = 2 * num_pipelines.max(1);
@@ -287,7 +287,7 @@ impl LineBatchSource {
                 );
 
                 let mut limit =
-                    InFlightLimit::new(InFlightLimit::size_for_slow_source(self.num_pipelines));
+                    InFlightLimit::new(InFlightLimit::size_for_lines(self.num_pipelines));
                 while let Some(mut batch) = producer.next_batch()? {
                     // Effectively, this is `blocking_send`.
                     let send = async {

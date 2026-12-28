@@ -15,9 +15,6 @@ use crate::utils::tokio_handle_ext;
 
 const LF: u8 = b'\n';
 
-/// The batches that are on their way at the same time. They are small, with few rows.
-const BATCHES_PER_PIPELINE: usize = 3;
-
 pub(super) struct LineBatchDistributor {
     pub(super) reader: ReaderSource,
     pub(super) reverse: bool,
@@ -67,7 +64,7 @@ impl LineBatchDistributor {
             self.verbose,
         )?;
 
-        let mut limit = InFlightLimit::new(BATCHES_PER_PIPELINE * self.num_pipelines);
+        let mut limit = InFlightLimit::new(InFlightLimit::size_for_lines(self.num_pipelines));
         while let Some(mut batch) = producer.next_batch()? {
             batch.in_flight = limit.acquire().await;
             if line_batch_tx.send(batch).await.is_err() {
@@ -113,7 +110,7 @@ impl LineBatchDistributor {
                     verbose,
                 )?;
 
-                let mut limit = InFlightLimit::new(BATCHES_PER_PIPELINE * num_pipelines);
+                let mut limit = InFlightLimit::new(InFlightLimit::size_for_lines(num_pipelines));
                 while let Some(mut batch) = producer.next_batch()? {
                     // Effectively, this is `blocking_send`.
                     let send = async {

@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use polars_arrow::array::{BinaryArray, BinaryViewArray, PrimitiveArray, Utf8ViewArray};
 use polars_arrow::bitmap::Bitmap;
 use polars_compute::cast::binary_to_binview;
-use polars_core::prelude::{Column, DataType};
+use polars_core::prelude::{Column, DataType, Series};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::total_ord::{canonical_f32, canonical_f64};
@@ -521,6 +521,181 @@ impl PartLayout {
             },
             _ => unreachable!(),
         }
+    }
+}
+
+/// Numbers for the values of a column that are in some range, in their order.
+pub struct ValueNumbers {
+    first: FirstValue,
+    len: usize,
+}
+
+/// The value that has the number 0. The next ones follow without gaps.
+enum FirstValue {
+    /// As in [`KeyPart`].
+    Integer(u64),
+    /// A decimal number as an integer.
+    Decimal(i64, Decimals),
+}
+
+/// A value of a key column.
+pub trait KeyValue: Copy {
+    /// The value for which a [`KeyPart`] has this integer, or [`order_f64`] gives it.
+    fn from_ordered(integer: u64) -> Self;
+    /// The value with these decimals.
+    fn from_decimal(value: f64) -> Self;
+}
+
+macro_rules! key_value {
+    ($t:ty, $f:expr) => {
+        impl KeyValue for $t {
+            fn from_ordered(integer: u64) -> Self {
+                $f(integer)
+            }
+
+            fn from_decimal(_: f64) -> Self {
+                unreachable!()
+            }
+        }
+    };
+}
+
+key_value!(u8, |v| v as u8);
+key_value!(u16, |v| v as u16);
+key_value!(u32, |v| v as u32);
+key_value!(u64, |v| v);
+key_value!(i8, |v| (v ^ (1 << 63)) as i8);
+key_value!(i16, |v| (v ^ (1 << 63)) as i16);
+key_value!(i32, |v| (v ^ (1 << 63)) as i32);
+key_value!(i64, |v| (v ^ (1 << 63)) as i64);
+
+impl KeyValue for f64 {
+    fn from_ordered(integer: u64) -> Self {
+        let bits = (integer ^ (1 << 63)) as i64;
+        f64::from_bits((bits ^ ((bits >> 63) as u64 >> 1) as i64) as u64)
+    }
+
+    fn from_decimal(value: f64) -> Self {
+        value
+    }
+}
+
+impl ValueNumbers {
+    /// Gives so many values a number: those of the range, which is that of some of the values, and
+    /// others around it. Returns `None` if these are not at least twice as many as in the range,
+    /// or if the values are not integers or decimal numbers.
+    pub fn around(range: &PartRange, len: usize) -> Option<Self> {
+        // Most columns that have few negative values or none have more large values.
+        let room_before = |last: u64| (last < len as u64 / 2).then(|| (len as u64 - last) / 8);
+        let first = match range.values.as_ref()? {
+            ValueRange::Ints(min, max) => {
+                FirstValue::Integer(min.saturating_sub(room_before(max - min)?))
+            },
+            ValueRange::Floats(min, max, Some(decimals)) => {
+                let (min, max) = (decimals.to_integer(*min), decimals.to_integer(*max));
+                let room_before = room_before((max - min) as u64)?;
+                FirstValue::Decimal(min - room_before as i64, *decimals)
+            },
+            _ => return None,
+        };
+        Some(Self { first, len })
+    }
+
+    /// Gives no value a number.
+    pub fn none() -> Self {
+        Self {
+            first: FirstValue::Integer(0),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Adds the rows of a physical column to the counts of their values. Those without a number go
+    /// to `others`, as integers of the same order. Leaves out nulls.
+    pub fn count(&self, values: &Series, counts: &mut [IdxSize], others: &mut Vec<u64>) {
+        let counts = &mut counts[..self.len];
+        macro_rules! count {
+            ($t:ty, $number:expr, $to_ordered:expr) => {
+                for array in values.chunks() {
+                    let array: &PrimitiveArray<$t> = array.as_any().downcast_ref().unwrap();
+                    let mut add = |value: $t| match $number(value).and_then(|n| counts.get_mut(n)) {
+                        Some(count) => *count += 1,
+                        None => others.push($to_ordered(value)),
+                    };
+                    match array.validity().filter(|v| v.unset_bits() > 0) {
+                        None => array.values().iter().for_each(|v| add(*v)),
+                        Some(validity) => {
+                            let values = array.values().as_slice();
+                            validity.true_idx_iter().for_each(|i| add(values[i]))
+                        },
+                    }
+                }
+            };
+        }
+        match self.first {
+            FirstValue::Integer(first) => {
+                macro_rules! integers {
+                    ($t:ty, $to_ordered:expr) => {
+                        count!(
+                            $t,
+                            |v: $t| Some($to_ordered(v).wrapping_sub(first) as usize),
+                            $to_ordered
+                        )
+                    };
+                }
+                match values.dtype() {
+                    DataType::UInt8 => integers!(u8, |v| v as u64),
+                    DataType::UInt16 => integers!(u16, |v| v as u64),
+                    DataType::UInt32 => integers!(u32, |v| v as u64),
+                    DataType::UInt64 => integers!(u64, |v| v),
+                    DataType::Int8 => integers!(i8, |v| (v as i64 as u64) ^ (1 << 63)),
+                    DataType::Int16 => integers!(i16, |v| (v as i64 as u64) ^ (1 << 63)),
+                    DataType::Int32 => integers!(i32, |v| (v as i64 as u64) ^ (1 << 63)),
+                    DataType::Int64 => integers!(i64, |v| (v as u64) ^ (1 << 63)),
+                    dtype => unreachable!("{dtype} has no integers"),
+                }
+            },
+            FirstValue::Decimal(first, decimals) => {
+                let number = |v: f64| {
+                    let number = decimals.to_integer(v).wrapping_sub(first) as usize;
+                    decimals.is_exact(v).then_some(number)
+                };
+                count!(f64, number, |v| order_f64(canonical_f64(v)))
+            },
+        }
+    }
+
+    /// The value that has this number.
+    pub fn value<T: KeyValue>(&self, number: usize) -> T {
+        match self.first {
+            FirstValue::Integer(first) => T::from_ordered(first.wrapping_add(number as u64)),
+            FirstValue::Decimal(first, decimals) => {
+                T::from_decimal((first + number as i64) as f64 / decimals.factor())
+            },
+        }
+    }
+
+    /// The first number whose value is greater than a value without a number.
+    pub fn first_after(&self, ordered: u64) -> usize {
+        let is_before = |number: usize| match self.first {
+            FirstValue::Integer(first) => first
+                .checked_add(number as u64)
+                .is_some_and(|v| v < ordered),
+            FirstValue::Decimal(..) => order_f64(self.value(number)) < ordered,
+        };
+        let (mut start, mut end) = (0, self.len);
+        while start < end {
+            let middle = (start + end) / 2;
+            if is_before(middle) {
+                start = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        start
     }
 }
 
