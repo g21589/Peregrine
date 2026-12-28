@@ -14,7 +14,9 @@ use polars_parquet::read::PredicateFilter;
 use polars_utils::IdxSize;
 use tokio::sync::Semaphore;
 
-use super::row_group_data_fetch::{ReadStats, RowGroupDataFetcher, row_groups_to_read};
+use super::row_group_data_fetch::{
+    ReadStats, RowGroupDataFetcher, decoded_size, row_groups_to_read,
+};
 use super::row_group_decode::{DynamicConjunct, PredicateColumn, RowGroupDecoder, Source};
 use super::{AsyncTaskData, ParquetReadImpl};
 use crate::morsel::{InFlightLimit, Morsel, SourceToken, get_ideal_morsel_size};
@@ -27,6 +29,9 @@ use crate::nodes::io_sources::shared::morsels::split_to_morsels;
 use crate::nodes::io_sources::shared::pipeline_budget::WindowGrowth;
 use crate::nodes::{MorselSeq, TaskPriority};
 use crate::utils::tokio_handle_ext::{self, AbortOnDropHandle};
+
+/// A row group of up to this size, once it is decoded, is small.
+const SMALL_ROW_GROUP_BYTES: u64 = 3 << 20;
 
 /// Whether the decoder may evaluate a predicate on this column as it decodes the values.
 fn filter_while_decoding(projection: &ArrowFieldProjection) -> bool {
@@ -286,7 +291,10 @@ impl ParquetReadImpl {
             InFlightLimit::default_size(num_pipelines)
         };
         let mut decoded_limit = InFlightLimit::new(3 * max_decoded);
-        if !looks_ahead {
+        // Small ones are decoded quickly, and more of them hardly take memory.
+        let first = self.metadata.row_groups.first();
+        let is_small = |rg| decoded_size(rg, &self.projected_arrow_fields) <= SMALL_ROW_GROUP_BYTES;
+        if !looks_ahead && first.is_some_and(is_small) {
             decoded_limit = decoded_limit.growing_by(3 * num_pipelines);
         }
         let share_of_limit = move |decode_tasks: usize| {

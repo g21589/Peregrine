@@ -156,8 +156,8 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   that they hold little more than their result. `to_dicts()`, `rows()` and `to_list()` make Python
   objects, which take most of the memory in Polars too.
 - The parts of a file or DataFrame that have been read but not processed yet are limited to two per
-  thread, or three if threads have nothing to do otherwise. Memory that is no longer used goes back
-  to the system once there are 32 MB of it.
+  thread, or three small ones if threads have nothing to do otherwise. Memory that is no longer used
+  goes back to the system once there are 32 MB of it.
 - On Linux on x86-64, the functions that operations use are next to each other in the library, so
   that the system loads 10 MB of it rather than 40 MB.
 
