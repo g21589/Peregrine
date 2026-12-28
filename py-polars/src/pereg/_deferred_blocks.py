@@ -31,6 +31,7 @@ from pereg.datatypes import (
     Int128,
     Null,
     Object,
+    String,
     UInt128,
 )
 from pereg.exceptions import PolarsError
@@ -295,22 +296,33 @@ def corr(df: DataFrame) -> np.ndarray[Any, Any] | None:
 
 
 def to_pandas(df: DataFrame, **kwargs: Any) -> pd.DataFrame | None:
-    """Convert one column after another."""
+    """Convert one column after another, or two of text, which take one thread each."""
     if (deferred := _contents(df)) is None or df.is_empty() or len(df.columns) < 2:
         return None
     deferred.reusable_plan()
     if deferred._contents is not None:
         return None
-    columns: dict[str, Any] = {}
+
+    def convert(names: list[str]) -> pd.DataFrame:
+        part = df.select(names)
+        return part._to_pandas_without_object_columns(
+            part, use_pyarrow_extension_array=False, **kwargs
+        )
+
+    columns: dict[str, Any] = dict.fromkeys(df.columns)
+    # First, as they take the most memory while they are converted.
+    text = [name for name, dtype in df.schema.items() if dtype == String]
+    for i in range(0, len(text), 2):
+        part = convert(text[i : i + 2])
+        columns.update({name: part[name] for name in part.columns})
+        del part
     for name in df.columns:
-        values = df.get_column(name)._deferred
-        if values is not None:
+        if columns[name] is not None:
+            continue
+        if (values := df.get_column(name)._deferred) is not None:
             columns[name] = values.to_numpy(writable=True, for_pandas=True)
-        if columns.get(name) is None:
-            part = df.select(name)
-            columns[name] = part._to_pandas_without_object_columns(
-                part, use_pyarrow_extension_array=False, **kwargs
-            )[name]
+        if columns[name] is None:
+            columns[name] = convert([name])[name]
     # This merges the chunks of the DataFrame itself, in Polars too.
     if not deferred._rechunk:
         df._deferred = deferred.rechunk()._deferred
