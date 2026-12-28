@@ -8749,11 +8749,14 @@ class DataFrame(PolarsObject):
 
         if maintain_order is None:
             maintain_order = _deferred.join_order(self, other, how)
+        left, right = self, other
+        if how == "cross":
+            left, right = _deferred.with_stored_inputs(self, other)
 
         return (
-            self._lazy()
+            left._lazy()
             .join(
-                other=other._lazy(),
+                other=right._lazy(),
                 left_on=left_on,
                 right_on=right_on,
                 on=on,

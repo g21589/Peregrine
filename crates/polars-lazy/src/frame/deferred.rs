@@ -3849,6 +3849,15 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
                 return None;
             };
             let args = &options.args;
+            if args.how.is_cross() {
+                (args.maintain_order != MaintainOrderJoin::None && args.slice.is_none())
+                    .then_some(())?;
+                let left = deferred_height(*input_left, ir, exprs)??;
+                let right = deferred_height(*input_right, ir, exprs)??;
+                // The operation itself has to fail if there are too many rows.
+                let height = left.checked_mul(right)?;
+                return (height < IdxSize::MAX as usize).then_some(Some(height));
+            }
             let mut is_supported = matches!(args.how, J::Inner | J::Left | J::Right);
             #[cfg(feature = "semi_anti_join")]
             {

@@ -1435,6 +1435,27 @@ def join_order(
     return None
 
 
+def with_stored_inputs(
+    left: DataFrame, right: DataFrame
+) -> tuple[DataFrame, DataFrame]:
+    """
+    Return the inputs of a cross join in a form that lets the join wait, if it is large.
+
+    Its result is then computed when it is used, instead of being kept.
+    """
+    if _is_plain(left) and _is_plain(right):
+        size = left._df.estimated_size() * right.height
+        size += right._df.estimated_size() * left.height
+        if size >= min_size():
+            left = _collect_compressed(left.lazy(), 0)
+            right = _collect_compressed(right.lazy(), 0)
+    return left, right
+
+
+def _is_plain(df: DataFrame) -> bool:
+    return df._deferred is None and Object not in df.schema.values()
+
+
 def _is_large(df: DataFrame) -> bool:
     """Return whether the results of operations on this DataFrame are compressed."""
     return df._df.estimated_size() >= min_size()

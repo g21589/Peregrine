@@ -1168,6 +1168,53 @@ def test_order_of_joins_with_a_small_input(
         assert ("SORT BY" in plan.explain(engine="streaming")) == keeps_small
 
 
+@pytest.mark.parametrize("n_deferred", [1, 2])
+def test_cross_join(path: Path, df: pl.DataFrame, n_deferred: int) -> None:
+    def join(left: pl.DataFrame, right: pl.DataFrame) -> pl.DataFrame:
+        return left.head(300).join(right.select("a", "b", x="d")[5:25], how="cross")
+
+    right = df if n_deferred == 1 else pl.read_parquet(path)
+    joined, expected = join(pl.read_parquet(path), right), join(df, df)
+    assert is_deferred(joined)
+    assert joined.height == expected.height
+    assert_frame_equal(joined, expected)
+    for operation in [
+        *SELECTIONS,
+        # Conditions that make this an inner join, or that both sides are needed for.
+        lambda df: df.filter(pl.col("a") == pl.col("a_right")),
+        lambda df: df.filter(pl.col("a") > pl.col("a_right"), pl.col("b") < 3),
+        lambda df: df.filter(pl.col("a") > pl.col("a_right")).tail(7),
+        lambda df: df.group_by("b_right", maintain_order=True).agg(
+            pl.all().first(), n=pl.len(), y=pl.col("a").last()
+        ),
+        lambda df: df.with_columns(pl.col("a", "a_right").cum_sum()),
+        lambda df: df.head(10).join(df.tail(3), how="cross"),
+        lambda df: df.clear().join(df, how="cross"),
+    ]:
+        joined = join(pl.read_parquet(path), right)
+        try:
+            result = operation(expected)
+        except PolarsError as exc:
+            # Some do not fit these columns.
+            with pytest.raises(type(exc)):
+                operation(joined)
+        else:
+            assert_frame_equal(operation(joined), result)
+
+
+def test_large_cross_join_of_small_frames(plmonkeypatch: pytest.MonkeyPatch) -> None:
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "0.5")
+    df = pl.DataFrame({"a": range(500), "b": ["x", None, "yz", "x", ""] * 100})
+    other = df.head(100).select("b", c=pl.col("a").cast(pl.String).cast(pl.Categorical))
+    joined = df.join(other, how="cross", suffix="2")
+    assert is_deferred(joined)
+    assert not is_deferred(df.head(10).join(other, how="cross"))
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "1000")
+    expected = df.join(other, how="cross", suffix="2")
+    assert not is_deferred(expected)
+    assert_frame_equal(joined, expected)
+
+
 def test_results_with_many_columns(tmp_path: Path) -> None:
     # Each step uses other columns of a join, and some can fail.
     names = [f"c{i}" for i in range(30)]
