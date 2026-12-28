@@ -267,6 +267,10 @@ impl Wrap<&DataFrame> {
 
         let dt = unsafe { dt.clone().into_series().agg_first(&groups) };
         let mut dt = dt.datetime().unwrap().physical().clone();
+        if group_by.is_some() {
+            // Only the values of each group are in order.
+            dt.set_sorted_flag(IsSorted::Not);
+        }
 
         let lower =
             lower_bound.map(|lower| Int64Chunked::new_vec(PlSmallStr::from_static(LB_NAME), lower));

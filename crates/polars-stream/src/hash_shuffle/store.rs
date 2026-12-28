@@ -54,7 +54,7 @@ impl StoredPartition {
     }
 
     /// Gathers this partition's rows of every frame of `batch` by index into one frame per input:
-    /// reserved exactly, registered for spilling without waiting. Inputs without rows here are
+    /// reserved exactly, compressed if large, registered for spilling without waiting. Inputs without rows here are
     /// skipped. Each input's columns are those of its first frame in the batch.
     pub fn write_batch(&mut self, batch: &[LoadedFrame]) {
         let p = self.index;
@@ -84,7 +84,7 @@ impl StoredPartition {
                 }
             }
 
-            let frame = SpillFrameWithKeys::new_unregistered(builder.freeze_reset());
+            let frame = SpillFrameWithKeys::new_compressed(builder.freeze_reset());
             self.spill_ctx.register_no_spill_check(&frame);
             self.push(input, frame);
         }

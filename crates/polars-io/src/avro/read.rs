@@ -4,9 +4,12 @@ use polars_arrow::io::avro::{self, read};
 use polars_arrow::record_batch::RecordBatch;
 use polars_core::error::to_compute_err;
 use polars_core::prelude::*;
+use polars_core::runtime::RAYON;
+use polars_core::utils::accumulate_dataframes_vertical_unchecked;
+use rayon::prelude::*;
 
 use crate::prelude::*;
-use crate::shared::{ArrowReader, finish_reader};
+use crate::shared::{ArrowReader, read_frames};
 
 /// Read [Apache Avro] format into a [`DataFrame`]
 ///
@@ -70,12 +73,73 @@ impl<R: Read + Seek> AvroReader<R> {
     }
 }
 
-impl<R> ArrowReader for read::Reader<R>
-where
-    R: Read + Seek,
-{
+/// Decodes several blocks at the same time.
+struct ParallelReader<R: Read> {
+    reader: read::Reader<R>,
+    /// The number of rows needed that are not read yet.
+    rows_left: usize,
+    /// Kept for their memory.
+    blocks: Vec<read::Block>,
+    decoded: std::vec::IntoIter<PolarsResult<RecordBatch>>,
+}
+
+impl<R: Read> ParallelReader<R> {
+    /// Small blocks are read until they have this many bytes together.
+    const MIN_BYTES: usize = 1 << 20;
+
+    fn new(reader: read::Reader<R>, n_rows: Option<usize>) -> Self {
+        Self {
+            reader,
+            // With a limit of no rows, the first block is read all the same.
+            rows_left: n_rows.map_or(usize::MAX, |n| n.max(1)),
+            blocks: Vec::new(),
+            decoded: Vec::new().into_iter(),
+        }
+    }
+
+    fn read_blocks(&mut self) {
+        let (mut num_blocks, mut num_bytes) = (0, 0);
+        let mut error = None;
+        while self.rows_left > 0
+            && (num_blocks < RAYON.current_num_threads() || num_bytes < Self::MIN_BYTES)
+        {
+            if num_blocks == self.blocks.len() {
+                self.blocks.push(read::Block::default());
+            }
+            let block = &mut self.blocks[num_blocks];
+            match self.reader.read_block(block) {
+                Ok(true) => {},
+                Ok(false) => self.rows_left = 0,
+                // The blocks before this one come first.
+                Err(err) => {
+                    self.rows_left = 0;
+                    error = Some(Err(err));
+                },
+            }
+            if self.rows_left == 0 {
+                break;
+            }
+            num_blocks += 1;
+            num_bytes += block.data.len();
+            self.rows_left = self.rows_left.saturating_sub(block.number_of_rows);
+        }
+        let decoder = self.reader.decoder();
+        let blocks = &self.blocks[..num_blocks];
+        let mut decoded = RAYON.install(|| {
+            let decoded = blocks.par_iter().map(|block| decoder.decode(block));
+            decoded.collect::<Vec<_>>()
+        });
+        decoded.extend(error);
+        self.decoded = decoded.into_iter();
+    }
+}
+
+impl<R: Read> ArrowReader for ParallelReader<R> {
     fn next_record_batch(&mut self) -> PolarsResult<Option<RecordBatch>> {
-        self.next().map_or(Ok(None), |v| v.map(Some))
+        if self.decoded.len() == 0 {
+            self.read_blocks();
+        }
+        self.decoded.next().transpose()
     }
 }
 
@@ -98,8 +162,24 @@ where
         self
     }
 
-    fn finish(mut self) -> PolarsResult<DataFrame> {
+    fn finish(self) -> PolarsResult<DataFrame> {
         let rechunk = self.rechunk;
+        let mut dfs = Vec::new();
+        let schema = self.read_batches(|df| dfs.push(df))?;
+        if dfs.is_empty() {
+            return Ok(DataFrame::empty_with_schema(&schema));
+        }
+        let mut df = accumulate_dataframes_vertical_unchecked(dfs);
+        if rechunk {
+            df.rechunk_mut_par();
+        }
+        Ok(df)
+    }
+}
+
+impl<R: Read + Seek> AvroReader<R> {
+    /// Calls `push` with one block of the file after another. Returns the schema of the file.
+    pub fn read_batches(mut self, push: impl FnMut(DataFrame)) -> PolarsResult<Schema> {
         let metadata = read::read_metadata(&mut self.reader)?;
         let schema = read::infer_schema(&metadata.record)?;
 
@@ -119,13 +199,8 @@ where
 
         let avro_reader = avro::read::Reader::new(&mut self.reader, metadata, schema, projection);
 
-        finish_reader(
-            avro_reader,
-            rechunk,
-            self.n_rows,
-            None,
-            &projected_schema,
-            None,
-        )
+        let avro_reader = ParallelReader::new(avro_reader, self.n_rows);
+        read_frames(avro_reader, self.n_rows, None, None, push)?;
+        Ok(Schema::from_arrow_schema(&projected_schema))
     }
 }

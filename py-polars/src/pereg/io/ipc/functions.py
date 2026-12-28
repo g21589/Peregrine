@@ -6,13 +6,13 @@ from typing import IO, TYPE_CHECKING, Any, Literal
 
 import pereg._reexport as pl
 import pereg.functions as F
-from pereg import _deferred
+from pereg import _deferred, _deferred_blocks
 from pereg._dependencies import import_optional
 from pereg._utils.expired import RemovedParameter, RenamedParameter, removed_parameters
 from pereg._utils.various import (
     normalize_filepath,
 )
-from pereg._utils.wrap import wrap_df, wrap_ldf
+from pereg._utils.wrap import wrap_ldf
 from pereg.io._utils import (
     get_sources,
     parse_columns_arg,
@@ -25,7 +25,7 @@ from pereg.io.cloud.credential_provider._builder import (
 from pereg.io.scan_options._options import ScanOptions
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
-    from pereg._plr import PyDataFrame, PyLazyFrame
+    from pereg._plr import PyLazyFrame
     from pereg._plr import read_ipc_schema as _read_ipc_schema
 
 if TYPE_CHECKING:
@@ -326,15 +326,13 @@ def _read_ipc_stream_impl(
         columns = [columns]
 
     projection, columns = parse_columns_arg(columns)
-    pydf = PyDataFrame.read_ipc_stream(
+    return _deferred_blocks.read_ipc_stream(
         source,
         columns,
         projection,
         n_rows,
         parse_row_index_args(row_index_name, row_index_offset),
-        rechunk=False,
     )
-    return wrap_df(pydf)
 
 
 def read_ipc_schema(source: str | Path | IO[bytes] | bytes) -> dict[str, DataType]:

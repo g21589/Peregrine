@@ -20,6 +20,9 @@ use crate::utils::accumulate_dataframes_vertical_unchecked;
 
 const FLAGS_KEY: PlSmallStr = PlSmallStr::from_static("_PL_FLAGS");
 
+/// The rows of a record batch, see [`chunk_df_for_writing`].
+pub const SERIALIZED_BATCH_ROWS: usize = 512 * 512;
+
 impl DataFrame {
     pub fn serialize_into_json(&self, writer: &mut dyn std::io::Write) -> PolarsResult<()> {
         serde_json::to_writer(writer, self).map_err(to_compute_err)
@@ -30,8 +33,20 @@ impl DataFrame {
     }
 
     pub fn serialize_into_writer(&mut self, writer: &mut dyn std::io::Write) -> PolarsResult<()> {
-        let schema = self.schema();
+        let schema = self.schema().clone();
+        let flags: Vec<_> = self.columns().iter().map(|c| c.get_flags()).collect();
+        let df = chunk_df_for_writing(self, SERIALIZED_BATCH_ROWS)?.into_owned();
+        Self::serialize_blocks(&schema, &flags, std::iter::once(Ok(df)), writer)
+    }
 
+    /// Like [`serialize_into_writer`](Self::serialize_into_writer), for a DataFrame that arrives in
+    /// blocks of rows. Each of their chunks becomes a record batch.
+    pub fn serialize_blocks(
+        schema: &Schema,
+        flags: &[StatisticsFlags],
+        blocks: impl Iterator<Item = PolarsResult<DataFrame>>,
+        writer: &mut dyn std::io::Write,
+    ) -> PolarsResult<()> {
         if schema.iter_values().any(|x| x.is_object()) {
             return Err(polars_err!(
                 ComputeError:
@@ -45,33 +60,27 @@ impl DataFrame {
         );
 
         ipc_writer.set_custom_schema_metadata(Arc::new(Metadata::from_iter(
-            self.columns().iter().map(|c| {
+            schema.iter_names().zip(flags).map(|(name, flags)| {
                 (
-                    format_pl_smallstr!("{}{}", FLAGS_KEY, c.name()),
-                    PlSmallStr::from(c.get_flags().bits().to_string()),
+                    format_pl_smallstr!("{}{}", FLAGS_KEY, name),
+                    PlSmallStr::from(flags.bits().to_string()),
                 )
             }),
         )));
 
         ipc_writer.set_custom_schema_metadata(Arc::new(Metadata::from([(
             FLAGS_KEY,
-            serde_json::to_string(
-                &self
-                    .columns()
-                    .iter()
-                    .map(|s| s.get_flags().bits())
-                    .collect::<Vec<u32>>(),
-            )
-            .map_err(to_compute_err)?
-            .into(),
+            serde_json::to_string(&flags.iter().map(|f| f.bits()).collect::<Vec<u32>>())
+                .map_err(to_compute_err)?
+                .into(),
         )])));
 
         ipc_writer.start(&schema.to_arrow(CompatLevel::newest()), None)?;
 
-        for batch in
-            chunk_df_for_writing(self, 512 * 512)?.try_iter_chunks(CompatLevel::newest(), true)
-        {
-            ipc_writer.write(&batch?, None)?;
+        for df in blocks {
+            for batch in df?.try_iter_chunks(CompatLevel::newest(), true) {
+                ipc_writer.write(&batch?, None)?;
+            }
         }
 
         ipc_writer.finish()?;
@@ -80,29 +89,49 @@ impl DataFrame {
     }
 
     pub fn deserialize_from_reader<T: Read + Seek>(reader: &mut T) -> PolarsResult<Self> {
+        let mut dfs = Vec::new();
+        let (schema, flags) = Self::deserialize_batches(reader, |_| {}, |df| dfs.push(df))?;
+        if dfs.is_empty() {
+            return Ok(DataFrame::empty_with_schema(&schema));
+        }
+
+        let mut df = accumulate_dataframes_vertical_unchecked(dfs);
+        if let Some(flags) = flags {
+            for (c, flags) in unsafe { df.columns_mut_retain_schema() }
+                .iter_mut()
+                .zip(flags)
+            {
+                if let Some(flags) = flags {
+                    c.set_flags(flags);
+                }
+            }
+        }
+        Ok(df)
+    }
+
+    /// Calls `start` with the schema, and then `push` with one record batch after another. Returns
+    /// the schema and the flags of the columns.
+    #[allow(clippy::type_complexity)]
+    pub fn deserialize_batches<T: Read + Seek>(
+        reader: &mut T,
+        start: impl FnOnce(&Schema),
+        mut push: impl FnMut(DataFrame),
+    ) -> PolarsResult<(Schema, Option<Vec<Option<StatisticsFlags>>>)> {
         let mut md = read_stream_metadata(reader)?;
         let pl_schema = Schema::from_arrow_schema(&md.schema);
 
         let custom_metadata = md.custom_schema_metadata.take();
 
-        let reader = StreamReader::new(reader, md, None);
-        let dfs = reader
-            .into_iter()
-            .map_while(|batch| match batch {
-                Ok(StreamState::Some(batch)) => Some(Ok(DataFrame::from(batch))),
-                Ok(StreamState::Waiting) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect::<PolarsResult<Vec<DataFrame>>>()?;
-
-        if dfs.is_empty() {
-            return Ok(DataFrame::empty_with_schema(&pl_schema));
+        start(&pl_schema);
+        for batch in StreamReader::new(reader, md, None) {
+            match batch? {
+                StreamState::Some(batch) => push(DataFrame::from(batch)),
+                StreamState::Waiting => break,
+            }
         }
 
-        let mut df = accumulate_dataframes_vertical_unchecked(dfs);
-
-        // Set custom metadata (fallible)
-        (|| {
+        // Custom metadata (fallible)
+        let flags = (|| {
             let custom_metadata = custom_metadata?;
             let flags = custom_metadata.get(&FLAGS_KEY)?;
 
@@ -117,42 +146,33 @@ impl DataFrame {
             }
 
             let flags = flags.ok()?;
+            let width = pl_schema.len();
 
-            if flags.len() != df.width() {
+            if flags.len() != width {
                 if verbose {
                     eprintln!(
-                        "DataFrame::read_ipc: Metadata flags width mismatch: {} != {}",
+                        "DataFrame::read_ipc: Metadata flags width mismatch: {} != {width}",
                         flags.len(),
-                        df.width()
                     );
                 }
 
                 return None;
             }
 
-            let mut n_set = 0;
-
-            for (c, v) in unsafe { df.columns_mut_retain_schema() }
-                .iter_mut()
-                .zip(flags)
-            {
-                if let Some(flags) = StatisticsFlags::from_bits(v) {
-                    n_set += c.set_flags(flags) as usize;
-                }
-            }
-
+            let flags: Vec<_> = (flags.into_iter())
+                .map(StatisticsFlags::from_bits)
+                .collect();
             if verbose {
                 eprintln!(
-                    "DataFrame::read_ipc: Loaded metadata for {} / {} columns",
-                    n_set,
-                    df.width()
+                    "DataFrame::read_ipc: Loaded metadata for {} / {width} columns",
+                    flags.iter().flatten().count(),
                 );
             }
 
-            Some(())
+            Some(flags)
         })();
 
-        Ok(df)
+        Ok((pl_schema, flags))
     }
 }
 

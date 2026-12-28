@@ -38,9 +38,13 @@ pub(super) use self::group_by::GroupByExec;
 use self::group_by::evaluate_aggs;
 pub use self::group_by::group_by_helper;
 #[cfg(feature = "dynamic_group_by")]
-pub(super) use self::group_by_dynamic::*;
+pub(super) use self::group_by_dynamic::GroupByDynamicExec;
+#[cfg(feature = "dynamic_group_by")]
+pub use self::group_by_dynamic::group_by_dynamic_helper;
 #[cfg(feature = "dynamic_group_by")]
 pub(super) use self::group_by_rolling::GroupByRollingExec;
+#[cfg(feature = "dynamic_group_by")]
+pub use self::group_by_rolling::group_by_rolling_helper;
 pub(super) use self::group_by_streaming::*;
 pub(super) use self::hconcat::*;
 pub(super) use self::join::*;

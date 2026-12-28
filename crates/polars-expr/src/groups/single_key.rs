@@ -9,7 +9,7 @@ use polars_utils::total_ord::{BuildHasherTotalExt, TotalEq, TotalHash};
 use polars_utils::vec::PushUnchecked;
 
 use super::*;
-use crate::hash_keys::{BLOCK_SIZE, HashKeys, MIN_PREFETCH_BUCKETS};
+use crate::hash_keys::{BLOCK_SIZE, HashKeys, MIN_PREFETCH_BUCKETS, UnalignedKey};
 
 /// Where a grouper keeps its keys and their groups.
 pub trait KeyStore<K>: Send + Sync + 'static {
@@ -57,8 +57,8 @@ impl_group_key!(InlineKeys: u8, u16, u32, u64, i8, i16, i32, i64, pf16, f32, f64
 impl_group_key!(DenseKeys: u128, i128);
 
 /// Each key with its group in the hash table.
-pub struct InlineKeys<K> {
-    table: HashTable<(K, IdxSize)>,
+pub struct InlineKeys<K: Copy> {
+    table: HashTable<(UnalignedKey<K>, IdxSize)>,
     num_groups: IdxSize,
 }
 
@@ -83,7 +83,7 @@ impl<K: GroupKey> KeyStore<K> for InlineKeys<K> {
     #[inline(always)]
     fn reserve(&mut self, additional: usize, random_state: &PlRandomState) {
         self.table
-            .reserve(additional, |(k, _)| random_state.tot_hash_one(*k));
+            .reserve(additional, |(k, _)| random_state.tot_hash_one(k.0));
     }
 
     #[inline(always)]
@@ -99,18 +99,21 @@ impl<K: GroupKey> KeyStore<K> for InlineKeys<K> {
     #[inline(always)]
     fn get(&self, hash: u64, key: &K) -> Option<IdxSize> {
         self.table
-            .find(hash, |(k, _)| k.tot_eq(key))
+            .find(hash, |(k, _)| { k.0 }.tot_eq(key))
             .map(|(_, group)| *group)
     }
 
     #[inline(always)]
     fn get_or_insert(&mut self, hash: u64, key: K, random_state: &PlRandomState) -> IdxSize {
-        let hasher = |(k, _): &(K, IdxSize)| random_state.tot_hash_one(*k);
-        match self.table.entry(hash, |(k, _)| k.tot_eq(&key), hasher) {
+        let hasher = |(k, _): &(UnalignedKey<K>, IdxSize)| random_state.tot_hash_one(k.0);
+        match self
+            .table
+            .entry(hash, |(k, _)| { k.0 }.tot_eq(&key), hasher)
+        {
             Entry::Occupied(o) => o.get().1,
             Entry::Vacant(v) => {
                 let group = self.num_groups;
-                v.insert((key, group));
+                v.insert((UnalignedKey(key), group));
                 self.num_groups += 1;
                 group
             },
@@ -125,7 +128,7 @@ impl<K: GroupKey> KeyStore<K> for InlineKeys<K> {
     fn keys_in_group_order(&self) -> Vec<K> {
         let mut keys = vec![K::default(); self.num_groups as usize];
         for (key, group) in self.table.iter() {
-            unsafe { *keys.get_unchecked_mut(*group as usize) = *key };
+            unsafe { *keys.get_unchecked_mut(*group as usize) = key.0 };
         }
         keys
     }

@@ -7,6 +7,7 @@ use polars_buffer::Buffer;
 use polars_core::prelude::PlHashMap;
 use polars_core::runtime::ASYNC;
 use polars_core::series::IsSorted;
+use polars_core::utils::polars_arrow::array::View;
 use polars_core::utils::polars_arrow::bitmap::Bitmap;
 use polars_error::{PolarsResult, polars_ensure};
 use polars_io::cloud::concurrency::in_issue_order;
@@ -14,6 +15,7 @@ use polars_io::predicates::ScanIOPredicate;
 use polars_io::prelude::{FileMetadata, create_sorting_map};
 use polars_io::utils::byte_source::{ByteSource, DynByteSource};
 use polars_parquet::parquet::error::ParquetResult;
+use polars_parquet::parquet::schema::types::PhysicalType;
 use polars_parquet::read::RowGroupMetadata;
 
 use crate::nodes::io_sources::parquet::projection::ArrowFieldProjection;
@@ -417,6 +419,30 @@ async fn fetch_ranges(
         bytes_map.len(), n_ranges
     );
     Ok(bytes_map)
+}
+
+/// About how much memory the projected columns of a row group take when they are decoded.
+pub(super) fn decoded_size(
+    row_group_metadata: &RowGroupMetadata,
+    projection: &[ArrowFieldProjection],
+) -> u64 {
+    let columns = projection
+        .iter()
+        .filter_map(|p| row_group_metadata.columns_under_root_iter(&p.arrow_field().name));
+    let sizes = columns.flatten().map(|column| {
+        let num_values = column.num_values().unwrap_or(0).max(0) as u64;
+        match column.physical_type() {
+            PhysicalType::Boolean => num_values.div_ceil(8),
+            PhysicalType::Int32 | PhysicalType::Float => 4 * num_values,
+            PhysicalType::Int64 | PhysicalType::Double | PhysicalType::Int96 => 8 * num_values,
+            PhysicalType::FixedLenByteArray(size) => size as u64 * num_values,
+            PhysicalType::ByteArray => {
+                let bytes = column.uncompressed_size().unwrap_or(0).max(0) as u64;
+                size_of::<View>() as u64 * num_values + bytes
+            },
+        }
+    });
+    sizes.sum()
 }
 
 fn get_row_group_byte_ranges_for_projection<'a>(

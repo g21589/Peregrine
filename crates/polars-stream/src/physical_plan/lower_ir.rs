@@ -10,7 +10,7 @@ use polars_core::scalar::Scalar;
 use polars_core::schema::Schema;
 use polars_core::series::Series;
 use polars_core::{SchemaExtPl, config};
-use polars_defs::join::{JoinType, MaintainOrderJoin};
+use polars_defs::join::{JoinArgs, JoinType, MaintainOrderJoin};
 use polars_error::{PolarsResult, polars_bail, polars_ensure};
 use polars_expr::dispatch::function_expr_to_udf;
 use polars_expr::hash_keys::KeyRange;
@@ -28,7 +28,7 @@ use polars_plan::plans::{
     window_exprs_match_keys, write_ir_non_recursive,
 };
 use polars_plan::prelude::*;
-use polars_utils::aliases::PlIndexMap;
+use polars_utils::aliases::{PlIndexMap, PlIndexSet};
 use polars_utils::arena::{Arena, Node};
 use polars_utils::itertools::Itertools;
 use polars_utils::pl_str::PlSmallStr;
@@ -52,8 +52,10 @@ use crate::nodes::io_sources::multi_scan;
 use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::ForbidExtraColumns;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
+use crate::nodes::partitioned_distinct::KeptRow;
 use crate::nodes::recursive::{RecursiveInputs, RecursiveStep};
 use crate::physical_plan::ZipBehavior;
+use crate::physical_plan::lower_distinct::{build_distinct_mask_stream, can_partition};
 use crate::physical_plan::lower_expr::{
     ExprCache, LowerExprContext, build_hstack_stream_with_ctx, build_select_stream,
     input_height_expr, is_elementwise_rec_cached, lower_exprs,
@@ -353,15 +355,8 @@ fn lower_ir_inner(
             schema,
             maintain_order,
             ordered_eval,
-        } if (!is_scalar_window(exprs, order_by.is_some(), expr_arena)
-            || is_reducible_windows(
-                exprs,
-                &IR::schema_with_cache(*input, ir_arena, schema_cache),
-                expr_arena,
-            ))
             // Objects cannot be hashed or gathered by the window node.
-            && !schema.iter_values().any(|dtype| dtype.contains_objects()) =>
-        {
+        } if !schema.iter_values().any(|dtype| dtype.contains_objects()) => {
             // The node partitions and sorts on the keys of the IR, not on those of the exprs.
             debug_assert!(window_exprs_match_keys(
                 exprs,
@@ -1061,6 +1056,7 @@ fn lower_ir_inner(
                             prefetch_semaphore: std::sync::OnceLock::new(),
                             shared_prefetch_wait_group_slot: Default::default(),
                             io_metrics: std::sync::OnceLock::new(),
+                            file_read_context: std::sync::OnceLock::new(),
                             task_metrics: std::sync::OnceLock::new(),
                         },
                     ) as _,
@@ -1788,13 +1784,62 @@ fn lower_ir_inner(
                     stream = build_slice_stream(stream, slice, phys_sm);
                 }
                 return Ok(stream);
-            } else {
-                PhysNodeKind::InMemoryJoin {
-                    input_left: phys_left,
-                    input_right: phys_right,
-                    args,
-                    options,
+            }
+
+            #[cfg(feature = "asof_join")]
+            if args.how.is_asof()
+                && let (Some(left_by), Some(right_by)) =
+                    (&asof_options().left_by, &asof_options().right_by)
+                && options.is_pure_equi()
+                && !args.validation.needs_checks()
+                && let ([left_on], [right_on]) = (left_on.as_slice(), right_on.as_slice())
+                && let (AExpr::Column(left_on), AExpr::Column(right_on)) = (
+                    expr_arena.get(left_on.node()),
+                    expr_arena.get(right_on.node()),
+                )
+            {
+                let left_schema = phys_left.output_schema(phys_sm);
+                let right_schema = phys_right.output_schema(phys_sm);
+                // The in-memory engine raises the error for keys of other types.
+                let pairs = left_by.iter().zip(right_by).chain([(left_on, right_on)]);
+                let mut dtypes = pairs.map(|(l, r)| (left_schema.get(l), right_schema.get(r)));
+                let have_same_types =
+                    left_by.len() == right_by.len() && dtypes.all(|(l, r)| l.is_some() && l == r);
+                let has_objects = (left_schema.iter_values().chain(right_schema.iter_values()))
+                    .any(|dtype| dtype.contains_objects());
+                let (left_names, right_names) = (output_schema.iter_names_cloned())
+                    .partition::<PlIndexSet<_>, _>(|name| left_schema.contains(name));
+                if have_same_types
+                    && !has_objects
+                    && !left_by.is_empty()
+                    && left_names.iter().eq(left_schema.iter_names())
+                    && !right_names.is_empty()
+                {
+                    let kind = PhysNodeKind::PartitionedAsOfJoin {
+                        input_left: phys_left,
+                        input_right: phys_right,
+                        left_on: left_on.clone(),
+                        right_on: right_on.clone(),
+                        right_names,
+                        args: JoinArgs {
+                            slice: None,
+                            ..args.clone()
+                        },
+                    };
+                    let node = phys_sm.insert(PhysNode::new(output_schema, kind));
+                    let mut stream = PhysStream::first(node);
+                    if let Some(slice) = args.slice {
+                        stream = build_slice_stream(stream, slice, phys_sm);
+                    }
+                    return Ok(stream);
                 }
+            }
+
+            PhysNodeKind::InMemoryJoin {
+                input_left: phys_left,
+                input_right: phys_right,
+                args,
+                options,
             }
         },
 
@@ -1905,6 +1950,43 @@ fn lower_ir_inner(
                 let predicate = ExprIR::from_column_name(distinct_name.clone(), expr_arena);
                 let mut stream = PhysStream::first(is_first_distinct_node);
                 stream =
+                    build_filter_stream(stream, predicate, expr_arena, phys_sm, expr_cache, ctx)?;
+                stream = build_select_stream(
+                    stream,
+                    &orig_col_exprs,
+                    expr_arena,
+                    phys_sm,
+                    expr_cache,
+                    ctx,
+                )?;
+                if let Some(slice) = options.slice {
+                    stream = build_slice_stream(stream, slice, phys_sm);
+                }
+                return Ok(stream);
+            }
+
+            // Options that keep the whole rows, but compressed.
+            let kept_row = match options.keep_strategy {
+                UniqueKeepStrategy::First | UniqueKeepStrategy::Any => KeptRow::First,
+                UniqueKeepStrategy::Last => KeptRow::Last,
+                UniqueKeepStrategy::None => KeptRow::Single,
+            };
+            if options.maintain_order
+                && kept_row != KeptRow::First
+                && can_partition(phys_input, phys_sm)
+            {
+                let distinct_name = unique_column_name();
+                let stream = build_distinct_mask_stream(
+                    phys_input,
+                    key_names,
+                    &all_col_names,
+                    distinct_name.clone(),
+                    kept_row,
+                    false,
+                    phys_sm,
+                );
+                let predicate = ExprIR::from_column_name(distinct_name, expr_arena);
+                let mut stream =
                     build_filter_stream(stream, predicate, expr_arena, phys_sm, expr_cache, ctx)?;
                 stream = build_select_stream(
                     stream,
@@ -2199,16 +2281,6 @@ fn lower_ir_inner(
 
     let node_key = phys_sm.insert(PhysNode::new(output_schema, node_kind));
     Ok(PhysStream::first(node_key))
-}
-
-/// Whether all windows compute one value per partition without ordering, these are lowered to a
-/// group-by and a join.
-fn is_scalar_window(exprs: &[ExprIR], has_order_by: bool, expr_arena: &Arena<AExpr>) -> bool {
-    !has_order_by
-        && exprs.iter().all(|e| match expr_arena.get(e.node()) {
-            AExpr::Over { function, .. } => is_scalar_ae(*function, expr_arena),
-            _ => false,
-        })
 }
 
 /// Append a sorted key column to the DataFrame.

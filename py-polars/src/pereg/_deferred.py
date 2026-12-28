@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Sequence
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -30,6 +31,8 @@ import pereg._plr as plr
 import pereg._reexport as pl
 from pereg import functions as F
 from pereg import selectors as cs
+from pereg._dependencies import _check_for_numpy
+from pereg._dependencies import numpy as np
 from pereg._utils.environment import get_option
 from pereg._utils.parse.expr import (
     parse_into_list_of_expressions_require_selectors,
@@ -42,6 +45,7 @@ from pereg.datatypes import (
     Categorical,
     Date,
     Enum,
+    Int64,
     Null,
     Object,
     String,
@@ -54,11 +58,12 @@ from pereg.meta import get_index_type
 from pereg.selectors import expand_selector
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterator
 
     from pereg import DataFrame, DataType, Expr, LazyFrame, Schema, Series
     from pereg._plr import PyDataFrame, PyLazyFrame
     from pereg._typing import (
+        EngineType,
         IntoExpr,
         JoinStrategy,
         MaintainOrderJoin,
@@ -388,13 +393,18 @@ class Deferred:
         return first_part.vstack(last_part).rechunk()
 
     def estimated_size(self) -> int:
-        """Return the size of the contents in memory, reading one column at a time."""
+        """Return the size of the contents in memory, reading a few rows at a time."""
         with self._lock:
             if self._estimated_size is None:
+                plan = self.reusable_plan()
                 if self._contents is not None:
                     return self._contents.estimated_size()
-                self._estimated_size = sum(
-                    self._read_column(name).estimated_size() for name in self.schema
+                self._estimated_size = (
+                    sum(
+                        self._read_column(name).estimated_size() for name in self.schema
+                    )
+                    if self._rechunk or self.height == 0
+                    else plan._ldf.estimated_size()
                 )
             return self._estimated_size
 
@@ -563,9 +573,7 @@ def _collect_in_memory(plan: LazyFrame) -> DataFrame:
     from pereg.lazyframe.engine_config import _eager_engine
     from pereg.lazyframe.opt_flags import DEFAULT_QUERY_OPT_FLAGS
 
-    return _eager_engine().collect(
-        plan, optimizations=DEFAULT_QUERY_OPT_FLAGS, background=False
-    )
+    return _eager_engine()._collect_in_memory(plan, DEFAULT_QUERY_OPT_FLAGS)
 
 
 def run(plan: LazyFrame) -> DataFrame:
@@ -576,9 +584,7 @@ def run(plan: LazyFrame) -> DataFrame:
     engine = _eager_engine()
     # The flags tell the engine that this plan is an eager operation.
     try:
-        return engine.collect(
-            plan, optimizations=QueryOptFlags._eager(), background=False
-        )
+        return engine._collect_in_memory(plan, QueryOptFlags._eager())
     except PolarsError:
         return _run_for_error(plan)
 
@@ -587,13 +593,20 @@ def _run_for_error(plan: LazyFrame) -> DataFrame:
     """
     Raise the error of the engine for DataFrames in memory.
 
-    This runs one operation at a time. The words can differ otherwise.
+    This runs one operation at a time, on all rows. The words can differ otherwise.
     """
     from pereg.lazyframe.engine_config import _eager_engine
     from pereg.lazyframe.opt_flags import QueryOptFlags
 
+    engine = _eager_engine()
     flags = QueryOptFlags.none(projection_pushdown=True)
-    return _eager_engine().collect(plan, optimizations=flags, background=False)
+    try:
+        ldf = plan._ldf.with_input_in_memory()
+    except PolarsError:
+        ldf = None
+    if ldf is not None:
+        engine._collect_in_memory(wrap_ldf(ldf), flags)
+    return engine._collect_in_memory(plan, flags)
 
 
 def match_chunks(result: DataFrame, plan: LazyFrame) -> Series:
@@ -611,6 +624,25 @@ def run_and_keep(plan: LazyFrame) -> DataFrame:
         return _collect_compressed(plan, min_size())
     except PolarsError:
         return _run_for_error(plan)
+
+
+def collect_query(
+    ldf: PyLazyFrame, engine: EngineType, *, call_functions: bool = True
+) -> DataFrame:
+    """
+    Return the result of a query of the user, which is kept compressed if large.
+
+    A function on a whole DataFrame at the end of the query gets one that is deferred,
+    unless `call_functions` is not set.
+    """
+    from pereg import _deferred_functions
+
+    if (
+        call_functions
+        and (df := _deferred_functions.call_on_frame(ldf, engine)) is not None
+    ):
+        return df
+    return _collected(ldf.collect_query(engine, int(min(min_size(), sys.maxsize))))
 
 
 def _collect_compressed(plan: LazyFrame, min_bytes: float) -> DataFrame:
@@ -668,9 +700,14 @@ def collect(plan: LazyFrame) -> DataFrame | None:
         return None
     height, can_defer, computed_columns = deferral
     if not can_defer:
+        from pereg import _deferred_functions
+
         try:
+            if (df := _deferred_functions.call(plan)) is not None:
+                return df
             simpler = (
-                plan._ldf.with_computed_scalars()
+                plan._ldf.with_streamable_functions()
+                or plan._ldf.with_computed_scalars()
                 or plan._ldf.with_distinct_rows()
                 or plan._ldf.with_computed_predicate()
             )
@@ -756,6 +793,35 @@ def concat(dfs: Sequence[DataFrame], *, rechunk: bool = False) -> DataFrame | No
             inputs=inputs,
             rechunk=rechunk,
         )
+    )
+
+
+def concat_diagonal(
+    dfs: Sequence[DataFrame], *, rechunk: bool = False
+) -> DataFrame | None:
+    """
+    Return the rows of the DataFrames one after another, with the columns of all.
+
+    Returns `None` if the caller has to do this, see `concat`.
+    """
+    if not _in_use or all(df._deferred is None for df in dfs):
+        return None
+    schema: dict[str, DataType] = {}
+    for df in dfs:
+        for name, dtype in df.schema.items():
+            if schema.setdefault(name, dtype) != dtype:
+                return None
+    return concat(
+        [
+            df.select(
+                _column(name) if name in df.schema else F.lit(None, dtype).alias(name)
+                for name, dtype in schema.items()
+            )
+            if df.columns
+            else pl.DataFrame(schema=schema)
+            for df in dfs
+        ],
+        rechunk=rechunk,
     )
 
 
@@ -901,6 +967,44 @@ def gather(df: DataFrame, indices: Series) -> DataFrame | None:
     except PolarsError:
         # The caller raises the usual error.
         return None
+
+
+def gather_any(
+    df: DataFrame,
+    indices: int | Sequence[int] | IntoExpr | Series | np.ndarray[Any, Any],
+) -> DataFrame | None:
+    """
+    Return the rows for `DataFrame.gather`.
+
+    Returns `None` if the caller has to do this, see `gather`.
+    """
+    if df._deferred is None or df._deferred._contents is not None:
+        return None
+    from pereg._utils.getitem import (
+        _convert_np_ndarray_to_indices,
+        _convert_series_to_indices,
+    )
+
+    try:
+        if isinstance(indices, (str, pl.Expr)):
+            indices = df._lazy().select(indices)._collect_eager().to_series()
+        if isinstance(indices, pl.Series):
+            if indices.null_count() > 0 or any(indices.flags.values()):
+                # The flags also say if columns of the result are sorted.
+                return None
+            rows = _convert_series_to_indices(indices, df.height)
+        elif isinstance(indices, Sequence):
+            rows = _convert_series_to_indices(
+                pl.Series("", indices, dtype=Int64), df.height
+            )
+        elif _check_for_numpy(indices) and isinstance(indices, np.ndarray):
+            rows = _convert_np_ndarray_to_indices(indices, df.height)
+        else:
+            return None
+    except Exception:
+        # The caller raises the usual error.
+        return None
+    return gather(df, rows)
 
 
 def sample(
@@ -1311,9 +1415,12 @@ def join_order(
     rows in any order. The engine for other DataFrames has a fixed order. This is not
     documented, but programs can rely on it.
     """
+    if how == "cross":
+        # The result can be large even if the DataFrames are not.
+        return "left_right"
     if all(df._deferred is None and not _is_large(df) for df in (left, right)):
         return None
-    if how in ("left", "cross"):
+    if how == "left":
         return "left_right"
     if how == "right":
         return "right_left"
@@ -1326,6 +1433,27 @@ def join_order(
             is_shorter = not _has_rows(left, right.height)
         return "right_left" if is_shorter else "left_right"
     return None
+
+
+def with_stored_inputs(
+    left: DataFrame, right: DataFrame
+) -> tuple[DataFrame, DataFrame]:
+    """
+    Return the inputs of a cross join in a form that lets the join wait, if it is large.
+
+    Its result is then computed when it is used, instead of being kept.
+    """
+    if _is_plain(left) and _is_plain(right):
+        size = left._df.estimated_size() * right.height
+        size += right._df.estimated_size() * left.height
+        if size >= min_size():
+            left = _collect_compressed(left.lazy(), 0)
+            right = _collect_compressed(right.lazy(), 0)
+    return left, right
+
+
+def _is_plain(df: DataFrame) -> bool:
+    return df._deferred is None and Object not in df.schema.values()
 
 
 def _is_large(df: DataFrame) -> bool:

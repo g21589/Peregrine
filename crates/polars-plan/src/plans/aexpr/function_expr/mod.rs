@@ -232,6 +232,8 @@ pub enum IRFunctionExpr {
     #[cfg(feature = "top_k")]
     TopKBy {
         descending: Vec<bool>,
+        /// Whether to pick the same ones of equal rows as the in-memory engine.
+        in_memory_ties: bool,
     },
     #[cfg(feature = "cum_agg")]
     CumCount {
@@ -808,7 +810,13 @@ impl Hash for IRFunctionExpr {
             Reinterpret(dtype) => dtype.hash(state),
             ExtendConstant => {},
             #[cfg(feature = "top_k")]
-            TopKBy { descending } => descending.hash(state),
+            TopKBy {
+                descending,
+                in_memory_ties,
+            } => {
+                descending.hash(state);
+                in_memory_ties.hash(state);
+            },
 
             RowEncode {
                 dtypes,

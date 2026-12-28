@@ -249,9 +249,10 @@ impl GroupByNode {
         let partitioner = HashPartitioner::new(num_partitions, 0);
         let pre_aggs = SplitPreAggs::new(pre_aggs, &partitioner, state)?;
         let num_frames = frames.len();
-        let batches = make_batches(frames, self.tuning.batch_bytes());
-        let reserve_groups = (stats.estimated_groups * 5 / 4 / num_partitions as u64) as usize;
         let build_at_once = num_partitions <= self.num_pipelines;
+        let num_stored = (!build_at_once).then_some(num_partitions);
+        let batches = make_batches(frames, self.tuning.batch_bytes(num_stored));
+        let reserve_groups = (stats.estimated_groups * 5 / 4 / num_partitions as u64) as usize;
         if polars_config::config().verbose() {
             let how = if build_at_once {
                 "built at once"

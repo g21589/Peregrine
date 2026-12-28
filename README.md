@@ -106,6 +106,10 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 - A column on its own, `df["price"]`, is not read either until its values are needed. So
   `df.filter(df["price"] > 50)` and `(df["price"] * df["qty"]).sum()` hold only a few rows at a
   time. Functions that need the values as they are, such as `to_numpy()`, read this column.
+- `map_batches`, `map_elements`, `fold` and `reduce` give your function columns that have not been
+  read either, or a part of the rows at a time if it gets single values.
+- All files are written in parts, and `read_json`, `read_avro`, `read_ipc_stream` and
+  `read_database` compress what they have read while the rest arrives.
 - Going through the rows, with `iter_rows`, `iter_slices` or slices in a loop, decompresses some
   of them at a time. If a program takes rows from all over the place many times, the contents are
   read into memory.
@@ -130,8 +134,10 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
 - Values that need a whole column, such as a median or the number of unique values, are computed
   one column at a time. `describe()` does this too.
 - Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
-  that are needed next. Joins compress what they hold once a query uses more than 500 MB, and
-  group-bys and window functions already from 300 MB on.
+  that are needed next. If the key is the only column, or if ranks or quantiles are computed, its
+  values are divided into ranges, which are sorted one after the other. Joins compress what they
+  hold once a query uses more than 500 MB, and group-bys and window functions already from 300 MB
+  on.
 - Aggregations that need all values of a group, such as a median, split the rows into parts by
   key, hold the parts compressed, and aggregate a few of them at a time. All other aggregations do
   so too if there are so many groups, or for `n_unique` so many different values in them, that their
@@ -146,8 +152,14 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   Others, such as `cum_sum().over()`, drop the columns they read once these are divided by group.
   Joins read the smaller table first, also if the result has the order of its rows. Tables with
   many columns are processed in smaller pieces.
-- Anything that needs all contents at once, such as `to_pandas()`, reads them all and takes
-  as much memory as Polars.
+- `to_pandas()` and `to_arrow()` convert one column after the other, or some rows at a time, so
+  that they hold little more than their result. `to_dicts()`, `rows()` and `to_list()` make Python
+  objects, which take most of the memory in Polars too.
+- The parts of a file or DataFrame that have been read but not processed yet are limited to two per
+  thread, or three small ones if threads have nothing to do otherwise. Memory that is no longer used
+  goes back to the system once there are 32 MB of it.
+- On Linux on x86-64, the functions that operations use are next to each other in the library, so
+  that the system loads 10 MB of it rather than 40 MB.
 
 Results do not depend on this. An operation that can fail runs right away, so errors are
 raised where Polars raises them. The DataFrame keeps its contents when the file is deleted,
@@ -1410,8 +1422,8 @@ sums of floats and what is computed from them (see
   memory. This affects rows with equal keys if `top_k` and `bottom_k` go by text or by a sorted
   column, and joins on two columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on
   it. A descending sort can order equal keys differently after `pl.concat` of several filtered
-  DataFrames that each have one row or none left. `df.select(pl.col("a").top_k(100))` returns the
-  values in order, while Polars does that only for a few of them.
+  DataFrames that each have one row or none left. `df.select(pl.col("a").top_k(100))` and
+  `df["a"].top_k(100)` return the values in order, while Polars does that only for a few of them.
 - The numbers that `to_physical` returns for a categorical column depend on the order in which
   categories are first seen. If several files are read, this can be another file than in Polars.
 - `reverse` keeps the type of a list column in which all lists are null. Polars makes it
@@ -1433,6 +1445,9 @@ sums of floats and what is computed from them (see
   before large numbers. In Peregrine, both engines give the same.
 - Polars takes a sorted column for sorted after `cast(..., wrap_numerical=True)`, even if values
   wrapped around, so that a later sort does nothing. Peregrine sorts it.
+- After `group_by_dynamic` with `group_by` and `label="datapoint"`, Polars takes the column of times
+  for sorted, although they are only sorted within each group. A later sort by it does nothing, and
+  a second `group_by_dynamic` loses rows. Peregrine sorts them.
 - `group_by` with a Series of one row as the only key and `len()` as the only result counts one
   row in a `LazyFrame` of Polars, and all rows in a `DataFrame`. Peregrine always counts all rows.
 - `df.select(pl.int_ranges(0, 3))`, and other functions that make lists of constants only, give one

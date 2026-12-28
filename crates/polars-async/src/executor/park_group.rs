@@ -91,6 +91,11 @@ impl ParkGroup {
     pub fn unpark_one(&self) -> bool {
         self.inner.unpark_one()
     }
+
+    /// The number of parked workers. Those that are about to wake are left out.
+    pub fn num_idle(&self) -> usize {
+        state_num_idle(self.inner.state.load(Ordering::SeqCst)) as usize
+    }
 }
 
 impl ParkGroupWorker {
@@ -168,9 +173,11 @@ impl ParkAttempt<'_> {
     ///
     /// If there were calls to unpark between calling prepare_park() and park(),
     /// this park attempt is cancelled and immediately returns.
-    pub fn park(mut self) {
+    ///
+    /// `on_idle` runs once this worker counts as idle. It can unpark workers, also this one.
+    pub fn park(mut self, on_idle: impl FnOnce()) {
         let state = &self.worker.inner.state;
-        let update = state.try_update(Ordering::Relaxed, Ordering::SeqCst, |state| {
+        let update = state.try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
             if state_version(state) != self.worker.version {
                 // We got notified of new work, cancel park.
                 None
@@ -182,6 +189,7 @@ impl ParkAttempt<'_> {
         });
 
         if update.is_ok() {
+            on_idle();
             self.park_slow()
         }
     }

@@ -38,7 +38,7 @@ use tokio::sync::Semaphore;
 use super::multi_scan::reader_interface::BeginReadArgs;
 use super::multi_scan::reader_interface::output::FileReaderOutputRecv;
 use crate::metrics::OptIOMetrics;
-use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
+use crate::morsel::{InFlightLimit, Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::nodes::io_sources::ipc::metadata::read_ipc_metadata_bytes;
 use crate::nodes::io_sources::multi_scan::components::column_selector::ColumnSelector;
 use crate::nodes::io_sources::multi_scan::components::column_selector::builder::ColumnSelectorBuilder;
@@ -575,6 +575,11 @@ impl FileReader for IpcFileReader {
 
         let task_metrics = self.task_metrics.clone();
 
+        // For all rows from the start of the decoding to the end of the pipes, as they take the most
+        // memory. Record batches usually have several times the rows of a morsel.
+        let max_decoded = InFlightLimit::default_size(num_pipelines);
+        let mut decoded_limit = InFlightLimit::new(max_decoded);
+
         // Receives fetched record batches and synchronizes row position, then calls decode.
         let decode_dispatch_task = if maintain_order {
             AbortOnDropHandle(ASYNC.spawn(async move {
@@ -590,6 +595,7 @@ impl FileReader for IpcFileReader {
                         .checked_add(record_batch_data.num_rows)
                         .ok_or(ROW_COUNT_OVERFLOW_ERR)?;
 
+                    let in_flight = decoded_limit.acquire().await;
                     let record_batch_decoder = record_batch_decoder.clone();
                     let decode_fut = executor::spawn(TaskPriority::High, metrics, async move {
                         record_batch_decoder
@@ -597,7 +603,7 @@ impl FileReader for IpcFileReader {
                             .await
                     });
                     if decode_send
-                        .send((Either::Left(decode_fut), permit))
+                        .send((Either::Left(decode_fut), in_flight, permit))
                         .await
                         .is_err()
                     {
@@ -650,6 +656,7 @@ impl FileReader for IpcFileReader {
 
                     // Backpressure: blocks the fetch drain until a slot frees.
                     let slot = decode_slots.clone().acquire_owned().await.unwrap();
+                    let in_flight = decoded_limit.acquire().await;
 
                     // Keep the set bounded; panics surface on drain.
                     while let Some(Some(())) = decode_handles.next().now_or_never() {}
@@ -667,7 +674,7 @@ impl FileReader for IpcFileReader {
 
                             if !matches!(&df, Ok(df) if df.height() == 0) {
                                 let fut = Either::Right(std::future::ready(df));
-                                let _ = decode_send.send((fut, permit)).await;
+                                let _ = decode_send.send((fut, in_flight, permit)).await;
                             }
                             drop(slot);
                         },
@@ -696,7 +703,7 @@ impl FileReader for IpcFileReader {
             // Decode first non-empty morsel.
             let mut next = None;
             loop {
-                let Some((decode_fut, permit)) = decode_recv.recv().await else {
+                let Some((decode_fut, in_flight, permit)) = decode_recv.recv().await else {
                     break;
                 };
                 let df = decode_fut.await?;
@@ -708,15 +715,9 @@ impl FileReader for IpcFileReader {
                 }
 
                 if disable_morsel_split {
-                    if morsel_send
-                        .send_morsel(Morsel::new_unregistered(
-                            df,
-                            morsel_seq,
-                            source_token.clone(),
-                        ))
-                        .await
-                        .is_err()
-                    {
+                    let mut morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
+                    morsel.set_source_permit(in_flight);
+                    if morsel_send.send_morsel(morsel).await.is_err() {
                         return Ok(());
                     }
                     drop(permit);
@@ -724,11 +725,11 @@ impl FileReader for IpcFileReader {
                     continue;
                 }
 
-                next = Some((df, permit));
+                next = Some((df, in_flight, permit));
                 break;
             }
 
-            while let Some((df, permit)) = next.take() {
+            while let Some((df, in_flight, permit)) = next.take() {
                 // Try to decode the next non-empty morsel first, so we know
                 // whether the df is the last morsel.
 
@@ -736,14 +737,14 @@ impl FileReader for IpcFileReader {
                 // deadlock if the permit limit is 1.
                 drop(permit);
                 loop {
-                    let Some((decode_fut, permit)) = decode_recv.recv().await else {
+                    let Some((decode_fut, in_flight, permit)) = decode_recv.recv().await else {
                         break;
                     };
                     let next_df = decode_fut.await?;
                     if next_df.height() == 0 {
                         continue;
                     }
-                    next = Some((next_df, permit));
+                    next = Some((next_df, in_flight, permit));
                     break;
                 }
 
@@ -754,15 +755,9 @@ impl FileReader for IpcFileReader {
                     next.is_none(),
                     last_morsel_pipelines,
                 ) {
-                    if morsel_send
-                        .send_morsel(Morsel::new_unregistered(
-                            df,
-                            morsel_seq,
-                            source_token.clone(),
-                        ))
-                        .await
-                        .is_err()
-                    {
+                    let mut morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
+                    morsel.set_source_permit(in_flight.clone());
+                    if morsel_send.send_morsel(morsel).await.is_err() {
                         return Ok(());
                     }
                     morsel_seq = morsel_seq.successor();

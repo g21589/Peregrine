@@ -309,6 +309,8 @@ def concat(
             )._collect_eager(optimizations=QueryOptFlags._eager())
 
         elif how == "diagonal":
+            if (df := _deferred.concat_diagonal(elems, rechunk=rechunk)) is not None:
+                return df
             out = wrap_df(plr.concat_df_diagonal(elems))
         elif how == "diagonal_relaxed":
             out = wrap_ldf(
@@ -611,6 +613,12 @@ def union(
     if is_non_empty_sequence_of(elems, pl.DataFrame):
         how = _normalize_horizontal_concat("union", how, strict=strict)
 
+        # The order of the rows is one of those that are allowed.
+        if (
+            how in ("vertical", "vertical_relaxed", "diagonal", "diagonal_relaxed")
+            and (df := _deferred.concat(elems)) is not None
+        ):
+            return df
         if how in ("vertical", "vertical_relaxed"):
             out = wrap_ldf(
                 plr.concat_lf(
@@ -1000,6 +1008,9 @@ def align_frames(
     alignment_frame = _alignment_join(
         *idx_frames, align_on=align_on, how=how, descending=descending, eager=eager
     )
+    one_by_one = eager and _deferred.in_use()
+    if one_by_one:
+        alignment_frame = alignment_frame._collect_eager().lazy()
 
     # select-out aligned components from the master frame
     aligned_cols = set(alignment_frame.collect_schema())
@@ -1013,9 +1024,9 @@ def align_frames(
         f = alignment_frame.select(*df_cols)
         if select is not None:
             f = f.select(select)
-        aligned_frames.append(f)
+        aligned_frames.append(f._collect_eager() if one_by_one else f)
 
-    if not eager:
+    if not eager or one_by_one:
         return aligned_frames  # type: ignore[return-value]
 
     from pereg.functions.lazy import _collect_all_eager

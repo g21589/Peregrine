@@ -153,3 +153,30 @@ def test_write_list_null_row_with_values_27090() -> None:
         schema={"lst": pl.List(pl.String), "f": pl.Float64},
     )
     assert_frame_equal(pl.read_avro(buf), expected)
+
+
+@pytest.mark.parametrize("compression", COMPRESSIONS)
+def test_read_many_blocks(compression: AvroCompression) -> None:
+    df = pl.DataFrame({"a": range(500), "b": [None, "x", "yz", "long " * 5] * 125})
+    parts = [df[start : start + 7] for start in range(0, 500, 7)]
+    f = io.BytesIO()
+    pl.concat(parts, rechunk=False).write_avro(f, compression=compression)
+
+    for n_rows in (None, 0, 1, 7, 10, 499, 500, 1000):
+        f.seek(0)
+        expected = df if n_rows is None else df.head(n_rows)
+        assert_frame_equal(pl.read_avro(f, n_rows=n_rows), expected)
+
+
+def test_read_invalid_block() -> None:
+    df = pl.DataFrame({"a": range(500)})
+    parts = [df[start : start + 100] for start in range(0, 500, 100)]
+    f = io.BytesIO()
+    pl.concat(parts, rechunk=False).write_avro(f)
+    data = f.getvalue()
+
+    # The marker after the last block is wrong.
+    invalid = data[:-1] + bytes([data[-1] ^ 1])
+    assert_frame_equal(pl.read_avro(io.BytesIO(invalid), n_rows=400), df.head(400))
+    with pytest.raises(pl.exceptions.ComputeError):
+        pl.read_avro(io.BytesIO(invalid))

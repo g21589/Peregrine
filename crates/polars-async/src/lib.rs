@@ -77,9 +77,9 @@ impl RuntimeManager {
         F: Future,
     {
         if THREAD_SPAWNED_BY_POLARS_EXECUTOR.get() {
-            executor::block_in_place(|| self.rt.block_on(future))
+            executor::wait_in_place(|| self.rt.block_on(future))
         } else {
-            tokio::task::block_in_place(|| self.rt.block_on(future))
+            tokio::task::block_in_place(|| executor::waiting_elsewhere(|| self.rt.block_on(future)))
         }
     }
 

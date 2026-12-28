@@ -721,9 +721,16 @@ def test_sort_payload_dtypes(sort_mode: str, key: str) -> None:
     )
 
 
-def test_sort_key_only_frame(sort_mode: str) -> None:
-    lf = pl.DataFrame({"k": DIRECT_KEYS["i32"]}).lazy()
-    assert_sort_matches_in_memory(lf.sort("k", maintain_order=True), ["k"], exact=True)
+@pytest.mark.parametrize("key_dtype", list(DIRECT_KEYS))
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("nulls_last", [False, True])
+def test_sort_key_only_frame(
+    sort_mode: str, key_dtype: str, descending: bool, nulls_last: bool
+) -> None:
+    lf = pl.DataFrame({"k": DIRECT_KEYS[key_dtype]}).lazy()
+    lf = lf.sort("k", descending=descending, nulls_last=nulls_last, maintain_order=True)
+    for query in [lf, lf.slice(3, 20), lf.tail(5)]:
+        assert_sort_matches_in_memory(query, ["k"], exact=True)
 
 
 def test_sort_expression_sort_and_sort_by(sort_mode: str) -> None:

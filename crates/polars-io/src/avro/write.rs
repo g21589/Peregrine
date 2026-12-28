@@ -64,47 +64,69 @@ where
     }
 
     fn finish(&mut self, df: &mut DataFrame) -> PolarsResult<()> {
-        let schema = schema_to_arrow_checked(df.schema(), CompatLevel::oldest(), "avro")?;
+        let schema = df.schema().clone();
+        self.finish_blocks(&schema, std::iter::once(Ok(df.clone())))
+    }
+}
+
+impl<W: Write> AvroWriter<W> {
+    /// Writes a DataFrame that arrives in blocks of rows. Each of their chunks becomes a block of
+    /// the file.
+    pub fn finish_blocks(
+        &mut self,
+        schema: &Schema,
+        blocks: impl Iterator<Item = PolarsResult<DataFrame>>,
+    ) -> PolarsResult<()> {
+        let schema = schema_to_arrow_checked(schema, CompatLevel::oldest(), "avro")?;
         let record = write::to_record(&schema, self.name.clone())?;
 
         avro_schema::write::write_metadata(&mut self.writer, record.clone(), self.compression)
             .map_err(to_compute_err)?;
 
-        // Slicing list children to their offsets avoids converting and serializing unused values.
-        let df = DataFrame::new(
-            df.height(),
-            df.apply_columns(|c| {
-                c.trim_lists_to_normalized_offsets()
-                    .unwrap_or_else(|| c.clone())
-            }),
-        )?;
-
         let mut data = vec![];
         let mut compressed_block = avro_schema::file::CompressedBlock::default();
-        for chunk in df.try_iter_chunks(CompatLevel::oldest(), true) {
-            let chunk = chunk?;
-            let mut serializers = chunk
-                .iter()
-                .zip(record.fields.iter())
-                .map(|(array, field)| write::new_serializer(array.as_ref(), &field.schema))
-                .collect::<Vec<_>>();
+        for df in blocks {
+            let df = df?;
+            // Slicing list children to their offsets avoids converting and serializing unused
+            // values.
+            let df = DataFrame::new(
+                df.height(),
+                df.apply_columns(|c| {
+                    c.trim_lists_to_normalized_offsets()
+                        .unwrap_or_else(|| c.clone())
+                }),
+            )?;
 
-            let mut block =
-                avro_schema::file::Block::new(chunk.arrays()[0].len(), std::mem::take(&mut data));
-            write::serialize(&mut serializers, &mut block);
-            let _was_compressed =
-                avro_schema::write::compress(&mut block, &mut compressed_block, self.compression)
-                    .map_err(to_compute_err)?;
+            for chunk in df.try_iter_chunks(CompatLevel::oldest(), true) {
+                let chunk = chunk?;
+                let mut serializers = chunk
+                    .iter()
+                    .zip(record.fields.iter())
+                    .map(|(array, field)| write::new_serializer(array.as_ref(), &field.schema))
+                    .collect::<Vec<_>>();
 
-            avro_schema::write::write_block(&mut self.writer, &compressed_block)
+                let mut block = avro_schema::file::Block::new(
+                    chunk.arrays()[0].len(),
+                    std::mem::take(&mut data),
+                );
+                write::serialize(&mut serializers, &mut block);
+                let _was_compressed = avro_schema::write::compress(
+                    &mut block,
+                    &mut compressed_block,
+                    self.compression,
+                )
                 .map_err(to_compute_err)?;
-            // reuse block for next iteration.
-            data = block.data;
-            data.clear();
 
-            // reuse block for next iteration
-            compressed_block.data.clear();
-            compressed_block.number_of_rows = 0
+                avro_schema::write::write_block(&mut self.writer, &compressed_block)
+                    .map_err(to_compute_err)?;
+                // reuse block for next iteration.
+                data = block.data;
+                data.clear();
+
+                // reuse block for next iteration
+                compressed_block.data.clear();
+                compressed_block.number_of_rows = 0
+            }
         }
 
         Ok(())

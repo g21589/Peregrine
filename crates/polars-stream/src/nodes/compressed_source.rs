@@ -4,20 +4,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::compute_node_prelude::*;
 use super::in_memory_source::spawn_in_memory_senders;
 use crate::compressed_table::CompressedTable;
-use crate::morsel::MorselSeq;
+use crate::morsel::{InFlightLimit, MorselSeq};
 
-/// Decompresses rows of a [`CompressedTable`] when they are needed. Every block is a morsel.
+/// Decompresses rows of a [`CompressedTable`] when they are needed.
 pub struct CompressedSourceNode {
     table: CompressedTable,
-    rows: Range<usize>,
+    /// The block and the rows of every morsel.
+    morsels: Vec<(usize, Range<usize>)>,
     next_morsel: AtomicU64,
 }
 
 impl CompressedSourceNode {
     pub fn new(table: CompressedTable, rows: Range<usize>) -> Self {
         Self {
+            morsels: table.morsels_of(&rows),
             table,
-            rows,
             next_morsel: AtomicU64::new(0),
         }
     }
@@ -36,11 +37,11 @@ impl ComputeNode for CompressedSourceNode {
     ) -> PolarsResult<()> {
         assert!(recv.is_empty());
         assert!(send.len() == 1);
-        let num_blocks = self.table.blocks_of(&self.rows).len() as u64;
-        if send[0] == PortState::Done || self.next_morsel.load(Ordering::Relaxed) >= num_blocks {
+        let num_morsels = self.morsels.len() as u64;
+        if send[0] == PortState::Done || self.next_morsel.load(Ordering::Relaxed) >= num_morsels {
             send[0] = PortState::Done;
             self.table = CompressedTable::default();
-            self.rows = 0..0;
+            self.morsels = Vec::new();
         } else {
             send[0] = PortState::Ready;
         }
@@ -57,17 +58,18 @@ impl ComputeNode for CompressedSourceNode {
     ) {
         assert!(recv_ports.is_empty() && send_ports.len() == 1);
         let senders = send_ports[0].take().unwrap().parallel();
-        let (table, rows) = (&self.table, &self.rows);
-        let blocks = table.blocks_of(rows);
+        let (table, morsels) = (&self.table, &self.morsels);
+        let limit = InFlightLimit::default_size(senders.len());
         spawn_in_memory_senders(
             scope,
             senders,
             &self.next_morsel,
             MorselSeq::default(),
+            limit,
             move |seq| {
-                let block = blocks.start + seq as usize;
+                let morsel = morsels.get(seq as usize);
                 std::future::ready(Ok(
-                    (block < blocks.end).then(|| table.read_block(block, rows))
+                    morsel.map(|(block, rows)| table.read_block(*block, rows))
                 ))
             },
             join_handles,

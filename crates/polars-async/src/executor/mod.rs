@@ -7,6 +7,7 @@ mod numa;
 #[path = "numa/dummy.rs"]
 mod numa;
 
+mod idle;
 mod metrics;
 mod park_group;
 mod task;
@@ -24,6 +25,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as WorkQueue};
 use crossbeam_utils::CachePadded;
+use idle::IdleWaiters;
+pub use idle::{WhenIdle, busy_elsewhere, is_half_idle, waiting_elsewhere, when_idle};
 use metrics::TaskMetrics;
 pub use metrics::{TaskMetricAggregator, TaskMetricsSnapshot};
 use numa::{NumaRegionId, cpu_idx_to_numa_region, num_numa_regions, pin_thread_to_numa_region};
@@ -183,9 +186,28 @@ struct Executor {
     thread_id_send: Vec<Sender<Arc<AtomicUsize>>>,
     thread_id_recv: Vec<Receiver<Arc<AtomicUsize>>>,
     num_runners_without_identity: Vec<AtomicUsize>,
+
+    idle_waiters: IdleWaiters,
+    /// The number of threads with work that tasks wait for, other than the workers: those in
+    /// [`block_in_place`] and [`busy_elsewhere`].
+    num_busy_elsewhere: AtomicUsize,
 }
 
 impl Executor {
+    /// Wakes one of the tasks that wait in [`when_idle`] if this is the time.
+    fn wake_waiter_if_idle(&self) {
+        if self.idle_waiters.is_empty() || self.num_busy_elsewhere.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let num_idle: usize = self.park_groups.iter().map(ParkGroup::num_idle).sum();
+        if num_idle == self.thread_task_lists.len() {
+            // This thread could be about to park, then nobody would look into its own task list.
+            let thread_id = TLS_THREAD_ID.replace(usize::MAX);
+            self.idle_waiters.wake_one();
+            TLS_THREAD_ID.set(thread_id);
+        }
+    }
+
     fn unpark_one_worker_random_numa_region(&self) {
         if self.park_groups.len() == 1 {
             self.park_groups[0].unpark_one();
@@ -324,6 +346,7 @@ impl Executor {
             // If we're a runner without an assigned thread id, get one.
             let mut thread_id = TLS_THREAD_ID.get();
             if thread_id == usize::MAX {
+                idle::set_busy_elsewhere(false);
                 if let Some(tid) = self.acquire_thread_identity(numa_region) {
                     TLS_THREAD_ID.set(tid);
                     thread_id = tid;
@@ -357,7 +380,7 @@ impl Executor {
                     return Some(task);
                 }
 
-                park.park();
+                park.park(|| self.wake_waiter_if_idle());
                 None
             })();
 
@@ -381,10 +404,14 @@ impl Executor {
 
     fn spawn_runner_without_identity(&self, numa_region: NumaRegionId) {
         self.num_runners_without_identity[numa_region.0].fetch_add(1, Ordering::AcqRel);
+        self.num_busy_elsewhere.fetch_add(1, Ordering::SeqCst);
         let t = self.thread_name_idx.fetch_add(1, Ordering::Relaxed);
         std::thread::Builder::new()
             .name(format!("async-executor-{t}"))
-            .spawn(move || Self::global().runner(None, numa_region))
+            .spawn(move || {
+                idle::start_busy_elsewhere();
+                Self::global().runner(None, numa_region)
+            })
             .unwrap();
     }
 
@@ -458,6 +485,8 @@ impl Executor {
                 num_runners_without_identity: (0..num_numa_regions())
                     .map(|_| AtomicUsize::new(0))
                     .collect(),
+                idle_waiters: IdleWaiters::default(),
+                num_busy_elsewhere: AtomicUsize::new(0),
             }
         })
     }
@@ -606,6 +635,15 @@ where
 ///
 /// Simply directly calls f() if this thread is not an async executor thread.
 pub fn block_in_place<R, F: FnOnce() -> R>(f: F) -> R {
+    with_identity_handed_off(|| busy_elsewhere(f))
+}
+
+/// Like [`block_in_place`], for a function that mostly waits, possibly for other tasks.
+pub fn wait_in_place<R, F: FnOnce() -> R>(f: F) -> R {
+    with_identity_handed_off(|| waiting_elsewhere(f))
+}
+
+fn with_identity_handed_off<R, F: FnOnce() -> R>(f: F) -> R {
     let thread_id = TLS_THREAD_ID.replace(usize::MAX);
     if thread_id == usize::MAX {
         return f();
@@ -628,6 +666,8 @@ pub fn block_in_place<R, F: FnOnce() -> R>(f: F) -> R {
             TLS_THREAD_ID.set(thread_id);
         } else {
             executor.num_runners_without_identity[numa_region].fetch_add(1, Ordering::AcqRel);
+            // The rest of the task still runs here.
+            idle::set_busy_elsewhere(true);
         }
     });
 

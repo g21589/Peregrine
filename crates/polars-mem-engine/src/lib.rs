@@ -9,6 +9,8 @@ mod prelude;
 pub mod scan_predicate;
 
 pub use executors::{Executor, column_to_mask, group_by_helper};
+#[cfg(feature = "dynamic_group_by")]
+pub use executors::{group_by_dynamic_helper, group_by_rolling_helper};
 #[cfg(feature = "python")]
 pub use planner::python_scan_predicate;
 pub use planner::{StreamingExecutorBuilder, create_multiple_physical_plans, create_physical_plan};

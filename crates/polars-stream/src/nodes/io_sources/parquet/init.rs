@@ -14,10 +14,12 @@ use polars_parquet::read::PredicateFilter;
 use polars_utils::IdxSize;
 use tokio::sync::Semaphore;
 
-use super::row_group_data_fetch::{ReadStats, RowGroupDataFetcher, row_groups_to_read};
+use super::row_group_data_fetch::{
+    ReadStats, RowGroupDataFetcher, decoded_size, row_groups_to_read,
+};
 use super::row_group_decode::{DynamicConjunct, PredicateColumn, RowGroupDecoder, Source};
 use super::{AsyncTaskData, ParquetReadImpl};
-use crate::morsel::{Morsel, SourceToken, get_ideal_morsel_size};
+use crate::morsel::{InFlightLimit, Morsel, SourceToken, get_ideal_morsel_size};
 use crate::nodes::io_sources::multi_scan::reader_interface::output::FileReaderOutputSend;
 use crate::nodes::io_sources::parquet::projection::ArrowFieldProjection;
 use crate::nodes::io_sources::parquet::statistics::{
@@ -27,6 +29,9 @@ use crate::nodes::io_sources::shared::morsels::split_to_morsels;
 use crate::nodes::io_sources::shared::pipeline_budget::WindowGrowth;
 use crate::nodes::{MorselSeq, TaskPriority};
 use crate::utils::tokio_handle_ext::{self, AbortOnDropHandle};
+
+/// A row group of up to this size, once it is decoded, is small.
+const SMALL_ROW_GROUP_BYTES: u64 = 3 << 20;
 
 /// Whether the decoder may evaluate a predicate on this column as it decodes the values.
 fn filter_while_decoding(projection: &ArrowFieldProjection) -> bool {
@@ -258,8 +263,10 @@ impl ParquetReadImpl {
 
                 // Budget reserved, spawn request
                 let prefetch = row_group_data_fetcher.next().await.unwrap();
+                let is_last = row_group_data_fetcher.peek_next_bytes().is_none();
+                let prefetch = (prefetch?, decode_tasks, is_last);
 
-                if prefetch_send.send((prefetch?, permit)).await.is_err() {
+                if prefetch_send.send((prefetch, permit)).await.is_err() {
                     break;
                 }
             }
@@ -272,19 +279,45 @@ impl ParquetReadImpl {
         // Decode loop (spawns decodes on the computational executor).
         // Unordered decodes are bounded by their own slots, so its channel stays shallow.
         let num_pipelines = self.config.num_pipelines;
+        // Decoded rows take the most memory, so there is a limit for all from the start of the
+        // decoding to the end of the pipes. A row group with so many columns that it can keep all
+        // pipelines busy counts as more than one, but there can always be three: one that is
+        // decoded, one whose rows are on their way and one that is nearly done. Few rows are left
+        // of those that are filtered as they are decoded.
+        let looks_ahead = row_group_decoder.can_prefilter();
+        let max_decoded = if looks_ahead {
+            4 * num_pipelines
+        } else {
+            InFlightLimit::default_size(num_pipelines)
+        };
+        let mut decoded_limit = InFlightLimit::new(3 * max_decoded);
+        // Small ones are decoded quickly, and more of them hardly take memory.
+        let first = self.metadata.row_groups.first();
+        let is_small = |rg| decoded_size(rg, &self.projected_arrow_fields) <= SMALL_ROW_GROUP_BYTES;
+        if !looks_ahead && first.is_some_and(is_small) {
+            decoded_limit = decoded_limit.growing_by(3 * num_pipelines);
+        }
+        let share_of_limit = move |decode_tasks: usize| {
+            let tasks_per_pipeline = decode_tasks.div_ceil(num_pipelines);
+            (3 * tasks_per_pipeline).min(max_decoded)
+        };
         let (decode_send, mut decode_recv) =
             tokio::sync::mpsc::channel(if maintain_order { num_pipelines } else { 1 });
         let decode_task = if maintain_order {
             AbortOnDropHandle(ASYNC.spawn(async move {
                 let metrics = row_group_decoder.task_metrics.as_deref();
-                while let Some((prefetch_task, permits)) = prefetch_recv.recv().await {
+                while let Some(((prefetch_task, decode_tasks, is_last), permits)) =
+                    prefetch_recv.recv().await
+                {
                     let row_group_data = prefetch_task.await.unwrap()?;
+                    let share = share_of_limit(decode_tasks);
+                    let in_flight = decoded_limit.acquire_many(share).await;
                     let row_group_decoder = row_group_decoder.clone();
                     let decode_fut = executor::spawn(TaskPriority::High, metrics, async move {
                         row_group_decoder.row_group_data_to_df(row_group_data).await
                     });
                     if decode_send
-                        .send((Either::Left(decode_fut), permits))
+                        .send((Either::Left(decode_fut), in_flight, permits, is_last))
                         .await
                         .is_err()
                     {
@@ -312,17 +345,22 @@ impl ParquetReadImpl {
                         _ = decode_send.closed() => return Ok(()),
 
                         v = prefetch_recv.recv(), if !prefetch_done => match v {
-                            Some((prefetch_task, permits)) => {
-                                fetches.push(async move { (prefetch_task.await.unwrap(), permits) })
+                            Some(((prefetch_task, decode_tasks, is_last), permits)) => {
+                                fetches.push(async move {
+                                    let row_group_data = prefetch_task.await.unwrap();
+                                    (row_group_data, decode_tasks, permits, is_last)
+                                })
                             },
                             None => prefetch_done = true,
                         },
 
-                        Some((row_group_data, permits)) = fetches.next() => {
+                        Some((row_group_data, decode_tasks, permits, is_last)) = fetches.next() => {
                             let row_group_data = row_group_data?;
 
                             // Backpressure: blocks the prefetch drain until a slot frees.
                             let slot = decode_slots.clone().acquire_owned().await.unwrap();
+                            let share = share_of_limit(decode_tasks);
+                            let in_flight = decoded_limit.acquire_many(share).await;
 
                             // Keep the set bounded; panics surface on drain.
                             while let Some(Some(())) = decode_handles.next().now_or_never() {}
@@ -340,7 +378,7 @@ impl ParquetReadImpl {
 
                                     if !matches!(&df, Ok(df) if df.height() == 0) {
                                         let fut = Either::Right(std::future::ready(df));
-                                        let _ = decode_send.send((fut, permits)).await;
+                                        let _ = decode_send.send((fut, in_flight, permits, is_last)).await;
                                     }
                                     drop(slot);
                                 },
@@ -369,77 +407,54 @@ impl ParquetReadImpl {
             // Note: We don't use this (it is handled by the bridge). But morsels require a source token.
             let source_token = SourceToken::new();
 
-            // Decode first non-empty morsel.
-            let mut next = None;
-            loop {
-                let Some((decode_fut, permits)) = decode_recv.recv().await else {
-                    break;
-                };
-                let df = decode_fut.await?;
-                if df.height() == 0 {
-                    continue;
-                }
-
-                if disable_morsel_split {
-                    if morsel_sender
-                        .send_morsel(Morsel::new_unregistered(
-                            df,
-                            morsel_seq,
-                            source_token.clone(),
-                        ))
-                        .await
-                        .is_err()
-                    {
-                        return Ok(());
+            // The next row group that has rows.
+            let mut next_rows = async || {
+                while let Some((decode_fut, in_flight, permits, is_last)) = decode_recv.recv().await
+                {
+                    let df = decode_fut.await?;
+                    if df.height() > 0 {
+                        return PolarsResult::Ok(Some((df, in_flight, permits, is_last)));
                     }
-                    drop(permits);
-                    morsel_seq = morsel_seq.successor();
-                    continue;
                 }
+                Ok(None)
+            };
 
-                next = Some((df, permits));
-                break;
-            }
-
-            while let Some((df, permits)) = next.take() {
-                // Try to decode the next non-empty morsel first, so we know
-                // whether the df is the last morsel.
-
+            let mut next = next_rows().await?;
+            while let Some((df, in_flight, permits, mut is_last)) = next.take() {
                 // Important: Drop this before awaiting the next one, or could
                 // deadlock if the permit limit is 1.
                 drop(permits);
 
-                loop {
-                    let Some((decode_fut, permit)) = decode_recv.recv().await else {
-                        break;
-                    };
-                    let next_df = decode_fut.await?;
-                    if next_df.height() == 0 {
-                        continue;
-                    }
-                    next = Some((next_df, permit));
-                    break;
+                // No row may be left of the row groups after this one if rows are filtered. Else
+                // this one does not have to wait for them.
+                if looks_ahead {
+                    next = next_rows().await?;
+                    is_last = next.is_none();
                 }
 
+                let ideal_morsel_size = if disable_morsel_split {
+                    usize::MAX / 2
+                } else {
+                    ideal_morsel_size
+                };
                 for df in split_to_morsels(
                     &df,
                     ideal_morsel_size,
-                    split_wide_rows,
-                    next.is_none(),
+                    split_wide_rows && !disable_morsel_split,
+                    is_last && !disable_morsel_split,
                     last_morsel_pipelines,
                 ) {
-                    if morsel_sender
-                        .send_morsel(Morsel::new_unregistered(
-                            df,
-                            morsel_seq,
-                            source_token.clone(),
-                        ))
-                        .await
-                        .is_err()
-                    {
+                    let mut morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
+                    morsel.set_source_permit(in_flight.clone());
+                    if morsel_sender.send_morsel(morsel).await.is_err() {
                         return Ok(());
                     }
                     morsel_seq = morsel_seq.successor();
+                }
+                drop((df, in_flight));
+
+                if !looks_ahead {
+                    next = next_rows().await?;
                 }
             }
 

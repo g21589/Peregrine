@@ -286,7 +286,7 @@ impl PhysicalPipe {
                         while let Ok(mut morsel) = recv.0.recv().await {
                             // Drop the consume token, but only after the send has succeeded. This
                             // ensures we have backpressure, but only once the channel fills up.
-                            let consume_token = morsel.take_consume_token();
+                            let consume_token = morsel.take_wait_token();
                             if inserter
                                 .insert(Priority(Reverse(morsel.seq()), morsel))
                                 .await

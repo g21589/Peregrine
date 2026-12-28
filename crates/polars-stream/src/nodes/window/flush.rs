@@ -18,6 +18,7 @@ use super::WindowParams;
 use super::evaluate::{PartitionEval, ROW_ID};
 use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
 use crate::pipe::PortSender;
+use crate::utils::partitioned_rows::ResultsInOrder;
 
 /// The columns of an input morsel that are stored until it is output.
 pub struct KeptMorsel {
@@ -51,6 +52,13 @@ pub enum OutputUnit {
         work: usize,
         eval: Arc<PartitionEval>,
     },
+    /// Consecutive input morsels, with the results of all partitions, and the estimated working
+    /// memory of putting these in input order.
+    Restored {
+        results: Arc<ResultsInOrder>,
+        range: usize,
+        bytes: usize,
+    },
 }
 
 impl OutputUnit {
@@ -59,6 +67,7 @@ impl OutputUnit {
             Self::Range(range) => range.bytes,
             Self::Frame(_, bytes) => *bytes,
             Self::Partition { work, .. } => *work,
+            Self::Restored { bytes, .. } => *bytes,
         }
     }
 }
@@ -279,6 +288,12 @@ async fn prepare(
             let df = eval.evaluate(accumulate_dataframes_vertical_unchecked(dfs))?;
             let bytes = df.estimated_size(false);
             return Ok((into_morsels(df), Some(bytes)));
+        },
+        OutputUnit::Restored { results, range, .. } => {
+            let morsels = results.take(range).into_iter();
+            let morsels: VecDeque<_> = morsels.map(|df| params.drop_read_columns(df)).collect();
+            let bytes = morsels.iter().map(|df| df.estimated_size(false)).sum();
+            return Ok((morsels, Some(bytes)));
         },
     };
 

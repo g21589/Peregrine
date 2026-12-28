@@ -947,9 +947,7 @@ impl ProbeState {
                 };
 
                 let mut morsel = Morsel::new_unregistered(out_df, in_seq, src_token.clone());
-                if let Some(token) = wait_token {
-                    morsel.set_consume_token(token);
-                }
+                morsel.set_consume_token(wait_token);
                 if send.send(morsel).await.is_err() {
                     return Ok(());
                 }

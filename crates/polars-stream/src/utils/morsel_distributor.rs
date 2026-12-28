@@ -3,7 +3,7 @@ use std::sync::Arc;
 use polars_async::primitives::distributor_channel::{Receiver, Sender, distributor_channel};
 use polars_utils::relaxed_cell::RelaxedCell;
 
-use crate::morsel::{Morsel, MorselSeq};
+use crate::morsel::{InFlightLimit, Morsel, MorselSeq};
 
 /// A [`distributor_channel`] for morsels (and an associated payload per morsel)
 /// which relabels the morsel sequence ids to be unique before distributing.
@@ -23,6 +23,7 @@ pub fn morsel_distributor<T>(
         offset: seq_offset.load(),
         seq_offset,
         prev_orig_seq: None,
+        limit: InFlightLimit::new(InFlightLimit::default_size(num_receivers)),
     };
     (sender, receivers)
 }
@@ -32,6 +33,7 @@ pub struct MorselDistributorSender<T> {
     seq_offset: Arc<RelaxedCell<u64>>,
     offset: u64,
     prev_orig_seq: Option<MorselSeq>,
+    limit: InFlightLimit,
 }
 
 impl<T: Send> MorselDistributorSender<T> {
@@ -46,7 +48,8 @@ impl<T: Send> MorselDistributorSender<T> {
 
         // Important: we have to drop the consume token before
         // going into the buffered distributor.
-        drop(morsel.take_consume_token());
+        morsel.leave_pipe();
+        morsel.set_permit(self.limit.acquire().await);
         self.sender.send((morsel, payload)).await
     }
 }

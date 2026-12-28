@@ -851,7 +851,11 @@ fn drop_scalar_order_keys(node: Node, arena: &mut Arena<AExpr>) -> Option<AExpr>
         #[cfg(feature = "top_k")]
         AExpr::Function {
             input,
-            function: IRFunctionExpr::TopKBy { descending },
+            function:
+                IRFunctionExpr::TopKBy {
+                    descending,
+                    in_memory_ties,
+                },
             options,
         } => {
             use polars_core::prelude::IdxSize;
@@ -871,7 +875,10 @@ fn drop_scalar_order_keys(node: Node, arena: &mut Arena<AExpr>) -> Option<AExpr>
                 input.extend(keys);
                 return Some(AExpr::Function {
                     input,
-                    function: IRFunctionExpr::TopKBy { descending },
+                    function: IRFunctionExpr::TopKBy {
+                        descending,
+                        in_memory_ties: *in_memory_ties,
+                    },
                     options: *options,
                 });
             }

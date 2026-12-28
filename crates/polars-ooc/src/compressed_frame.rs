@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::array::{
     Array, BinaryViewArray, BooleanArray, ListArray, PrimitiveArray, StructArray, Utf8ViewArray,
@@ -15,7 +17,8 @@ use polars_io::{SerReader, SerWriter};
 use polars_utils::compression::ZstdLevel;
 
 use crate::codec::{
-    CompressedBinary, CompressedPrimitive, compact, take_bits, take_validity, validity_size,
+    CompressedBinary, CompressedPrimitive, compact, slice_validity, take_bits, take_validity,
+    validity_size,
 };
 pub use crate::codec::{RowRef, RowRun, Rows};
 
@@ -107,19 +110,33 @@ impl CompressedFrame {
     }
 
     pub fn decompress(&self) -> DataFrame {
-        let columns = self.columns.iter().map(|c| c.decompress()).collect();
+        let columns = self
+            .columns
+            .iter()
+            .map(|c| c.decompress(0..self.height))
+            .collect();
         // SAFETY: the columns are those of a frame of this height.
         unsafe { DataFrame::new_unchecked(self.height, columns) }
     }
 
     pub fn decompress_column(&self, name: &str) -> Option<Column> {
         let column = self.columns.iter().find(|column| column.name == name)?;
-        Some(column.decompress())
+        Some(column.decompress(0..self.height))
     }
 
     /// Panics if there is no column with this index.
     pub fn decompress_column_at(&self, i: usize) -> Column {
-        self.columns[i].decompress()
+        self.columns[i].decompress(0..self.height)
+    }
+
+    /// Some of the rows of a column. Panics if there is no column with this index.
+    pub fn decompress_rows_of_column(&self, i: usize, rows: Range<usize>) -> Column {
+        self.columns[i].decompress(rows)
+    }
+
+    /// Whether some of the rows can be read without reading the others.
+    pub fn can_decompress_rows(&self) -> bool {
+        (self.columns.iter()).all(|column| !matches!(column.values, Values::Ipc(_)))
     }
 
     /// Whether all columns are flagged as sorted.
@@ -132,8 +149,22 @@ impl CompressedFrame {
         self.size
     }
 
+    /// About how many bytes it takes up when it is not compressed.
+    pub fn decompressed_size(&self) -> usize {
+        let columns = self.columns.iter();
+        let size = |c: &CompressedColumn| {
+            (c.values).decompressed_size(&c.dtype.to_physical(), self.height)
+        };
+        columns.map(size).sum()
+    }
+
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// The number of columns.
+    pub fn width(&self) -> usize {
+        self.columns.len()
     }
 
     /// Whether any row can be read without the others, which is so unless there are columns of
@@ -199,6 +230,10 @@ impl CompressedChunks {
 
     pub fn chunks(&self) -> &[CompressedFrame] {
         &self.chunks
+    }
+
+    pub fn into_chunks(self) -> Vec<CompressedFrame> {
+        self.chunks
     }
 
     pub fn height(&self) -> usize {
@@ -309,11 +344,15 @@ impl CompressedColumn {
         .into()
     }
 
-    fn decompress(&self) -> Column {
+    fn decompress(&self, rows: Range<usize>) -> Column {
+        let select = |column: Column| match rows.len() == column.len() {
+            true => column,
+            false => column.slice(rows.clone()),
+        };
         let array = match &self.values {
-            Values::Raw(series) => return series.clone().into(),
-            Values::Ipc(ipc) => return from_ipc(ipc),
-            values => values.decompress(&self.dtype.to_physical()),
+            Values::Raw(series) => return select(series.clone().into()),
+            Values::Ipc(ipc) => return select(from_ipc(ipc)),
+            values => values.decompress(&self.dtype.to_physical(), rows),
         };
         // SAFETY: the array has the physical type of the column.
         let mut column = unsafe { self.to_column(array) };
@@ -501,24 +540,33 @@ impl Values {
         })
     }
 
-    /// The array, which has this type. Not for columns that are stored as a whole.
-    fn decompress(&self, physical: &DataType) -> Box<dyn Array> {
+    /// Some rows of the array, which has this type. Not for columns that are stored as a whole.
+    fn decompress(&self, physical: &DataType, rows: Range<usize>) -> Box<dyn Array> {
         let arrow_dtype = || physical.to_arrow(CompatLevel::newest());
         match self {
             Self::Raw(_) | Self::Ipc(_) => unreachable!(),
             Self::Primitive(values) => with_packable!(physical, unreachable!(), |$T| {
-                values.decompress::<$T>(arrow_dtype()).boxed()
+                values.decompress::<$T>(arrow_dtype(), rows).boxed()
             }),
             Self::Wide(high, low) => wide_array(
                 physical,
-                high.decompress(DataType::Int64.to_arrow(CompatLevel::newest())),
-                low.decompress(DataType::UInt64.to_arrow(CompatLevel::newest())),
+                high.decompress(
+                    DataType::Int64.to_arrow(CompatLevel::newest()),
+                    rows.clone(),
+                ),
+                low.decompress(DataType::UInt64.to_arrow(CompatLevel::newest()), rows),
             ),
             Self::Boolean(values, validity) => {
-                BooleanArray::new(arrow_dtype(), values.clone(), validity.clone()).boxed()
+                let values = values.clone().sliced(rows.start, rows.len());
+                BooleanArray::new(
+                    arrow_dtype(),
+                    values,
+                    slice_validity(validity.as_ref(), rows),
+                )
+                .boxed()
             },
             // SAFETY: the values are those of an array of this type.
-            Self::Binary(values) => unsafe { binary_array(physical, values.decompress()) },
+            Self::Binary(values) => unsafe { binary_array(physical, values.decompress(rows)) },
             Self::List {
                 offsets,
                 validity,
@@ -527,22 +575,29 @@ impl Values {
                 let DataType::List(inner) = physical else {
                     unreachable!()
                 };
-                let offsets = offsets.decompress(DataType::Int64.to_arrow(CompatLevel::newest()));
-                let offsets = OffsetsBuffer::try_from(offsets.values().clone()).unwrap();
-                let values = values.decompress(inner);
-                ListArray::<i64>::new(arrow_dtype(), offsets, values, validity.clone()).boxed()
+                let dtype = DataType::Int64.to_arrow(CompatLevel::newest());
+                let offsets: PrimitiveArray<i64> =
+                    offsets.decompress(dtype, rows.start..rows.end + 1);
+                let offsets = offsets.values();
+                let (first, last) = (offsets[0], offsets[rows.len()]);
+                let offsets: Vec<i64> = offsets.iter().map(|offset| offset - first).collect();
+                let offsets = OffsetsBuffer::try_from(offsets).unwrap();
+                let values = values.decompress(inner, first as usize..last as usize);
+                let validity = slice_validity(validity.as_ref(), rows);
+                ListArray::<i64>::new(arrow_dtype(), offsets, values, validity).boxed()
             },
             Self::Struct {
-                len,
-                validity,
-                fields,
+                validity, fields, ..
             } => {
                 let DataType::Struct(dtypes) = physical else {
                     unreachable!()
                 };
                 let arrays = fields.iter().zip(dtypes);
-                let arrays = arrays.map(|(values, field)| values.decompress(field.dtype()));
-                StructArray::new(arrow_dtype(), *len, arrays.collect(), validity.clone()).boxed()
+                let arrays =
+                    arrays.map(|(values, field)| values.decompress(field.dtype(), rows.clone()));
+                let arrays = arrays.collect();
+                let validity = slice_validity(validity.as_ref(), rows.clone());
+                StructArray::new(arrow_dtype(), rows.len(), arrays, validity).boxed()
             },
         }
     }
@@ -580,6 +635,30 @@ impl Values {
                 validity, fields, ..
             } => validity_size(validity.as_ref()) + fields.iter().map(Self::size).sum::<usize>(),
             Self::Ipc(ipc) => ipc.len(),
+        }
+    }
+
+    fn decompressed_size(&self, physical: &DataType, len: usize) -> usize {
+        match (self, physical) {
+            (Self::Raw(series), _) => series.estimated_size(),
+            (Self::Ipc(ipc), _) => ipc.len(),
+            (Self::Binary(values), _) => values.decompressed_size(),
+            (
+                Self::List {
+                    offsets, values, ..
+                },
+                DataType::List(inner),
+            ) => {
+                let len_of_values = offsets.last() as usize;
+                len * size_of::<i64>() + values.decompressed_size(inner, len_of_values)
+            },
+            (Self::Struct { fields, .. }, DataType::Struct(dtypes)) => {
+                let fields = fields.iter().zip(dtypes);
+                (fields.map(|(field, dtype)| field.decompressed_size(dtype.dtype(), len))).sum()
+            },
+            (Self::Wide(..), _) => len * size_of::<i128>(),
+            (Self::Boolean(..), _) => len.div_ceil(8),
+            (_, physical) => with_packable!(physical, 0, |$T| len * size_of::<$T>()),
         }
     }
 }
@@ -649,6 +728,24 @@ mod tests {
         assert_eq!(compressed.decompress().schema(), df.schema());
         let compressed = CompressedFrame::new_indexable(&df);
         assert!(compressed.decompress().equals_missing(&df));
+
+        for (i, column) in df.columns().iter().enumerate() {
+            for rows in [
+                0..0,
+                0..5,
+                3..1025,
+                1024..2048,
+                5000..19_999,
+                19_999..20_000,
+            ] {
+                let part = compressed.decompress_rows_of_column(i, rows.clone());
+                assert!(
+                    part.equals_missing(&column.slice(rows.clone())),
+                    "{column:?} {rows:?}"
+                );
+                assert_eq!(part.dtype(), column.dtype());
+            }
+        }
     }
 
     #[test]

@@ -74,7 +74,7 @@ impl OptimizationRule for RemoveRepeatedKeys {
             #[cfg(feature = "top_k")]
             AExpr::Function {
                 input,
-                function: IRFunctionExpr::TopKBy { descending },
+                function: IRFunctionExpr::TopKBy { descending, .. },
                 ..
             } => {
                 // The inputs are the values, `k` and then the keys.

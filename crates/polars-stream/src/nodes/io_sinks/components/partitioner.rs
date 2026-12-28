@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 
-use polars_async::primitives::wait_group::WaitToken;
 use polars_core::frame::DataFrame;
 use polars_core::prelude::row_encode::_get_rows_encoded_ca_unordered;
 use polars_core::prelude::{
@@ -13,7 +12,7 @@ use polars_expr::state::ExecutionState;
 use polars_utils::pl_str::PlSmallStr;
 
 use crate::expression::StreamExpr;
-use crate::morsel::Morsel;
+use crate::morsel::{ConsumeToken, Morsel};
 use crate::nodes::io_sinks::components::exclude_keys_projection::ExcludeKeysProjection;
 use crate::nodes::io_sinks::components::partition_key::{PartitionKey, PreComputedKeys};
 use crate::nodes::io_sinks::components::size::RowCountAndSize;
@@ -21,7 +20,7 @@ use crate::nodes::io_sinks::components::size::RowCountAndSize;
 pub struct PartitionedDataFrames {
     pub partitions_vec: Vec<Partition>,
     pub input_size: RowCountAndSize,
-    pub input_wait_token: Option<WaitToken>,
+    pub input_wait_token: ConsumeToken,
 }
 
 pub struct Partition {

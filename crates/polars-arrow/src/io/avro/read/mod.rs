@@ -1,6 +1,7 @@
 //! APIs to read from Avro format to arrow.
 use std::io::Read;
 
+pub use avro_schema::file::Block;
 use avro_schema::file::FileMetadata;
 use avro_schema::read::fallible_streaming_iterator::FallibleStreamingIterator;
 use avro_schema::read::{BlockStreamingIterator, block_iterator};
@@ -109,12 +110,23 @@ impl<R: Read> Read for RecordingReader<'_, R> {
     }
 }
 
-/// Single threaded, blocking reader of Avro; [`Iterator`] of [`RecordBatchT`].
-pub struct Reader<R: Read> {
-    iter: BlockStreamingIterator<R>,
+/// Decodes the rows of blocks of an Avro file.
+pub struct BlockDecoder {
     avro_fields: Vec<AvroField>,
     fields: ArrowSchema,
     projection: Vec<bool>,
+}
+
+impl BlockDecoder {
+    pub fn decode(&self, block: &Block) -> PolarsResult<RecordBatchT<Box<dyn Array>>> {
+        deserialize(block, &self.fields, &self.avro_fields, &self.projection)
+    }
+}
+
+/// Single threaded, blocking reader of Avro; [`Iterator`] of [`RecordBatchT`].
+pub struct Reader<R: Read> {
+    iter: BlockStreamingIterator<R>,
+    decoder: BlockDecoder,
 }
 
 impl<R: Read> Reader<R> {
@@ -129,10 +141,28 @@ impl<R: Read> Reader<R> {
 
         Self {
             iter: block_iterator(reader, metadata.compression, metadata.marker),
-            avro_fields: metadata.record.fields,
-            fields,
-            projection,
+            decoder: BlockDecoder {
+                avro_fields: metadata.record.fields,
+                fields,
+                projection,
+            },
         }
+    }
+
+    /// Reads the next block into `block`, to be decoded by the [`decoder`](Self::decoder). Returns
+    /// whether there was one.
+    pub fn read_block(&mut self, block: &mut Block) -> PolarsResult<bool> {
+        let Some(next) = self.iter.next()? else {
+            return Ok(false);
+        };
+        block.number_of_rows = next.number_of_rows;
+        block.data.clear();
+        block.data.extend_from_slice(&next.data);
+        Ok(true)
+    }
+
+    pub fn decoder(&self) -> &BlockDecoder {
+        &self.decoder
     }
 
     /// Deconstructs itself into its internal reader
@@ -145,13 +175,10 @@ impl<R: Read> Iterator for Reader<R> {
     type Item = PolarsResult<RecordBatchT<Box<dyn Array>>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let fields = &self.fields;
-        let avro_fields = &self.avro_fields;
-        let projection = &self.projection;
-
+        let decoder = &self.decoder;
         self.iter
             .next()
             .transpose()
-            .map(|maybe_block| deserialize(maybe_block?, fields, avro_fields, projection))
+            .map(|maybe_block| decoder.decode(maybe_block?))
     }
 }

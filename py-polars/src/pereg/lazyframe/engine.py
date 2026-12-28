@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from functools import partial
 from typing import IO, TYPE_CHECKING, Any, ClassVar, Literal, overload
 
+from pereg import _deferred
 from pereg._dependencies import import_optional
 from pereg._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
 from pereg._utils.unstable import issue_unstable_warning
@@ -407,7 +408,17 @@ class _LocalEngine(Engine):
 
         if post_opt_callback is not None:
             callback = post_opt_callback
+        if callback is None and not optimizations._pyoptflags.query_monitoring:
+            return _deferred.collect_query(ldf, self.name)
         return wrap_df(ldf.collect(self.name, callback))
+
+    def _collect_in_memory(
+        self, lf: LazyFrame, optimizations: QueryOptFlags
+    ) -> DataFrame:
+        """Collect `lf` into memory, also if the result is large."""
+        optimizations = self._with_monitoring(optimizations)
+        ldf = lf._ldf.with_optimizations(optimizations._pyoptflags)
+        return wrap_df(ldf.collect(self.name, None))
 
     def collect_async(
         self,

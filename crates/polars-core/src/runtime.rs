@@ -229,3 +229,4 @@ pub static THREAD_POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
 });
 
 pub use polars_async::ASYNC;
+pub use polars_async::executor::{busy_elsewhere, waiting_elsewhere};

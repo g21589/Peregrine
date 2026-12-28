@@ -29,6 +29,17 @@ impl PySeries {
         series_to_numpy(py, &self.series.read(), writable, allow_copy)
     }
 
+    /// Like `to_numpy`, for a Series with one chunk whose values nothing else uses: the array can
+    /// be writable without copying them.
+    fn to_numpy_owned(&self, py: Python<'_>, writable: bool) -> PyResult<Py<PyAny>> {
+        let s = self.series.read();
+        let is_view = dtype_supports_view(s.dtype()) && !series_contains_null(&s);
+        if is_view && s.n_chunks() == 1 && !s.is_empty() {
+            return Ok(series_to_numpy_view_recursive(py, s.clone(), writable));
+        }
+        series_to_numpy(py, &s, writable, true)
+    }
+
     /// Create a view of the data as a NumPy ndarray.
     ///
     /// WARNING: The resulting view will show the underlying value for nulls,

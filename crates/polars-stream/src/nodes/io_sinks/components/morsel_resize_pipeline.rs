@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use polars_async::primitives::connector;
-use polars_async::primitives::wait_group::WaitToken;
 use polars_core::frame::DataFrame;
 use polars_core::schema::Schema;
 use polars_error::PolarsResult;
@@ -10,9 +9,9 @@ use polars_utils::IdxSize;
 use polars_utils::calc_morsel_split::PartSizesIter;
 use polars_utils::index::idxsize_to_u64;
 
-use crate::morsel::Morsel;
+use crate::morsel::{ConsumeToken, Morsel};
 use crate::nodes::io_sinks::components::df_with_offset::DfWithOffset;
-use crate::nodes::io_sinks::components::sink_morsel::SinkMorsel;
+use crate::nodes::io_sinks::components::sink_morsel::{SinkMorsel, SinkMorselPermit};
 use crate::nodes::io_sinks::components::size::{RowCountAndSize, TargetSinkMorselSize};
 
 /// Splits large morsels / combines small morsels.
@@ -47,10 +46,12 @@ impl MorselResizePipeline {
         let mut num_rows_to_take_iter = PartSizesIter::default();
         // Note: Lengths are reversed as we pop from this.
         let mut next_chunk_lengths: Vec<usize> = vec![];
-        let mut wait_token: Option<WaitToken> = None;
+        let mut wait_token = None;
 
         loop {
-            let df_to_send = if let Some(num_rows_to_take) = num_rows_to_take_iter.next() {
+            let (df_to_send, consume_token) = if let Some(num_rows_to_take) =
+                num_rows_to_take_iter.next()
+            {
                 take_n_rows_from_buffered(Arc::clone(&schema), &mut buffered_rows, num_rows_to_take)
             } else if let Some(n_rows) = next_chunk_lengths.pop() {
                 let next_chunk_size = logical_received_size
@@ -86,12 +87,10 @@ impl MorselResizePipeline {
                 // Force num_bytes to match.
                 logical_received_size = physical_received_size;
 
-                let df: DataFrame;
-                drop(wait_token.take());
-
-                let sf;
-                (sf, _, _, wait_token) = morsel.into_inner();
-                df = sf.into_df().await;
+                let mut morsel = morsel;
+                wait_token = morsel.take_wait_token();
+                let consume_token = morsel.take_consume_token();
+                let df = morsel.into_df().await;
 
                 if df.height() == 0 {
                     continue;
@@ -111,7 +110,11 @@ impl MorselResizePipeline {
                     next_chunk_lengths.push(df.height());
                 }
 
-                buffered_rows.push_back(DfWithOffset::new(df));
+                // Rows that wait for others to be enough must not keep these from coming.
+                for buffered in &mut buffered_rows {
+                    drop(std::mem::take(&mut buffered.consume_token));
+                }
+                buffered_rows.push_back(DfWithOffset::new(df, consume_token));
 
                 continue;
             } else {
@@ -147,7 +150,10 @@ impl MorselResizePipeline {
                 .unwrap();
 
             if morsel_tx
-                .send(SinkMorsel::new(df_to_send, morsel_permit))
+                .send(SinkMorsel::new(
+                    df_to_send,
+                    SinkMorselPermit::new(morsel_permit, consume_token),
+                ))
                 .await
                 .is_err()
             {
@@ -163,15 +169,18 @@ impl MorselResizePipeline {
     }
 }
 
+/// Also returns the token of the last buffered morsel, if all rows come from it and it has no more.
+///
 /// # Panics
 /// Panics if `n_rows` is greater than the total number of rows in `buffered_rows`.
 fn take_n_rows_from_buffered(
     schema: Arc<Schema>,
     buffered_rows: &mut VecDeque<DfWithOffset>,
     mut n_rows: u64,
-) -> DataFrame {
+) -> (DataFrame, ConsumeToken) {
     if n_rows == 0 {
-        return DataFrame::empty_with_arc_schema(schema);
+        let df = DataFrame::empty_with_arc_schema(schema);
+        return (df, ConsumeToken::default());
     }
 
     let mut stacked_df: Option<DataFrame> = None;
@@ -179,14 +188,17 @@ fn take_n_rows_from_buffered(
     while n_rows != 0 {
         let next_df = buffered_rows.front_mut().unwrap();
 
-        let next_df = if next_df.height() as u64 > n_rows {
-            next_df.split_off_front(n_rows as usize)
+        let (next_df, token) = if next_df.height() as u64 > n_rows {
+            let df = next_df.split_off_front(n_rows as usize);
+            (df, ConsumeToken::default())
         } else {
-            buffered_rows.pop_front().unwrap().into_df()
+            let mut next_df = buffered_rows.pop_front().unwrap();
+            let token = std::mem::take(&mut next_df.consume_token);
+            (next_df.into_df(), token)
         };
 
         if next_df.height() as u64 == n_rows && stacked_df.is_none() {
-            return next_df;
+            return (next_df, token);
         }
 
         let next_df_height = next_df.height();
@@ -201,5 +213,5 @@ fn take_n_rows_from_buffered(
         n_rows -= next_df_height as u64;
     }
 
-    stacked_df.unwrap()
+    (stacked_df.unwrap(), ConsumeToken::default())
 }

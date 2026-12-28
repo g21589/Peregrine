@@ -240,10 +240,10 @@ is_in = ["polars-plan/is_in", "polars-ops/is_in", "polars-expr/is_in", "polars-s
 repeat_by = ["polars-expr/repeat_by"]
 round_series = ["polars-expr/round_series", "polars-ops/round_series"]
 is_first_distinct = ["polars-expr/is_first_distinct", "polars-stream?/is_first_distinct"]
-is_last_distinct = ["polars-expr/is_last_distinct"]
+is_last_distinct = ["polars-expr/is_last_distinct", "polars-stream?/is_last_distinct"]
 is_between = ["polars-expr/is_between"]
 is_close = ["polars-expr/is_close"]
-is_unique = ["polars-expr/is_unique"]
+is_unique = ["polars-expr/is_unique", "polars-stream?/is_unique"]
 cross_join = ["polars-plan/cross_join", "polars-ops/cross_join"]
 asof_join = [
   "polars-plan/asof_join",
@@ -254,7 +254,7 @@ asof_join = [
 ]
 iejoin = ["polars-plan/iejoin", "polars-ops/iejoin", "polars-stream/iejoin"]
 business = ["polars-expr/business"]
-concat_str = ["polars-expr/concat_str"]
+concat_str = ["polars-expr/concat_str", "polars-stream?/concat_str"]
 range = [
   "polars-expr/range",
   "polars-stream?/range",
@@ -262,18 +262,19 @@ range = [
 mode = ["polars-expr/mode", "polars-stream?/mode"]
 cum_agg = ["polars-expr/cum_agg", "polars-stream?/cum_agg"]
 interpolate = ["polars-expr/interpolate", "polars-stream?/interpolate"]
-interpolate_by = ["polars-expr/interpolate_by"]
+interpolate_by = ["polars-expr/interpolate_by", "polars-stream?/interpolate_by"]
 rolling_window = [
   "polars-expr/rolling_window",
   "polars-stream?/rolling_window",
 ]
 rolling_window_by = [
   "polars-expr/rolling_window_by",
+  "polars-stream?/rolling_window_by",
   "polars-time/rolling_window_by",
 ]
-rank = ["polars-expr/rank"]
+rank = ["polars-expr/rank", "polars-stream?/rank"]
 diff = ["polars-expr/diff", "polars-stream?/diff"]
-pct_change = ["polars-expr/pct_change"]
+pct_change = ["polars-expr/pct_change", "polars-stream?/pct_change"]
 moment = ["polars-expr/moment", "polars-ops/moment", "polars-stream?/moment"]
 abs = ["polars-expr/abs"]
 random = ["polars-expr/random", "polars-stream?/random"]
@@ -286,7 +287,7 @@ dynamic_group_by = [
   "polars-stream?/dynamic_group_by",
 ]
 ewma = ["polars-expr/ewma", "polars-stream?/ewma"]
-ewma_by = ["polars-expr/ewma_by"]
+ewma_by = ["polars-expr/ewma_by", "polars-stream?/ewma_by"]
 dot_diagram = ["polars-plan/dot_diagram"]
 diagonal_concat = []
 unique_counts = ["polars-expr/unique_counts"]

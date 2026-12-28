@@ -26,6 +26,8 @@ pub mod cross_join;
 pub mod equi_join;
 pub mod in_memory;
 pub mod merge_join;
+#[cfg(feature = "asof_join")]
+pub mod partitioned_asof_join;
 #[cfg(feature = "iejoin")]
 pub mod range_join;
 mod runtime_filter;

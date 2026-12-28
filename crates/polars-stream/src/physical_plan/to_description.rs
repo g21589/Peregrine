@@ -330,6 +330,18 @@ pub fn phys_props(
             },
             vec![input.node],
         ),
+        PhysNodeKind::FunctionBy {
+            input,
+            needed,
+            format_str,
+            ..
+        } => (
+            PhysicalPropsDescription::FunctionBy {
+                name: format_str.clone(),
+                needed_rows: needed.to_string(),
+            },
+            vec![input.node],
+        ),
         PhysNodeKind::SortedGroupBy {
             input,
             key,
@@ -398,6 +410,14 @@ pub fn phys_props(
             PhysicalPropsDescription::Repeat,
             vec![value.node, repeats.node],
         ),
+        #[cfg(feature = "random")]
+        PhysNodeKind::Sample { input, options } => (
+            PhysicalPropsDescription::Sample {
+                size: format!("{:?}", options.size).to_lowercase(),
+                with_replacement: options.with_replacement,
+            },
+            vec![input.node],
+        ),
         PhysNodeKind::GatherEvery {
             input, n, offset, ..
         } => (
@@ -421,6 +441,29 @@ pub fn phys_props(
         ),
         PhysNodeKind::Rle(input, ..) => (PhysicalPropsDescription::Rle, vec![input.node]),
         PhysNodeKind::RleId(input, ..) => (PhysicalPropsDescription::RleId, vec![input.node]),
+        #[cfg(feature = "rank")]
+        PhysNodeKind::Rank { input, options } => (
+            PhysicalPropsDescription::Rank {
+                method: format!("{:?}", options.method).to_lowercase(),
+                descending: options.descending,
+            },
+            vec![input.node],
+        ),
+        #[cfg(feature = "range")]
+        PhysNodeKind::Range {
+            input, function, ..
+        } => (
+            PhysicalPropsDescription::Range {
+                function: function.to_string(),
+            },
+            vec![input.node],
+        ),
+        PhysNodeKind::Quantile { input, quantiles } => (
+            PhysicalPropsDescription::Quantile {
+                quantiles: quantiles.fractions.clone(),
+            },
+            vec![input.node],
+        ),
         PhysNodeKind::SortedUnique { input, keys, .. } => (
             PhysicalPropsDescription::SortedUnique {
                 keys: keys.iter().map(ToString::to_string).collect(),
@@ -664,12 +707,25 @@ pub fn phys_props(
             input_left,
             input_right,
             ..
+        }
+        | PhysNodeKind::PartitionedAsOfJoin {
+            input_left,
+            input_right,
+            ..
         } => (
             PhysicalPropsDescription::Other,
             vec![input_left.node, input_right.node],
         ),
         #[cfg(feature = "asof_join")]
         PhysNodeKind::AsOfJoin {
+            input_left,
+            input_right,
+            left_on,
+            right_on,
+            args,
+            ..
+        }
+        | PhysNodeKind::PartitionedAsOfJoin {
             input_left,
             input_right,
             left_on,
@@ -739,6 +795,12 @@ pub fn phys_props(
             vec![input_left.node, input_right.node],
         ),
         PhysNodeKind::Reverse { input } => (PhysicalPropsDescription::Reverse, vec![input.node]),
+        PhysNodeKind::IntoOneRow { input, kind } => (
+            PhysicalPropsDescription::IntoOneRow {
+                function: kind.name().to_string(),
+            },
+            vec![input.node],
+        ),
         PhysNodeKind::InMemoryJoin {
             input_left,
             input_right,
@@ -897,6 +959,17 @@ pub fn phys_props(
                 closed_window: fmt_from_static_str(closed),
                 slice: slice.map(|s| (s.positive_offset() as u64, s.len())),
                 aggs: fmt_exprs(aggs, expr_arena),
+            },
+            vec![input.node],
+        ),
+        PhysNodeKind::PartitionedDistinct {
+            input,
+            keys,
+            output,
+        } => (
+            PhysicalPropsDescription::PartitionedDistinct {
+                keys: keys.iter().map(ToString::to_string).collect(),
+                output: output.to_string(),
             },
             vec![input.node],
         ),

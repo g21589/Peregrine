@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use polars_async::primitives::wait_group::WaitGroup;
 
 use super::compute_node_prelude::*;
-use crate::morsel::{MorselSeq, SourceToken, get_ideal_morsel_size};
+use crate::morsel::{InFlightLimit, MorselSeq, SourceToken, get_ideal_morsel_size};
 
 #[derive(Debug)]
 pub struct InMemorySourceNode {
@@ -98,11 +98,13 @@ impl ComputeNode for InMemorySourceNode {
         let morsel_size = self.morsel_size;
 
         // TODO: can this just be serial, using the work distributor?
+        let limit = InFlightLimit::default_size(senders.len());
         spawn_in_memory_senders(
             scope,
             senders,
             &self.seq,
             self.seq_offset,
+            limit,
             move |seq| {
                 let df = source.slice((seq as usize * morsel_size, morsel_size));
                 // TODO: remove this 'always send at least one morsel'
@@ -122,12 +124,14 @@ pub fn in_memory_morsel_size(len: usize, num_pipelines: usize) -> usize {
 }
 
 /// Spawns a task for every sender. Each task takes the next sequence number from `seq` and sends
-/// the frame that `get_df` gives for it, until `get_df` gives `None`.
+/// the frame that `get_df` gives for it, until `get_df` gives `None`. `limit` is how many of these
+/// frames can be on their way.
 pub fn spawn_in_memory_senders<'env, 's, F, Fut>(
     scope: &'s TaskScope<'s, 'env>,
     senders: Vec<PortSender>,
     seq: &'s AtomicU64,
     seq_offset: MorselSeq,
+    limit: usize,
     get_df: F,
     join_handles: &mut Vec<JoinHandle<PolarsResult<()>>>,
 ) where
@@ -135,11 +139,14 @@ pub fn spawn_in_memory_senders<'env, 's, F, Fut>(
     Fut: Future<Output = PolarsResult<Option<DataFrame>>> + Send + 's,
 {
     let source_token = SourceToken::new();
-    for mut send in senders {
+    let limits = InFlightLimit::for_senders(senders.len(), limit);
+    for (mut send, mut limit) in senders.into_iter().zip(limits) {
         let source_token = source_token.clone();
         join_handles.push(scope.spawn_task(TaskPriority::Low, async move {
             let wait_group = WaitGroup::default();
             loop {
+                // Before the number is taken, so that the first morsels have the permits.
+                let permit = limit.acquire().await;
                 let seq = seq.fetch_add(1, Ordering::Relaxed);
                 let Some(df) = get_df(seq).await? else {
                     break;
@@ -148,6 +155,7 @@ pub fn spawn_in_memory_senders<'env, 's, F, Fut>(
                 let morsel_seq = MorselSeq::new(seq).offset_by(seq_offset);
                 let mut morsel = Morsel::new_unregistered(df, morsel_seq, source_token.clone());
                 morsel.set_consume_token(wait_group.token());
+                morsel.set_permit(permit);
                 if send.send(morsel).await.is_err() {
                     break;
                 }

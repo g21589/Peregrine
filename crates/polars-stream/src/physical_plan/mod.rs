@@ -11,9 +11,11 @@ use polars_core::frame::DataFrame;
 ))]
 use polars_core::prelude::DataType;
 use polars_core::prelude::{
-    IdxSize, InitHashMaps, PlHashMap, PlHashSet, PlIndexMap, SortMultipleOptions,
+    IdxSize, InitHashMaps, PlHashMap, PlHashSet, PlIndexMap, PlIndexSet, SortMultipleOptions,
 };
 use polars_core::schema::{Schema, SchemaRef};
+#[cfg(feature = "rank")]
+use polars_defs::expr::RankOptions;
 use polars_defs::join::JoinArgs;
 use polars_error::PolarsResult;
 use polars_expr::hash_keys::KeyRange;
@@ -32,7 +34,7 @@ use polars_plan::dsl::{
 };
 use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::plans::hive::HivePartitionsDf;
-use polars_plan::plans::options::{InMemoryAggregation, JoinTypeOptionsIR, RuntimeFilter};
+use polars_plan::plans::options::{GroupbyOptionsIR, JoinTypeOptionsIR, RuntimeFilter};
 use polars_plan::plans::{
     AExpr, DataFrameUdf, DynamicPred, FunctionArgMap, IR, IRAggExpr, IRFunctionExpr,
 };
@@ -42,6 +44,7 @@ use crate::compressed_table::CompressedTable;
 
 mod fmt;
 mod io;
+mod lower_distinct;
 mod lower_expr;
 mod lower_group_by;
 mod lower_ir;
@@ -91,11 +94,16 @@ pub fn adds_floats(expr: &AExpr) -> bool {
         _ => false,
     }
 }
+use crate::nodes::function_by::NeededRows;
+use crate::nodes::into_one_row::OneRowKind;
 use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::ForbidExtraColumns;
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
+use crate::nodes::partitioned_distinct::DistinctOutput;
 use crate::nodes::rolling_fixed_window::RollingFixedWindow;
 use crate::nodes::rows_per_group::RowsPerGroup;
+use crate::nodes::sort::SortOutput;
+use crate::nodes::sort::quantile::Quantiles;
 use crate::physical_plan::lower_expr::ExprCache;
 
 slotmap::new_key_type! {
@@ -247,6 +255,12 @@ pub enum PhysNodeKind {
         input: PhysStream,
     },
 
+    /// Puts all values of the only column into one.
+    IntoOneRow {
+        input: PhysStream,
+        kind: OneRowKind,
+    },
+
     NegativeSlice {
         input: PhysStream,
         offset_from_end: usize,
@@ -331,11 +345,22 @@ pub enum PhysNodeKind {
         /// The names of the key columns in the input and in the output.
         keys: Vec<(PlSmallStr, PlSmallStr)>,
         aggs: Vec<ExprIR>,
-        in_memory: Option<InMemoryAggregation>,
+        /// The slice in there is not applied.
+        options: Arc<GroupbyOptionsIR>,
         /// Set if the aggregations read no other rows.
         rows_per_group: Option<RowsPerGroup>,
+        /// An inclusive value range per key, or empty.
+        key_ranges: Vec<KeyRange>,
         /// As in `InMemoryMap`.
         format_str: Option<String>,
+    },
+
+    /// Compares the keys of each row with those of all others, one hash partition after the other.
+    /// The input has columns that can be stored.
+    PartitionedDistinct {
+        input: PhysStream,
+        keys: Vec<PlSmallStr>,
+        output: DistinctOutput,
     },
 
     /// Evaluates window expressions that share one partitioning and appends them to the input
@@ -366,6 +391,16 @@ pub enum PhysNodeKind {
         arg_map: Option<FunctionArgMap>,
         output_name: PlSmallStr,
         format_str: Option<String>,
+    },
+
+    /// Applies `func` to the two columns of `input`, where the output of each row depends on the
+    /// rows around it by the values of the second one.
+    FunctionBy {
+        input: PhysStream,
+        func: Arc<dyn ColumnsUdf>,
+        needed: NeededRows,
+        output_name: PlSmallStr,
+        format_str: String,
     },
 
     /// Applies `func` to batches of consecutive rows, where the output of each row only depends
@@ -416,6 +451,29 @@ pub enum PhysNodeKind {
         sort_options: SortMultipleOptions,
         /// (projected columns, num_input_columns).
         projection: Option<(Vec<PlSmallStr>, usize)>,
+        output: SortOutput,
+    },
+
+    /// Replaces the only column by its ranks.
+    #[cfg(feature = "rank")]
+    Rank {
+        input: PhysStream,
+        options: RankOptions,
+    },
+
+    /// Makes the values of a range from its arguments, which are the columns of the input.
+    #[cfg(feature = "range")]
+    Range {
+        input: PhysStream,
+        function: polars_plan::plans::IRRangeFunction,
+        /// Computes all values at once.
+        expr: ExprIR,
+    },
+
+    /// Aggregates the only column to its quantiles.
+    Quantile {
+        input: PhysStream,
+        quantiles: Quantiles,
     },
 
     TopK {
@@ -436,6 +494,13 @@ pub enum PhysNodeKind {
     CumAgg {
         input: PhysStream,
         kind: crate::nodes::cum_agg::CumAggKind,
+    },
+
+    /// Takes random rows.
+    #[cfg(feature = "random")]
+    Sample {
+        input: PhysStream,
+        options: crate::nodes::gather::sample::SampleOptions,
     },
 
     // Parameter is the input stream
@@ -645,6 +710,18 @@ pub enum PhysNodeKind {
         args: JoinArgs,
     },
 
+    /// An asof join with `by` columns that are not sorted, one hash partition of them after the
+    /// other. The slice in `args` is not applied.
+    PartitionedAsOfJoin {
+        input_left: PhysStream,
+        input_right: PhysStream,
+        left_on: PlSmallStr,
+        right_on: PlSmallStr,
+        /// The names in the output of the columns from the right side.
+        right_names: PlIndexSet<PlSmallStr>,
+        args: JoinArgs,
+    },
+
     #[cfg(feature = "iejoin")]
     RangeJoin {
         input_left: PhysStream,
@@ -768,6 +845,7 @@ fn _visit_nodes_impl(
             | PhysNodeKind::Reduce { input, .. }
             | PhysNodeKind::StreamingSlice { input, .. }
             | PhysNodeKind::Reverse { input }
+            | PhysNodeKind::IntoOneRow { input, .. }
             | PhysNodeKind::NegativeSlice { input, .. }
             | PhysNodeKind::Filter { input, .. }
             | PhysNodeKind::SimpleProjection { input, .. }
@@ -777,11 +855,14 @@ fn _visit_nodes_impl(
             | PhysNodeKind::PartitionedSink { input, .. }
             | PhysNodeKind::InMemoryMap { input, .. }
             | PhysNodeKind::PartitionedGroupBy { input, .. }
+            | PhysNodeKind::PartitionedDistinct { input, .. }
             | PhysNodeKind::Window { input, .. }
             | PhysNodeKind::SortedGroupBy { input, .. }
             | PhysNodeKind::Map { input, .. }
             | PhysNodeKind::RollingFixedWindowFunction { input, .. }
+            | PhysNodeKind::FunctionBy { input, .. }
             | PhysNodeKind::Sort { input, .. }
+            | PhysNodeKind::Quantile { input, .. }
             | PhysNodeKind::Multiplexer { input }
             | PhysNodeKind::GroupByChoice { input, .. }
             | PhysNodeKind::GatherEvery { input, .. }
@@ -792,6 +873,22 @@ fn _visit_nodes_impl(
             | PhysNodeKind::SortedUnique { input, .. }
             | PhysNodeKind::PeakMinMax { input, .. }
             | PhysNodeKind::IsSorted { input, .. } => {
+                rec!(input.node);
+                visit_input(input);
+            },
+
+            #[cfg(feature = "range")]
+            PhysNodeKind::Range { input, .. } => {
+                rec!(input.node);
+                visit_input(input);
+            },
+            #[cfg(feature = "random")]
+            PhysNodeKind::Sample { input, .. } => {
+                rec!(input.node);
+                visit_input(input);
+            },
+            #[cfg(feature = "rank")]
+            PhysNodeKind::Rank { input, .. } => {
                 rec!(input.node);
                 visit_input(input);
             },
@@ -861,6 +958,11 @@ fn _visit_nodes_impl(
                 ..
             }
             | PhysNodeKind::AsOfJoin {
+                input_left,
+                input_right,
+                ..
+            }
+            | PhysNodeKind::PartitionedAsOfJoin {
                 input_left,
                 input_right,
                 ..
@@ -1067,15 +1169,15 @@ fn split_multiplexers(
 /// with a fused predicate still gathers the columns the predicate reads to evaluate it, but does
 /// not output them. Returns whether it was fused.
 fn fuse_drop_into_join(node: &mut PhysNode, columns: &PlIndexMap<PlSmallStr, PlSmallStr>) -> bool {
-    if !matches!(
-        node.kind(),
+    match node.kind() {
         PhysNodeKind::EquiJoin { .. }
-            | PhysNodeKind::SemiAntiJoin {
-                output_bool: false,
-                ..
-            }
-    ) {
-        return false;
+        | PhysNodeKind::SemiAntiJoin {
+            output_bool: false, ..
+        } => {},
+        // This join has to look up some columns.
+        PhysNodeKind::PartitionedAsOfJoin { right_names, .. }
+            if columns.keys().any(|name| right_names.contains(name)) => {},
+        _ => return false,
     }
 
     // The join outputs its columns in a fixed order.
@@ -1094,17 +1196,16 @@ fn fuse_drop_into_join(node: &mut PhysNode, columns: &PlIndexMap<PlSmallStr, PlS
 
     let schema = Arc::new(schema.try_project(columns.keys()).unwrap());
     let pre_projection_schema = std::mem::replace(node.output_schema_mut(0), schema);
-    let (PhysNodeKind::EquiJoin {
+    if let PhysNodeKind::EquiJoin {
         pre_drop_schema, ..
     }
     | PhysNodeKind::SemiAntiJoin {
         pre_drop_schema, ..
-    }) = node.kind_mut()
-    else {
-        unreachable!()
-    };
-    // Only the first drop's input schema matters: what a fused predicate reads is in it.
-    pre_drop_schema.get_or_insert(pre_projection_schema);
+    } = node.kind_mut()
+    {
+        // Only the first drop's input schema matters: what a fused predicate reads is in it.
+        pre_drop_schema.get_or_insert(pre_projection_schema);
+    }
     true
 }
 

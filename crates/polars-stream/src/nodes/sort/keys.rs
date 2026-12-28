@@ -9,10 +9,9 @@ use std::cmp::Ordering;
 use polars_arrow::array::{BinaryArray, BinaryViewArray, PrimitiveArray, Utf8ViewArray};
 use polars_arrow::bitmap::Bitmap;
 use polars_compute::cast::binary_to_binview;
-use polars_core::prelude::{Column, DataType};
+use polars_core::prelude::{Column, DataType, Series};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
-use polars_utils::sync::SyncPtr;
 use polars_utils::total_ord::{canonical_f32, canonical_f64};
 use rayon::prelude::*;
 
@@ -116,23 +115,22 @@ impl KeyPart {
         self.validity.as_ref().is_some_and(|v| !v.get_bit(i))
     }
 
-    fn compare(&self, i: usize, other: &Self, j: usize) -> Ordering {
-        match (&self.values, &other.values) {
-            (KeyValues::Ints(a), KeyValues::Ints(b)) => a[i].cmp(&b[j]),
-            (KeyValues::Floats(a), KeyValues::Floats(b)) => order_f64(a[i]).cmp(&order_f64(b[j])),
-            (KeyValues::Bytes(a), KeyValues::Bytes(b)) => a.value(i).cmp(b.value(j)),
-            _ => unreachable!(),
+    fn compare(&self, i: usize, j: usize) -> Ordering {
+        match &self.values {
+            KeyValues::Ints(values) => values[i].cmp(&values[j]),
+            KeyValues::Floats(values) => order_f64(values[i]).cmp(&order_f64(values[j])),
+            KeyValues::Bytes(values) => values.value(i).cmp(values.value(j)),
         }
     }
 }
 
 /// Equal floats give equal integers, and NaN gives the largest one.
-fn order_f64(value: f64) -> u64 {
+pub fn order_f64(value: f64) -> u64 {
     let bits = value.to_bits() as i64;
     ((bits ^ ((bits >> 63) as u64 >> 1) as i64) as u64) ^ (1 << 63)
 }
 
-fn order_f32(value: f32) -> u64 {
+pub fn order_f32(value: f32) -> u64 {
     let bits = canonical_f32(value).to_bits() as i32;
     (((bits ^ ((bits >> 31) as u32 >> 1) as i32) as u32) ^ (1 << 31)) as u64
 }
@@ -526,6 +524,181 @@ impl PartLayout {
     }
 }
 
+/// Numbers for the values of a column that are in some range, in their order.
+pub struct ValueNumbers {
+    first: FirstValue,
+    len: usize,
+}
+
+/// The value that has the number 0. The next ones follow without gaps.
+enum FirstValue {
+    /// As in [`KeyPart`].
+    Integer(u64),
+    /// A decimal number as an integer.
+    Decimal(i64, Decimals),
+}
+
+/// A value of a key column.
+pub trait KeyValue: Copy {
+    /// The value for which a [`KeyPart`] has this integer, or [`order_f64`] gives it.
+    fn from_ordered(integer: u64) -> Self;
+    /// The value with these decimals.
+    fn from_decimal(value: f64) -> Self;
+}
+
+macro_rules! key_value {
+    ($t:ty, $f:expr) => {
+        impl KeyValue for $t {
+            fn from_ordered(integer: u64) -> Self {
+                $f(integer)
+            }
+
+            fn from_decimal(_: f64) -> Self {
+                unreachable!()
+            }
+        }
+    };
+}
+
+key_value!(u8, |v| v as u8);
+key_value!(u16, |v| v as u16);
+key_value!(u32, |v| v as u32);
+key_value!(u64, |v| v);
+key_value!(i8, |v| (v ^ (1 << 63)) as i8);
+key_value!(i16, |v| (v ^ (1 << 63)) as i16);
+key_value!(i32, |v| (v ^ (1 << 63)) as i32);
+key_value!(i64, |v| (v ^ (1 << 63)) as i64);
+
+impl KeyValue for f64 {
+    fn from_ordered(integer: u64) -> Self {
+        let bits = (integer ^ (1 << 63)) as i64;
+        f64::from_bits((bits ^ ((bits >> 63) as u64 >> 1) as i64) as u64)
+    }
+
+    fn from_decimal(value: f64) -> Self {
+        value
+    }
+}
+
+impl ValueNumbers {
+    /// Gives so many values a number: those of the range, which is that of some of the values, and
+    /// others around it. Returns `None` if these are not at least twice as many as in the range,
+    /// or if the values are not integers or decimal numbers.
+    pub fn around(range: &PartRange, len: usize) -> Option<Self> {
+        // Most columns that have few negative values or none have more large values.
+        let room_before = |last: u64| (last < len as u64 / 2).then(|| (len as u64 - last) / 8);
+        let first = match range.values.as_ref()? {
+            ValueRange::Ints(min, max) => {
+                FirstValue::Integer(min.saturating_sub(room_before(max - min)?))
+            },
+            ValueRange::Floats(min, max, Some(decimals)) => {
+                let (min, max) = (decimals.to_integer(*min), decimals.to_integer(*max));
+                let room_before = room_before((max - min) as u64)?;
+                FirstValue::Decimal(min - room_before as i64, *decimals)
+            },
+            _ => return None,
+        };
+        Some(Self { first, len })
+    }
+
+    /// Gives no value a number.
+    pub fn none() -> Self {
+        Self {
+            first: FirstValue::Integer(0),
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Adds the rows of a physical column to the counts of their values. Those without a number go
+    /// to `others`, as integers of the same order. Leaves out nulls.
+    pub fn count(&self, values: &Series, counts: &mut [IdxSize], others: &mut Vec<u64>) {
+        let counts = &mut counts[..self.len];
+        macro_rules! count {
+            ($t:ty, $number:expr, $to_ordered:expr) => {
+                for array in values.chunks() {
+                    let array: &PrimitiveArray<$t> = array.as_any().downcast_ref().unwrap();
+                    let mut add = |value: $t| match $number(value).and_then(|n| counts.get_mut(n)) {
+                        Some(count) => *count += 1,
+                        None => others.push($to_ordered(value)),
+                    };
+                    match array.validity().filter(|v| v.unset_bits() > 0) {
+                        None => array.values().iter().for_each(|v| add(*v)),
+                        Some(validity) => {
+                            let values = array.values().as_slice();
+                            validity.true_idx_iter().for_each(|i| add(values[i]))
+                        },
+                    }
+                }
+            };
+        }
+        match self.first {
+            FirstValue::Integer(first) => {
+                macro_rules! integers {
+                    ($t:ty, $to_ordered:expr) => {
+                        count!(
+                            $t,
+                            |v: $t| Some($to_ordered(v).wrapping_sub(first) as usize),
+                            $to_ordered
+                        )
+                    };
+                }
+                match values.dtype() {
+                    DataType::UInt8 => integers!(u8, |v| v as u64),
+                    DataType::UInt16 => integers!(u16, |v| v as u64),
+                    DataType::UInt32 => integers!(u32, |v| v as u64),
+                    DataType::UInt64 => integers!(u64, |v| v),
+                    DataType::Int8 => integers!(i8, |v| (v as i64 as u64) ^ (1 << 63)),
+                    DataType::Int16 => integers!(i16, |v| (v as i64 as u64) ^ (1 << 63)),
+                    DataType::Int32 => integers!(i32, |v| (v as i64 as u64) ^ (1 << 63)),
+                    DataType::Int64 => integers!(i64, |v| (v as u64) ^ (1 << 63)),
+                    dtype => unreachable!("{dtype} has no integers"),
+                }
+            },
+            FirstValue::Decimal(first, decimals) => {
+                let number = |v: f64| {
+                    let number = decimals.to_integer(v).wrapping_sub(first) as usize;
+                    decimals.is_exact(v).then_some(number)
+                };
+                count!(f64, number, |v| order_f64(canonical_f64(v)))
+            },
+        }
+    }
+
+    /// The value that has this number.
+    pub fn value<T: KeyValue>(&self, number: usize) -> T {
+        match self.first {
+            FirstValue::Integer(first) => T::from_ordered(first.wrapping_add(number as u64)),
+            FirstValue::Decimal(first, decimals) => {
+                T::from_decimal((first + number as i64) as f64 / decimals.factor())
+            },
+        }
+    }
+
+    /// The first number whose value is greater than a value without a number.
+    pub fn first_after(&self, ordered: u64) -> usize {
+        let is_before = |number: usize| match self.first {
+            FirstValue::Integer(first) => first
+                .checked_add(number as u64)
+                .is_some_and(|v| v < ordered),
+            FirstValue::Decimal(..) => order_f64(self.value(number)) < ordered,
+        };
+        let (mut start, mut end) = (0, self.len);
+        while start < end {
+            let middle = (start + end) / 2;
+            if is_before(middle) {
+                start = middle + 1;
+            } else {
+                end = middle;
+            }
+        }
+        start
+    }
+}
+
 /// The packed keys of a row above the number of the row.
 trait PackedRow: Copy + Ord + Send + Sync + Default {
     fn new(key: u128, row: u64, row_bits: u32) -> Self;
@@ -562,203 +735,87 @@ pub trait KeyBlocks: Sync {
     fn parts(&self, block: usize) -> Vec<KeyPart>;
 }
 
-/// The order of rows with equal keys.
-#[derive(Clone, Copy, PartialEq)]
-pub enum TieOrder {
-    /// As in the input.
-    Stable,
-    /// As the in-memory engine returns them if it sorts with Rayon's unstable sort.
-    RayonUnstable,
+/// Rows in the order of their keys. Those with equal keys are in their original order.
+pub struct SortedRows {
+    pub rows: Vec<IdxSize>,
+    /// Whether each row has the same keys as the one before it. Empty if this was not asked for.
+    pub is_tie: Vec<bool>,
 }
 
-/// Sorts the rows of all blocks and returns their numbers.
+/// Sorts rows by these parts of their keys. Also gets the ranges of all parts with the sort key
+/// that each belongs to.
 pub fn sort_rows(
-    blocks: &impl KeyBlocks,
+    parts: &[KeyPart],
+    height: usize,
     ranges: &[(&PartRange, &SortKey)],
-    tie_order: TieOrder,
-) -> Vec<IdxSize> {
-    let height: usize = blocks.heights().iter().sum();
+    find_ties: bool,
+) -> SortedRows {
     let row_bits = num_bits(height as u64).max(1);
     let layout = KeyLayout::new(ranges.iter().copied(), 128 - row_bits);
     if layout.num_bits() + row_bits <= 64 {
-        sort_packed::<u64>(blocks, ranges, &layout, row_bits, tie_order)
+        sort_packed::<u64>(parts, height, ranges, &layout, row_bits, find_ties)
     } else {
-        sort_packed::<u128>(blocks, ranges, &layout, row_bits, tie_order)
+        sort_packed::<u128>(parts, height, ranges, &layout, row_bits, find_ties)
     }
 }
 
-const ROWS_PER_TASK: usize = 1 << 17;
-
 fn sort_packed<R: PackedRow>(
-    blocks: &impl KeyBlocks,
+    parts: &[KeyPart],
+    height: usize,
     ranges: &[(&PartRange, &SortKey)],
     layout: &KeyLayout,
     row_bits: u32,
-    tie_order: TieOrder,
-) -> Vec<IdxSize> {
-    let heights = blocks.heights();
-    let mut offsets = Vec::with_capacity(heights.len());
-    let mut rows = vec![R::default(); heights.iter().sum()];
-    {
-        let mut slices = Vec::with_capacity(heights.len());
-        let (mut rest, mut offset) = (rows.as_mut_slice(), 0);
-        for height in heights {
-            let slice;
-            (slice, rest) = rest.split_at_mut(height);
-            slices.push(slice);
-            offsets.push(offset);
-            offset += height;
-        }
-        slices
-            .into_par_iter()
-            .zip(&offsets)
-            .enumerate()
-            .for_each(|(block, (rows, offset))| {
-                let keys = layout.pack(&blocks.parts(block), rows.len());
-                for (i, (row, key)) in rows.iter_mut().zip(keys).enumerate() {
-                    *row = R::new(key, (offset + i) as u64, row_bits);
-                }
-            });
-    }
+    find_ties: bool,
+) -> SortedRows {
+    let keys = layout.pack(parts, height).into_iter().enumerate();
+    let mut rows: Vec<R> = keys
+        .map(|(row, key)| R::new(key, row as u64, row_bits))
+        .collect();
     rows.par_sort_unstable();
 
     let has_same_bits = |a: &R, b: &R| a.has_same_key(*b, row_bits);
-    let has_ties = |is_tie: &(dyn Fn(&R, &R) -> bool + Sync)| {
-        rows.par_windows(2).any(|pair| is_tie(&pair[0], &pair[1]))
+    // The keys that were not packed completely.
+    let other_parts = &parts[layout.num_complete..];
+    let other_keys: Vec<_> = ranges[layout.num_complete..].iter().map(|r| r.1).collect();
+    let compare = |a: &R, b: &R| {
+        let (a, b) = (a.row(row_bits), b.row(row_bits));
+        compare_rows(other_parts, &other_keys, a, b)
     };
-    let mut other_keys = None;
-    if !has_ties(&has_same_bits) {
-        // All keys are different.
-    } else if layout.is_complete() {
-        if tie_order == TieOrder::RayonUnstable {
-            let items = reorder_ties(rows, row_bits, has_same_bits);
-            return items
-                .into_par_iter()
-                .map(|item| item as u32 as IdxSize)
-                .collect();
-        }
-    } else {
-        // Sorts rows that are equal in the bits that were packed by the rest of their keys.
-        let keys = &*other_keys.insert(OtherKeys::new(blocks, &offsets, ranges, layout));
+    if !layout.is_complete() {
         rows.par_chunk_by_mut(has_same_bits).for_each(|rows| {
             if rows.len() > 1 {
-                rows.par_sort_unstable_by(|a, b| {
-                    let (a, b) = (a.row(row_bits), b.row(row_bits));
-                    keys.compare(a, b).then(a.cmp(&b))
-                });
+                rows.par_sort_unstable_by(|a, b| compare(a, b).then(a.cmp(b)));
             }
         });
-        if tie_order == TieOrder::RayonUnstable {
-            let is_tie = |a: &R, b: &R| {
-                has_same_bits(a, b) && keys.compare(a.row(row_bits), b.row(row_bits)).is_eq()
-            };
-            if rows.par_windows(2).any(|pair| is_tie(&pair[0], &pair[1])) {
-                let items = reorder_ties(rows, row_bits, is_tie);
-                drop(other_keys);
-                return items
-                    .into_par_iter()
-                    .map(|item| item as u32 as IdxSize)
-                    .collect();
-            }
-        }
     }
-    drop(other_keys);
-    let numbers = rows.par_iter().map(|row| row.row(row_bits) as IdxSize);
-    numbers.collect()
-}
-
-/// Puts rows with equal keys in the order in which Rayon's unstable sort leaves them. That order
-/// only depends on the results of the comparisons, so it is enough to sort numbers that compare
-/// like the keys. Returns items that have the row in their lower 32 bits.
-fn reorder_ties<R: PackedRow>(
-    rows: Vec<R>,
-    row_bits: u32,
-    is_tie: impl Fn(&R, &R) -> bool + Sync,
-) -> Vec<u64> {
-    // The position of the first row that has the same keys identifies them.
-    let starts_group = |i: usize| i == 0 || !is_tie(&rows[i - 1], &rows[i]);
-    let num_tasks = rows.len().div_ceil(ROWS_PER_TASK);
-    let task_range = |task: usize| task * ROWS_PER_TASK..rows.len().min((task + 1) * ROWS_PER_TASK);
-    let mut group = 0;
-    let first_groups: Vec<usize> = (0..num_tasks)
-        .into_par_iter()
-        .map(|task| task_range(task).rev().find(|i| starts_group(*i)))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|last| {
-            let first = group;
-            group = last.unwrap_or(group);
-            first
-        })
-        .collect();
-
-    let mut items = vec![0u64; rows.len()];
-    let out = unsafe { SyncPtr::new(items.as_mut_ptr()) };
-    first_groups
-        .into_par_iter()
-        .enumerate()
-        .for_each(|(task, mut group)| {
-            for i in task_range(task) {
-                if starts_group(i) {
-                    group = i;
-                }
-                let row = rows[i].row(row_bits);
-                // SAFETY: every row occurs once.
-                unsafe {
-                    out.get()
-                        .add(row)
-                        .write(((group as u64) << 32) | row as u64)
-                };
-            }
-        });
-    drop(rows);
-    items.par_sort_unstable_by_key(|item| item >> 32);
-    items
-}
-
-/// The keys that were not packed completely.
-struct OtherKeys<'a> {
-    offsets: &'a [usize],
-    parts: Vec<Vec<KeyPart>>,
-    keys: Vec<&'a SortKey>,
-}
-
-impl<'a> OtherKeys<'a> {
-    fn new(
-        blocks: &impl KeyBlocks,
-        offsets: &'a [usize],
-        ranges: &[(&PartRange, &'a SortKey)],
-        layout: &KeyLayout,
-    ) -> Self {
-        let first = layout.num_complete;
-        Self {
-            offsets,
-            parts: (0..offsets.len())
-                .into_par_iter()
-                .map(|block| blocks.parts(block).split_off(first))
-                .collect(),
-            keys: ranges[first..].iter().map(|(_, key)| *key).collect(),
-        }
+    let is_tie = |i: usize| {
+        i > 0 && has_same_bits(&rows[i - 1], &rows[i]) && compare(&rows[i - 1], &rows[i]).is_eq()
+    };
+    SortedRows {
+        is_tie: if find_ties {
+            (0..rows.len()).map(is_tie).collect()
+        } else {
+            Vec::new()
+        },
+        rows: rows
+            .iter()
+            .map(|row| row.row(row_bits) as IdxSize)
+            .collect(),
     }
+}
 
-    fn compare(&self, a: usize, b: usize) -> Ordering {
-        let find = |row| {
-            let block = self.offsets.partition_point(|offset| *offset <= row) - 1;
-            (&self.parts[block], row - self.offsets[block])
+fn compare_rows(parts: &[KeyPart], keys: &[&SortKey], a: usize, b: usize) -> Ordering {
+    for (part, key) in parts.iter().zip(keys) {
+        let order = match (part.is_null(a), part.is_null(b)) {
+            (true, true) => Ordering::Equal,
+            (false, false) if key.descending => part.compare(b, a),
+            (false, false) => part.compare(a, b),
+            (a_is_null, _) if a_is_null == key.nulls_last => Ordering::Greater,
+            _ => Ordering::Less,
         };
-        let ((a_parts, i), (b_parts, j)) = (find(a), find(b));
-        for ((a, b), key) in a_parts.iter().zip(b_parts).zip(&self.keys) {
-            let order = match (a.is_null(i), b.is_null(j)) {
-                (true, true) => Ordering::Equal,
-                (false, false) if key.descending => b.compare(j, a, i),
-                (false, false) => a.compare(i, b, j),
-                (a_is_null, _) if a_is_null == key.nulls_last => Ordering::Greater,
-                _ => Ordering::Less,
-            };
-            if order.is_ne() {
-                return order;
-            }
+        if order.is_ne() {
+            return order;
         }
-        Ordering::Equal
     }
+    Ordering::Equal
 }

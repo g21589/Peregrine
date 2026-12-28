@@ -9,8 +9,10 @@ becomes an expression on the columns of the same DataFrame:
   parts and does not hold all of it.
 * Results of other operations that work row by row are computed at once, and are kept
   compressed if they are large.
-* Text can take much memory, so `n_unique`, `value_counts` and a few others go through
-  it without holding all of it.
+* Aggregations such as `max` and `sum` go through the values without holding all of
+  them. Sums of floats add up in the same order as in memory.
+* Text can take much memory, so `value_counts` and a few others go through it without
+  holding all of it.
 * Everything else reads the values into memory, and gives them to the method that Polars
   has for them. This includes all operations whose result could differ in any way, as in
   the last digits of a mean.
@@ -33,16 +35,27 @@ from pereg.datatypes import (
     Datetime,
     Duration,
     Enum,
+    Float16,
+    Float32,
     Float64,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
     Int128,
+    Null,
     Object,
     String,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
     UInt128,
 )
 from pereg.exceptions import PolarsError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from pereg import DataFrame, DataType, Expr, LazyFrame, Series
     from pereg._deferred import Deferred
@@ -126,8 +139,58 @@ class DeferredSeries:
         self._n_reads += 1
         return self._n_reads <= MAX_READS
 
+    def has_dropped(self, function: str) -> bool | None:
+        """
+        Return whether `drop_nulls` or `drop_nans` leaves out floating point values.
+
+        The chunks of its result decide the last digits of sums. If it leaves out
+        nothing, they stay the same, otherwise those of a plan differ from Polars.
+        """
+        if not self.dtype.is_float() or function not in ("drop_nulls", "drop_nans"):
+            return None
+        is_null = function == "drop_nulls"
+        dropped = self.expr.is_null() if is_null else self.expr.is_nan()
+        any_dropped: bool = _deferred.run(self._plan().select(dropped.any())).item()
+        return any_dropped
+
+    def values(self) -> PySeries | None:
+        """
+        Read or compute the values in one piece, or return `None`.
+
+        For operations that would put the chunks of the contents together, which takes
+        up the memory of the values twice.
+        """
+        if self.source._contents is not None or self.dtype == Object:
+            return None
+        plan = self.to_plan()
+        return plan._ldf.read_in_one_chunk(len(self))
+
+    def to_numpy(self, *, writable: bool, for_pandas: bool = False) -> Any:
+        """Convert numbers without holding them twice, or return `None`."""
+        if (
+            self.source._contents is not None
+            or not (self.dtype.is_integer() or self.dtype.is_float())
+            or self.dtype in (Int128, UInt128, Float16)
+        ):
+            return None
+        values, has_nulls = self.to_plan()._ldf.read_with_nan(len(self), not for_pandas)
+        # NumPy may write to values that have been copied.
+        return values.to_numpy_owned(
+            writable or has_nulls or not (for_pandas or self.is_single_chunk())
+        )
+
+    def is_single_chunk(self) -> bool:
+        if self.column is not None and self.source._rechunk:
+            return True
+        return self.to_plan()._ldf.is_single_chunk()
+
     def _run(self, plan: LazyFrame) -> Series:
-        return _deferred.match_chunks(_deferred.run(plan), plan)
+        s = _deferred.match_chunks(_deferred.run(plan), plan)
+        if self.source._rechunk and self.expr.meta.is_row_separable(
+            schema=self.source.schema
+        ):
+            return s.rechunk()
+        return s
 
     def _plan(self) -> LazyFrame:
         return self.source.plan_for(self.expr.meta.root_names())
@@ -195,9 +258,55 @@ class DeferredSeries:
             return None
         return self.compute(function(expr))
 
-    def reduce(self, function: Callable[[Expr], Expr]) -> Any:
-        """Return a single value that is computed from the values."""
-        return _deferred.run(self._plan().select(function(self.expr))).item()
+    def reduce(self, function: str, *args: Any) -> Any:
+        """
+        Return the result of a method of `PySeries` that aggregates the values.
+
+        Holds only a part of the values at a time, unless the result could differ.
+        """
+        expr, dtype = self.expr, self.dtype
+        is_plain = _is_number(dtype) or dtype.is_temporal() or dtype == Boolean
+        aggregation: Expr | None = None
+        if is_plain or self.is_text():
+            if function in ("min", "max", "null_count", "n_unique"):
+                aggregation = getattr(expr, function)()
+            elif function == "has_nulls":
+                aggregation = expr.null_count() > 0
+        if dtype == Boolean and function in ("any", "all"):
+            aggregation = getattr(expr, function)(ignore_nulls=args[0])
+        if function == "sum" and (
+            dtype.is_integer() or dtype == Boolean or isinstance(dtype, Duration)
+        ):
+            aggregation = expr.sum()
+        if (
+            _is_number(dtype)
+            and function in ("median", "arg_min", "arg_max", "approx_n_unique")
+        ) or (
+            dtype.is_integer()
+            and function in ("bitwise_and", "bitwise_or", "bitwise_xor")
+        ):
+            aggregation = getattr(expr, function)()
+        if aggregation is not None:
+            return _deferred.run(self._plan().select(aggregation)).item()
+
+        if not self.source._rechunk and (
+            dtype == Float64
+            or (
+                dtype.is_integer()
+                and dtype not in (Int128, UInt128)
+                and function != "sum"
+            )
+        ):
+            plan = self._plan().select(expr)
+            is_known, value = plan._ldf.reduce_column(function, args)
+            if is_known:
+                return value
+        return getattr(self.contents(), function)(*args)
+
+    def quantile(self, quantile: Any, interpolation: Any) -> float | None:
+        aggregation = self.expr.quantile(quantile, interpolation)
+        result: float | None = _deferred.run(self._plan().select(aggregation)).item()
+        return result
 
     def is_text(self) -> bool:
         """Return whether the values can take much more memory than numbers."""
@@ -231,10 +340,44 @@ class DeferredSeries:
         plan = self.source.plan_for([*expr.meta.root_names(), *mask.meta.root_names()])
         return _deferred.run_and_keep(plan.filter(mask).select(expr)).to_series()
 
+    def to_plan(self) -> LazyFrame:
+        return self._plan().select(self.expr)
+
+    def sort(self, *, descending: bool, nulls_last: bool) -> Series | None:
+        if self.dtype.is_nested() or self.dtype in (Null, Float16):
+            return None
+        expr = self.expr.sort(descending=descending, nulls_last=nulls_last)
+        result = _store(self._plan().select(expr)).to_series()
+        # The engines flag columns of nulls in different ways.
+        is_all_null = len(result) > 0 and result.item(0 if nulls_last else -1) is None
+        return None if is_all_null else result
+
+    def set(self, mask: Series, value: Series) -> Series | None:
+        """Return these values with others where the mask is true."""
+        if (
+            (condition := mask._deferred) is None
+            or condition.source is not self.source
+            or condition.dtype != Boolean
+            or (
+                (new := value.item()) is not None
+                and (literal := _scalar(new, self.dtype)) is None
+            )
+            or self.dtype.is_nested()
+        ):
+            return None
+        if new is None:
+            literal = F.lit(None, dtype=self.dtype)
+        exprs = [d.inline() for d in (condition, self)]
+        if any(expr is None for expr in exprs):
+            return None
+        predicate, values = exprs
+        expr = F.when(predicate).then(literal).otherwise(values)  # type: ignore[arg-type]
+        return self.compute(
+            expr.alias(self.name), n_operations=1 + condition.n_operations
+        )
+
     def to_frame(self) -> DataFrame:
-        plan = self._plan().select(self.expr)
-        df = _deferred.collect(plan)
-        return _deferred.run_and_keep(plan) if df is None else df
+        return _store(self.to_plan())
 
     def value_counts(
         self, *, sort: bool, parallel: bool, name: str, normalize: bool
@@ -304,6 +447,91 @@ class DeferredSeries:
         return f"shape: ({len(self):_},)" + text.removeprefix(shown)
 
 
+def _store(plan: LazyFrame) -> DataFrame:
+    """Return the result of an eager operation, deferred if it is large."""
+    df = _deferred.collect(plan)
+    return _deferred.run_and_keep(plan) if df is None else df
+
+
+def replace(s: Series, new: Series) -> None:
+    """Give a Series the values of another one."""
+    if new._deferred is None:
+        s._s = new._s
+        s._deferred = None
+    else:
+        s._deferred = new._deferred
+        s.__dict__.pop("_s", None)
+
+
+def append(s: Series, other: Series, *, rechunk: bool) -> bool:
+    """Add the values of another Series, or return `False` if that needs the values."""
+    if (
+        (s._deferred is None and other._deferred is None)
+        or (dtype := s.dtype) != other.dtype
+        or dtype.is_nested()
+        or dtype in (Object, Categorical, Enum, Null)
+    ):
+        return False
+    if not rechunk and any(
+        part._deferred is not None and part._deferred.source._rechunk
+        for part in (s, other)
+    ):
+        # The plan does not know that these have one chunk.
+        return False
+    parts = [s.to_frame(), other.alias(s.name).to_frame()]
+    df = _deferred.concat(parts, rechunk=rechunk)
+    if df is None:
+        return False
+    replace(s, df.to_series())
+    return True
+
+
+def equals(s: Series, other: Series, *, null_equal: bool) -> bool | None:
+    """Compare all values, or return `None` if that needs the values."""
+    if (
+        (s._deferred is None and other._deferred is None)
+        or len(s) != len(other)
+        or not (
+            (_is_number(s.dtype) and _is_number(other.dtype))
+            or (
+                s.dtype == other.dtype
+                and not s.dtype.is_nested()
+                and s.dtype not in (Object, Categorical, Enum, Null)
+            )
+        )
+        or (df := frame_from_columns({"a": s, "b": other})) is None
+    ):
+        return None
+    left, right = F.col("a"), F.col("b")
+    numbers = df.select(
+        n_nulls=left.null_count() + right.null_count(),
+        same=left.eq_missing(right).all(),
+    )
+    n_nulls, same = numbers.row(0)
+    return bool(same) and (null_equal or n_nulls == 0)
+
+
+def shrink_dtype(s: Series) -> Series | None:
+    """Return the values as the smallest type that holds them, or `None`."""
+    if (deferred := s._deferred) is None or not _is_number(dtype := s.dtype):
+        return None
+    if dtype.is_float():
+        return s.cast(Float32, strict=False)
+    if (expr := deferred.inline()) is None:
+        return None
+    plan = deferred._plan().select(low=expr.min(), high=expr.max())
+    low, high = (value or 0 for value in _deferred.run(plan).row(0))
+    if dtype.is_unsigned_integer():
+        for bits, smaller in ((8, UInt8), (16, UInt16), (32, UInt32), (64, UInt64)):
+            if high < 2**bits:
+                return s.cast(smaller, strict=False)
+    else:
+        for bits, smaller in ((8, Int8), (16, Int16), (32, Int32), (64, Int64)):
+            if -(2 ** (bits - 1)) <= low and high < 2 ** (bits - 1):
+                return s.cast(smaller, strict=False)
+    return s.clone()
+
+
 def series(deferred: DeferredSeries) -> Series:
     """Return a Series with the given values."""
     s = pl.Series.__new__(pl.Series)
@@ -323,6 +551,37 @@ def column(source: Deferred, name: str) -> Series:
     ):
         return source.column(name)
     return series(DeferredSeries(source, F.col(name), name, dtype, column=name))
+
+
+def frame_from_columns(data: Mapping[str, Any]) -> DataFrame | None:
+    """
+    Return a DataFrame with these columns, deferred if possible.
+
+    Returns `None` if the caller has to do this: none is deferred, or this fails.
+    """
+    columns = list(data.values())
+    if (
+        not all(isinstance(s, pl.Series) for s in columns)
+        or not any(s._deferred is not None for s in columns)
+        or len({len(s) for s in columns}) > 1
+        or not all(isinstance(name, str) for name in data)
+    ):
+        return None
+    groups: list[tuple[Deferred | None, dict[str, Series]]] = []
+    for name, s in data.items():
+        source = None if s._deferred is None else s._deferred.source
+        if not groups or groups[-1][0] is not source:
+            groups.append((source, {}))
+        groups[-1][1][name] = s
+    dfs = [
+        pl.DataFrame(group)
+        if source is None
+        else _deferred.frame(source).select(
+            [s.alias(name) for name, s in group.items()]
+        )
+        for source, group in groups
+    ]
+    return dfs[0] if len(dfs) == 1 else _deferred.concat_horizontal(dfs)
 
 
 def bind_predicates(
@@ -395,29 +654,56 @@ def _is_number(dtype: DataType) -> bool:
     return dtype.is_integer() or dtype.is_float()
 
 
+def only_number(s: Series) -> Expr | None:
+    """Return a literal for a number that is the only value of a Series."""
+    if len(s) != 1 or not _is_number(s.dtype) or s.dtype in (Int128, UInt128):
+        return None
+    value = s.item()
+    return None if value is None else F.lit(value, dtype=s.dtype)
+
+
 def _combine(s: Series, other: Any, op: str, *, swap: bool = False) -> Series | None:
     """Return the result of an operator, or `None` if this needs the values."""
-    if (left := s._deferred) is None or op not in _ARITHMETIC | _COMPARISONS:
+    if op not in _ARITHMETIC | _COMPARISONS:
         return None
+    if (left := s._deferred) is None:
+        # The only value of a Series is combined with every value of the other.
+        if (
+            swap
+            or not isinstance(other, pl.Series)
+            or (right := other._deferred) is None
+            or (left_expr := only_number(s)) is None
+            or not _is_number(right.dtype)
+            or (right_expr := right.inline()) is None
+        ):
+            return None
+        if s.dtype.is_integer() and op == "div":
+            left_expr = left_expr.cast(Float64, strict=False)
+        method = (_ARITHMETIC | _COMPARISONS)[op]
+        expr = getattr(left_expr, method)(right_expr).alias(s.name)
+        return right.compute(expr)
     dtype = left.dtype
     n_operations = 1
     if isinstance(other, pl.Series):
         right = other._deferred
-        if right is None or right.source is not left.source:
+        if right is not None and right.source is not left.source:
             return None
         if not (
-            (_is_number(dtype) and _is_number(right.dtype))
+            (_is_number(dtype) and _is_number(other.dtype))
             or (
                 op in _COMPARISONS
-                and dtype == right.dtype
+                and dtype == other.dtype
                 and not dtype.is_nested()
                 and dtype not in (Categorical, Enum)
             )
         ):
             return None
-        n_operations += right.n_operations
-        if (right_expr := right.inline()) is None:
+        if right is not None:
+            n_operations += right.n_operations
+        value = only_number(other) if right is None else right.inline()
+        if value is None:
             return None
+        right_expr = value
     else:
         if op in _ARITHMETIC and not _is_number(dtype):
             return None

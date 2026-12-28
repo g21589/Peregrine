@@ -18,7 +18,7 @@ from typing import (
 )
 
 import pereg._reexport as pl
-from pereg import _deferred_series
+from pereg import _deferred_blocks, _deferred_series
 from pereg import functions as F
 from pereg._dependencies import (
     _ALTAIR_AVAILABLE,
@@ -510,6 +510,14 @@ class Series(PolarsObject, metaclass=_Meta):
         if (deferred := self._deferred) is not None and deferred.read_again():
             return deferred.contents()
         return self._s
+
+    def _reduce(self, function: str_, *args: Any) -> Any:
+        """Aggregate the values, one part of them after the other if possible."""
+        if (deferred := self._deferred) is not None and (
+            deferred.is_text() or deferred.read_again()
+        ):
+            return deferred.reduce(function, *args)
+        return getattr(self._s, function)(*args)
 
     @classmethod
     def _from_pyseries(cls, pyseries: PySeries) -> Self:
@@ -1842,7 +1850,7 @@ class Series(PolarsObject, metaclass=_Meta):
 
         >>> pl.Series([None, False]).any(ignore_nulls=False)  # Returns None
         """
-        return self._values().any(ignore_nulls=ignore_nulls)
+        return self._reduce("any", ignore_nulls)
 
     @overload
     def all(self, *, ignore_nulls: Literal[True] = ...) -> bool: ...
@@ -1884,7 +1892,7 @@ class Series(PolarsObject, metaclass=_Meta):
 
         >>> pl.Series([None, True]).all(ignore_nulls=False)  # Returns None
         """
-        return self._values().all(ignore_nulls=ignore_nulls)
+        return self._reduce("all", ignore_nulls)
 
     def log(self, base: float | Series = math.e) -> Series:
         """
@@ -2208,7 +2216,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.sum()
         6
         """
-        return self._values().sum()
+        return self._reduce("sum")
 
     def mean(self) -> PythonLiteral | None:
         """
@@ -2220,7 +2228,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.mean()
         2.0
         """
-        return self._values().mean()
+        return self._reduce("mean")
 
     def product(self) -> int | float:
         """
@@ -2239,7 +2247,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.product()
         6
         """
-        return self._values().product()
+        return self._reduce("product")
 
     def pow(self, exponent: int | float | Series) -> Series:
         """
@@ -2283,6 +2291,14 @@ class Series(PolarsObject, metaclass=_Meta):
         """
         if _check_for_numpy(exponent) and isinstance(exponent, np.ndarray):
             exponent = Series(exponent)
+        if (
+            isinstance(exponent, Series)
+            and self._deferred is not None
+            and self.dtype.is_float()
+        ):
+            # A literal is rounded in another way than a column of one row.
+            literal = _deferred_series.only_number(exponent)
+            exponent = exponent if literal is None else literal  # type: ignore[assignment]
         return self.to_frame().select_seq(F.col(self.name).pow(exponent)).to_series()
 
     def min(self) -> PythonLiteral | None:
@@ -2299,9 +2315,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.min()
         1
         """
-        if (deferred := self._deferred) is not None and deferred.is_text():
-            return deferred.reduce(lambda expr: expr.min())
-        return self._values().min()
+        return self._reduce("min")
 
     @unstable()
     def min_by(self, by: IntoExpr) -> Expr:
@@ -2347,9 +2361,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.max()
         3
         """
-        if (deferred := self._deferred) is not None and deferred.is_text():
-            return deferred.reduce(lambda expr: expr.max())
-        return self._values().max()
+        return self._reduce("max")
 
     @unstable()
     def max_by(self, by: IntoExpr) -> Expr:
@@ -2436,7 +2448,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.std()
         1.0
         """
-        return self._values().std(ddof)
+        return self._reduce("std", ddof)
 
     def var(self, ddof: int = 1) -> float | timedelta | None:
         """
@@ -2455,7 +2467,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.var()
         1.0
         """
-        return self._values().var(ddof)
+        return self._reduce("var", ddof)
 
     def median(self) -> PythonLiteral | None:
         """
@@ -2467,7 +2479,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.median()
         2.0
         """
-        return self._values().median()
+        return self._reduce("median")
 
     @overload
     def quantile(
@@ -2512,6 +2524,13 @@ class Series(PolarsObject, metaclass=_Meta):
         [1.5, 2.5]
         """  # noqa: W505
         fraction = parse_quantile_fraction(quantile)
+        if (
+            (deferred := self._deferred) is not None
+            and isinstance(quantile, (int, float))
+            and _deferred_series._is_number(deferred.dtype)
+            and deferred.read_again()
+        ):
+            return deferred.quantile(quantile, interpolation)
         return self._values().quantile(fraction._s, interpolation)
 
     def to_dummies(
@@ -2575,6 +2594,10 @@ class Series(PolarsObject, metaclass=_Meta):
         │ 0   ┆ 1   │
         └─────┴─────┘
         """
+        if (deferred := self._deferred) is not None and deferred.read_again():
+            return deferred.to_frame().to_dummies(
+                separator=separator, drop_first=drop_first, drop_nulls=drop_nulls
+            )
         return wrap_df(self._s.to_dummies(separator, drop_first, drop_nulls))
 
     @deprecated("`cut` is deprecated; use `bin_intervals` instead")
@@ -3550,7 +3573,8 @@ class Series(PolarsObject, metaclass=_Meta):
         2
         """
         require_same_type(self, other)
-        self._s.append(other._s)
+        if not _deferred_series.append(self, other, rechunk=False):
+            self._s.append(other._s)
         return self
 
     def extend(self, other: Series) -> Self:
@@ -3608,7 +3632,8 @@ class Series(PolarsObject, metaclass=_Meta):
         1
         """
         require_same_type(self, other)
-        self._s.extend(other._s)
+        if not _deferred_series.append(self, other, rechunk=True):
+            self._s.extend(other._s)
         return self
 
     def filter(self, predicate: Series | Iterable[bool]) -> Self:
@@ -3937,6 +3962,16 @@ class Series(PolarsObject, metaclass=_Meta):
             1
         ]
         """
+        if (
+            (deferred := self._deferred) is not None
+            and multithreaded
+            and (result := deferred.sort(descending=descending, nulls_last=nulls_last))
+            is not None
+        ):
+            if in_place:
+                _deferred_series.replace(self, result)
+                return self
+            return result  # type: ignore[return-value]
         if in_place:
             self._s = self._s.sort(descending, nulls_last, multithreaded)
             return self
@@ -4191,7 +4226,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.arg_min()
         2
         """
-        return self._values().arg_min()
+        return self._reduce("arg_min")
 
     def arg_max(self) -> int | None:
         """
@@ -4215,7 +4250,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.arg_max()
         0
         """
-        return self._values().arg_max()
+        return self._reduce("arg_max")
 
     @overload
     def search_sorted(
@@ -4386,9 +4421,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.null_count()
         2
         """
-        if (deferred := self._deferred) is not None and deferred.is_text():
-            return deferred.reduce(lambda expr: expr.null_count())
-        return self._values().null_count()
+        return self._reduce("null_count")
 
     def has_nulls(self) -> bool:
         """
@@ -4402,9 +4435,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s[:2].has_nulls()
         False
         """
-        if (deferred := self._deferred) is not None and deferred.is_text():
-            return deferred.reduce(lambda expr: expr.null_count()) > 0
-        return self._values().has_nulls()
+        return self._reduce("has_nulls")
 
     def is_empty(self, *, ignore_nulls: bool = False) -> bool:
         """
@@ -4459,6 +4490,13 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.is_sorted(descending=True)
         True
         """
+        if (deferred := self._deferred) is not None and deferred.column is not None:
+            df = self.to_frame()
+            result = _deferred_blocks.is_sorted(
+                df, df.columns, [descending], [nulls_last]
+            )
+            if result is not None:
+                return result
         return self._values().is_sorted(descending, nulls_last)
 
     def not_(self) -> Series:
@@ -4908,6 +4946,13 @@ class Series(PolarsObject, metaclass=_Meta):
         False
         """
         require_same_type(self, other)
+        if (
+            not (check_dtypes and self.dtype != other.dtype)
+            and not (check_names and self.name != other.name)
+            and (result := _deferred_series.equals(self, other, null_equal=null_equal))
+            is not None
+        ):
+            return result
         return self._s.equals(
             other._s,
             check_dtypes=check_dtypes,
@@ -5018,6 +5063,8 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> type(s.to_list())
         <class 'list'>
         """
+        if (values := _deferred_blocks.to_list(self)) is not None:
+            return values
         return self._s.to_list()
 
     def rechunk(self, *, in_place: bool = False) -> Self:
@@ -5355,6 +5402,19 @@ class Series(PolarsObject, metaclass=_Meta):
                 writable=writable, allow_copy=allow_copy
             )
             return np.ma.MaskedArray(data, mask=np.ma.nomask if mask is None else mask)
+        if (
+            (deferred := self._deferred) is not None
+            and allow_copy
+            and (array := deferred.to_numpy(writable=writable)) is not None
+        ):
+            return array
+        if (
+            deferred is not None
+            and allow_copy
+            and (values := deferred.values()) is not None
+        ):
+            # NumPy may write to values that had several chunks, as these are copied.
+            return values.to_numpy_owned(writable or not deferred.is_single_chunk())
         return self._s.to_numpy(writable=writable, allow_copy=allow_copy)
 
     @unstable()
@@ -5496,6 +5556,10 @@ class Series(PolarsObject, metaclass=_Meta):
         else:
             msg = f"`compat_level` has invalid type: {qualified_type_name(compat_level)!r}"
             raise TypeError(msg)
+        if (deferred := self._deferred) is not None and (
+            values := deferred.values()
+        ) is not None:
+            return values.to_arrow(compat_level_py)
         return self._s.to_arrow(compat_level_py)
 
     def to_pandas(
@@ -5577,6 +5641,14 @@ class Series(PolarsObject, metaclass=_Meta):
                 )
                 .iloc[:, 0]
             )
+        elif (
+            self._deferred is not None
+            and not use_pyarrow_extension_array
+            and not kwargs
+            and (array := self._deferred.to_numpy(writable=False, for_pandas=True))
+            is not None
+        ):
+            return pd.Series(array, name=self.name, copy=False)
         else:
             pa_arr = self.to_arrow()
 
@@ -5710,6 +5782,10 @@ class Series(PolarsObject, metaclass=_Meta):
         └─────────┘
         """
         value_s = Series([value], dtype=self.dtype)
+        if (deferred := self._deferred) is not None and (
+            result := deferred.set(filter, value_s)
+        ) is not None:
+            return result
         return wrap_s(self._s.set(filter._s, value_s._s))
 
     def scatter(
@@ -5773,7 +5849,8 @@ class Series(PolarsObject, metaclass=_Meta):
                 values = [values]
             values = Series(values=values)
 
-        self._s.scatter(indices._s, values._s)
+        if not _deferred_blocks.scatter(self, indices, values):
+            self._s.scatter(indices._s, values._s)
         return self
 
     def index_of(self, element: IntoExpr) -> int | None:
@@ -6615,6 +6692,16 @@ class Series(PolarsObject, metaclass=_Meta):
                 dtype=self.dtype,
             )
 
+        if (
+            self._deferred is not None
+            and (
+                result := _deferred_blocks.map_elements(
+                    self, function, pl_return_dtype, skip_nulls=skip_nulls
+                )
+            )
+            is not None
+        ):
+            return result
         return self._from_pyseries(
             self._s.map_elements(
                 function, return_dtype=pl_return_dtype, skip_nulls=skip_nulls
@@ -8603,9 +8690,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.n_unique()
         3
         """
-        if (deferred := self._deferred) is not None and deferred.is_text():
-            return deferred.reduce(lambda expr: expr.n_unique())
-        return self._values().n_unique()
+        return self._reduce("n_unique")
 
     def shrink_to_fit(self, *, in_place: bool = False) -> Series:
         """
@@ -8998,7 +9083,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.skew()
         0.34776706224699483
         """
-        return self._values().skew(bias)
+        return self._reduce("skew", bias)
 
     def kurtosis(self, *, fisher: bool = True, bias: bool = True) -> float | None:
         """
@@ -9030,7 +9115,7 @@ class Series(PolarsObject, metaclass=_Meta):
         >>> s.kurtosis(fisher=False, bias=False)
         2.1040361802642717
         """
-        return self._values().kurtosis(fisher, bias)
+        return self._reduce("kurtosis", fisher, bias)
 
     def clip(
         self,
@@ -10006,6 +10091,8 @@ class Series(PolarsObject, metaclass=_Meta):
             2
         ]
         """
+        if (s := _deferred_blocks.new_from_index(self, index, length)) is not None:
+            return s  # type: ignore[return-value]
         return self._from_pyseries(self._s.new_from_index(index, length))
 
     def shrink_dtype(self) -> Series:
@@ -10041,6 +10128,8 @@ class Series(PolarsObject, metaclass=_Meta):
             6
         ]
         """
+        if (s := _deferred_series.shrink_dtype(self)) is not None:
+            return s
         return wrap_s(self._s.shrink_dtype())
 
     def get_chunks(self) -> list_[Series]:
@@ -10106,15 +10195,15 @@ class Series(PolarsObject, metaclass=_Meta):
 
     def bitwise_and(self) -> PythonLiteral | None:
         """Perform an aggregation of bitwise ANDs."""
-        return self._values().bitwise_and()
+        return self._reduce("bitwise_and")
 
     def bitwise_or(self) -> PythonLiteral | None:
         """Perform an aggregation of bitwise ORs."""
-        return self._values().bitwise_or()
+        return self._reduce("bitwise_or")
 
     def bitwise_xor(self) -> PythonLiteral | None:
         """Perform an aggregation of bitwise XORs."""
-        return self._values().bitwise_xor()
+        return self._reduce("bitwise_xor")
 
     def first(self, *, ignore_nulls: bool = False) -> PythonLiteral | None:
         """
@@ -10152,7 +10241,7 @@ class Series(PolarsObject, metaclass=_Meta):
 
         This is done using the HyperLogLog++ algorithm for cardinality estimation.
         """
-        return self._values().approx_n_unique()
+        return self._reduce("approx_n_unique")
 
     @unstable()
     def approx_quantile(

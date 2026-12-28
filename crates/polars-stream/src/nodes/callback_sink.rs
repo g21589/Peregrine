@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{DataType, PlSmallStr};
-use polars_core::runtime::ASYNC;
+use polars_core::runtime::{ASYNC, busy_elsewhere};
 use polars_error::{PolarsResult, polars_ensure};
 use polars_plan::prelude::PlanCallback;
 
@@ -99,7 +99,7 @@ impl ComputeNode for CallbackSinkNode {
                 );
                 state.spawn_subphase_task(async move {
                     ASYNC
-                        .spawn_blocking(move || function.call(df))
+                        .spawn_blocking(move || busy_elsewhere(|| function.call(df)))
                         .await
                         .unwrap()?;
                     Ok(())
@@ -158,7 +158,7 @@ impl ComputeNode for CallbackSinkNode {
                     if df.height() > 0 {
                         let function = self.function.clone();
                         let should_stop = ASYNC
-                            .spawn_blocking(move || function.call(df))
+                            .spawn_blocking(move || busy_elsewhere(|| function.call(df)))
                             .await
                             .unwrap()?;
                         if should_stop {
@@ -191,7 +191,7 @@ impl ComputeNode for CallbackSinkNode {
 
                     let function = self.function.clone();
                     let should_stop = ASYNC
-                        .spawn_blocking(move || function.call(df))
+                        .spawn_blocking(move || busy_elsewhere(|| function.call(df)))
                         .await
                         .unwrap()?;
 

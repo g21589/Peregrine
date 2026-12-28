@@ -86,9 +86,7 @@ impl ComputeNode for SelectNode {
                     };
 
                     let mut morsel = Morsel::new_unregistered(ret, seq, source_token);
-                    if let Some(token) = consume_token {
-                        morsel.set_consume_token(token);
-                    }
+                    morsel.set_consume_token(consume_token);
 
                     if send.send(morsel).await.is_err() {
                         break;

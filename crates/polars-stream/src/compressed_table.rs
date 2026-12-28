@@ -23,6 +23,25 @@ use rayon::prelude::*;
 /// If the rows are so large that a block takes more than this, it has fewer rows.
 const BLOCK_BYTES: usize = 16 << 20;
 
+/// The same for rows that take [`LARGE_ROW_BYTES`] or more, such as those with a list of all
+/// values of a group. Several blocks are compressed at once, for which each is copied.
+const BLOCK_BYTES_OF_LARGE_ROWS: usize = 2 << 20;
+const LARGE_ROW_BYTES: usize = 1 << 10;
+
+/// The size of a block for `height` rows that take this many bytes.
+fn block_bytes(bytes: usize, height: usize) -> usize {
+    if bytes / height.max(1) >= LARGE_ROW_BYTES {
+        BLOCK_BYTES_OF_LARGE_ROWS
+    } else {
+        BLOCK_BYTES
+    }
+}
+
+/// Blocks with more bytes than this are divided into morsels. They take up less memory while they
+/// are processed, but each has its overhead.
+const MORSEL_BYTES: usize = 4 << 20;
+const MAX_MORSELS_OF_BLOCK: usize = 8;
+
 /// The number of a column and of a block in it, and its rows unless the thread has panicked.
 type CompressedBlock = (usize, usize, std::thread::Result<CompressedFrame>);
 
@@ -65,7 +84,7 @@ impl CompressedTableBuilder {
             self.rest_bytes = rest.estimated_size(false);
             self.rest = rest;
         }
-        if self.rest_bytes >= BLOCK_BYTES {
+        if self.rest_bytes >= block_bytes(self.rest_bytes, self.rest.height()) {
             let rest = std::mem::take(&mut self.rest);
             self.push_blocks(rest);
             self.rest_bytes = 0;
@@ -74,7 +93,8 @@ impl CompressedTableBuilder {
 
     /// Adds a block, or several ones if the rows are large.
     fn push_blocks(&mut self, df: DataFrame) {
-        let num_blocks = df.estimated_size(false) / BLOCK_BYTES;
+        let bytes = df.estimated_size(false);
+        let num_blocks = bytes / block_bytes(bytes, df.height());
         if num_blocks < 2 {
             self.push_block(df);
             return;
@@ -109,7 +129,7 @@ impl CompressedTableBuilder {
             });
         }
         drop(df);
-        self.wait_until_pending(4 * RAYON.current_num_threads());
+        self.wait_until_pending(2 * RAYON.current_num_threads());
     }
 
     /// Waits until there are at most this many blocks of columns that are not compressed yet.
@@ -127,6 +147,34 @@ impl CompressedTableBuilder {
             }
             self.num_pending -= 1;
         }
+    }
+
+    /// Returns the rows as they were, if it turns out that they are few. There has to be a frame.
+    pub fn decompress(mut self) -> PolarsResult<DataFrame> {
+        self.wait_until_pending(0);
+        let mut columns: Vec<_> = self.columns.into_iter().map(Vec::into_iter).collect();
+        let blocks: Vec<Vec<CompressedFrame>> = (0..self.offsets.len())
+            .map(|_| {
+                let blocks = columns.iter_mut().map(|blocks| blocks.next().unwrap());
+                blocks.map(Option::unwrap).collect()
+            })
+            .collect();
+        // Frees every block once it is read.
+        let mut frames: Vec<DataFrame> = RAYON.install(|| {
+            let frames = blocks.into_par_iter().map(|block| {
+                let height = block[0].height();
+                let columns = block
+                    .into_iter()
+                    .map(|column| column.decompress_column_at(0));
+                // SAFETY: the columns of a block have the same height.
+                unsafe { DataFrame::new_unchecked(height, columns.collect()) }
+            });
+            frames.collect()
+        });
+        if self.rest.height() > 0 || frames.is_empty() {
+            frames.push(self.rest);
+        }
+        accumulate_dataframes_vertical(frames)
     }
 
     pub fn finish(mut self) -> CompressedTable {
@@ -522,8 +570,8 @@ impl CompressedTable {
                 }
                 let values = match &column.order {
                     None => {
-                        let values = column.blocks[block].decompress_column_at(0);
-                        select_rows(values, start - first, end - start)
+                        let rows = start - first..end - first;
+                        column.blocks[block].decompress_rows_of_column(0, rows)
                     },
                     Some(order) => {
                         let (_, rows) = match found.take_if(|(other, _)| order.is_same(other)) {
@@ -579,6 +627,32 @@ impl CompressedTable {
             },
         };
         start..end.max(start)
+    }
+
+    /// Divides `rows` into morsels: a block, or a part of one if the rows are large.
+    pub fn morsels_of(&self, rows: &Range<usize>) -> Vec<(usize, Range<usize>)> {
+        let blocks = self.blocks_of(rows);
+        let columns = || self.columns.values().filter(|c| c.constant.is_none());
+        let can_be_divided = columns()
+            .all(|c| c.order.is_none() && (c.blocks.iter()).all(|b| b.can_decompress_rows()));
+        let mut out = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let of_block = self.rows_of(block);
+            let of_block = of_block.start.max(rows.start)..of_block.end.min(rows.end);
+            let mut num_rows = of_block.len().max(1);
+            if can_be_divided {
+                let size: usize = columns().map(|c| c.blocks[block].decompressed_size()).sum();
+                let num_morsels = (size * num_rows / self.rows_of(block).len().max(1))
+                    .div_ceil(MORSEL_BYTES)
+                    .clamp(1, MAX_MORSELS_OF_BLOCK);
+                // Many functions work on 1024 values at a time.
+                num_rows = num_rows.div_ceil(num_morsels).next_multiple_of(1024);
+            }
+            for start in of_block.clone().step_by(num_rows) {
+                out.push((block, start..(start + num_rows).min(of_block.end)));
+            }
+        }
+        out
     }
 
     /// Decompresses some rows of all columns, given the schema of the table.
@@ -638,7 +712,9 @@ pub fn constant_value(column: &Column) -> Option<Scalar> {
         return None;
     }
     let value = Scalar::new(column.dtype().clone(), column.get(0).ok()?.into_static());
-    let is_constant = if value.is_null() {
+    let is_constant = if column.len() == 1 {
+        true
+    } else if value.is_null() {
         column.null_count() == column.len()
     } else {
         let is_same = |rows: Column| {
@@ -816,8 +892,8 @@ mod tests {
             (10, 3, 1..=1),
             (BLOCK_ROWS, 3, 1..=1),
             (2 * BLOCK_ROWS + 7, 3, 3..=3),
-            // About 64 MB.
-            (1000, 20_000, 3..=5),
+            // About 64 MB in large rows.
+            (1000, 20_000, 24..=48),
         ] {
             let df = lists(0, height, width);
             for rows_per_frame in [height.max(1), 1 + height / 3, 1 + height / 200] {
@@ -828,7 +904,11 @@ mod tests {
                 let table = builder.finish();
                 assert_eq!(table.height(), height);
                 let blocks = &table.columns["list"].blocks;
-                assert!(num_blocks.contains(&blocks.len()));
+                assert!(
+                    num_blocks.contains(&blocks.len()),
+                    "{} blocks",
+                    blocks.len()
+                );
 
                 let schema = table.schema();
                 for (start, end) in [(0, height), (0, height / 2), (height / 3, height)] {

@@ -1,19 +1,24 @@
 use std::mem;
 use std::ops::BitAnd;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use parking_lot::Mutex;
 use polars_arrow::array::builder::ShareStrategy;
-use polars_async::executor::{JoinHandle, TaskMetricAggregator, TaskPriority, TaskScope};
+use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::{WaitGroup, WaitToken};
 use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::*;
+use polars_core::runtime::RAYON;
+use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_defs::join::{IEJoinOptions, InequalityOperator, JoinArgs, JoinBuildSide};
+use polars_ooc::{CompressedChunks, CompressedFrame};
 use polars_ops::frame::_finish_join;
 use polars_ops::series::{SearchSortedSide, search_sorted};
+use rayon::prelude::*;
 
 use crate::execute::StreamingExecutionState;
 use crate::graph::PortState;
 use crate::morsel::{Morsel, MorselSeq, SourceToken, get_ideal_morsel_size};
-use crate::nodes::in_memory_sink::InMemorySinkNode;
 use crate::nodes::{ComputeNode, NodeMemoryUsage};
 use crate::pipe::{PortReceiver, PortSender, RecvPort, SendPort};
 
@@ -27,21 +32,173 @@ pub fn left_is_point<T>(left_on: &[T], right_on: &[T], args: &JoinArgs) -> bool 
     }
 }
 
-#[derive(Debug)]
+/// The size of the point rows from which on they are compressed.
+const MIN_COMPRESSED_BYTES: usize = 32 << 20;
+
 enum RangeJoinState {
-    Build(InMemorySinkNode),
+    Build(BuildState),
     Probe(ProbeState),
     Done,
 }
 
-#[derive(Debug)]
+/// The point rows of a morsel that have a key.
+struct PointMorsel {
+    seq: MorselSeq,
+    key: Series,
+    /// Without the temporary key column.
+    rows: PointRows,
+}
+
+enum PointRows {
+    Plain(DataFrame),
+    Compressed(CompressedFrame),
+}
+
+impl PointRows {
+    fn compress(self) -> CompressedFrame {
+        match self {
+            Self::Plain(df) => CompressedFrame::new_indexable(&df),
+            Self::Compressed(df) => df,
+        }
+    }
+}
+
+#[derive(Default)]
+struct BuildState {
+    /// The size of the point rows so far.
+    bytes: AtomicUsize,
+    morsels: Mutex<Vec<PointMorsel>>,
+}
+
+impl BuildState {
+    fn insert(&self, seq: MorselSeq, df: DataFrame, params: &RangeJoinParams) -> PolarsResult<()> {
+        let is_valid = df.column(params.point_key_col())?.is_not_null();
+        let mut df = df.filter(&is_valid)?;
+        if df.height() == 0 {
+            return Ok(());
+        }
+        let key = df.column(params.point_key_col())?;
+        let key = key.as_materialized_series().rechunk();
+        if let Some(col) = &params.point_tmp_key_col {
+            df.drop_in_place(col)?;
+        }
+        let size = df.estimated_size(false);
+        let mut rows = PointRows::Plain(df);
+        if self.bytes.fetch_add(size, Ordering::Relaxed) + size > MIN_COMPRESSED_BYTES {
+            rows = PointRows::Compressed(rows.compress());
+        }
+        self.morsels.lock().push(PointMorsel { seq, key, rows });
+        Ok(())
+    }
+
+    fn finish(&mut self, params: &RangeJoinParams) -> PolarsResult<ProbeState> {
+        let mut morsels = mem::take(self.morsels.get_mut());
+        // Keeps the order of morsels with the same sequence number: they come from one pipeline.
+        morsels.sort_by_key(|morsel| morsel.seq);
+        let is_compressed = |m: &PointMorsel| matches!(m.rows, PointRows::Compressed(_));
+        let is_compressed = morsels.iter().any(is_compressed);
+
+        let key_dtype = match &params.point_tmp_key_col {
+            Some(_) => &params.point_tmp_key_dtype,
+            None => params.point_schema.try_get(&params.point_on)?,
+        };
+        let mut point_key = Series::new_empty(params.point_key_col().clone(), key_dtype);
+        for morsel in &morsels {
+            point_key.append(&morsel.key)?;
+        }
+        let point_key = point_key.rechunk();
+        debug_assert!(
+            {
+                let options = SortOptions::default().with_order_descending(params.descending);
+                point_key.equals(&point_key.sort(options)?)
+            },
+            "point input to range-join node is not sorted correctly"
+        );
+
+        let points = if is_compressed {
+            let chunks = RAYON.install(|| {
+                let morsels = morsels.into_par_iter();
+                morsels.map(|morsel| morsel.rows.compress()).collect()
+            });
+            Points::Compressed {
+                chunks: CompressedChunks::new(chunks),
+                names: params.point_schema.iter_names_cloned().collect(),
+            }
+        } else if morsels.is_empty() {
+            Points::Plain(DataFrame::empty_with_schema(&params.point_schema))
+        } else {
+            let frames = morsels.into_iter().map(|morsel| match morsel.rows {
+                PointRows::Plain(df) => df,
+                PointRows::Compressed(_) => unreachable!(),
+            });
+            let mut df = accumulate_dataframes_vertical_unchecked(frames);
+            df.rechunk_mut_par();
+            Points::Plain(df)
+        };
+        Ok(ProbeState { points, point_key })
+    }
+}
+
+/// The point rows in the order of their keys, without the temporary key column.
+enum Points {
+    Plain(DataFrame),
+    Compressed {
+        chunks: CompressedChunks,
+        names: Vec<PlSmallStr>,
+    },
+}
+
 struct ProbeState {
-    /// The point rows, without the temporary key column.
-    point_df: DataFrame,
+    points: Points,
     point_key: Series,
 }
 
-#[derive(Debug)]
+/// Collects the point rows of the output.
+enum PointBuilder<'a> {
+    Plain(&'a DataFrame, DataFrameBuilder),
+    /// The numbers of the rows.
+    Compressed(&'a CompressedChunks, &'a [PlSmallStr], Vec<IdxSize>),
+}
+
+impl<'a> PointBuilder<'a> {
+    fn new(points: &'a Points, schema: SchemaRef) -> Self {
+        match points {
+            Points::Plain(df) => Self::Plain(df, DataFrameBuilder::new(schema)),
+            Points::Compressed { chunks, names } => Self::Compressed(chunks, names, Vec::new()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Plain(_, builder) => builder.len(),
+            Self::Compressed(_, _, rows) => rows.len(),
+        }
+    }
+
+    fn extend(&mut self, start: IdxSize, end: IdxSize) {
+        match self {
+            Self::Plain(df, builder) => builder.subslice_extend(
+                df,
+                start as usize,
+                (end - start) as usize,
+                ShareStrategy::Never,
+            ),
+            Self::Compressed(_, _, rows) => rows.extend(start..end),
+        }
+    }
+
+    fn freeze_reset(&mut self) -> DataFrame {
+        match self {
+            Self::Plain(_, builder) => builder.freeze_reset(),
+            Self::Compressed(chunks, names, rows) => {
+                let df = chunks.take(rows, names);
+                rows.clear();
+                df
+            },
+        }
+    }
+}
+
 pub struct RangeJoinNode {
     state: RangeJoinState,
     params: RangeJoinParams,
@@ -55,6 +212,8 @@ struct RangeJoinParams {
     interval_schema: SchemaRef,
     point_on: PlSmallStr,
     point_tmp_key_col: Option<PlSmallStr>,
+    /// The type of the temporary key column. Unused if there is none.
+    point_tmp_key_dtype: DataType,
     lower_on: Option<PlSmallStr>,
     lower_tmp_key_col: Option<PlSmallStr>,
     lower_op: Option<InequalityOperator>,
@@ -90,7 +249,6 @@ impl RangeJoinNode {
         descending: bool,
         args: JoinArgs,
         options: IEJoinOptions,
-        task_metrics: Option<Arc<TaskMetricAggregator>>,
     ) -> Self {
         let left_is_point = left_is_point(&left_on, &right_on, &args);
         let ops_n = if options.operator2.is_some() { 2 } else { 1 };
@@ -164,7 +322,10 @@ impl RangeJoinNode {
             }
             Arc::new(schema)
         };
-        let input_point_schema = point_schema.clone();
+        let point_tmp_key_dtype = match &point_tmp_key_col {
+            Some(name) => point_schema.get(name).unwrap().clone(),
+            None => DataType::Null,
+        };
         let point_schema = without_tmp(point_schema, &[&point_tmp_key_col]);
         let interval_schema =
             without_tmp(interval_schema, &[&lower_tmp_key_col, &upper_tmp_key_col]);
@@ -173,6 +334,7 @@ impl RangeJoinNode {
             interval_schema,
             point_on,
             point_tmp_key_col,
+            point_tmp_key_dtype,
             lower_on,
             lower_tmp_key_col,
             lower_op,
@@ -184,7 +346,7 @@ impl RangeJoinNode {
             args,
         };
         RangeJoinNode {
-            state: RangeJoinState::Build(InMemorySinkNode::new(input_point_schema, task_metrics)),
+            state: RangeJoinState::Build(BuildState::default()),
             params,
         }
     }
@@ -207,7 +369,7 @@ impl ComputeNode for RangeJoinNode {
         &mut self,
         recv: &mut [PortState],
         send: &mut [PortState],
-        state: &StreamingExecutionState,
+        _state: &StreamingExecutionState,
     ) -> PolarsResult<()> {
         assert!(recv.len() == 2 && send.len() == 1);
 
@@ -221,10 +383,10 @@ impl ComputeNode for RangeJoinNode {
             self.state = RangeJoinState::Done;
         }
 
-        if let RangeJoinState::Build(sink_node) = &mut self.state
+        if let RangeJoinState::Build(build) = &mut self.state
             && point[0] == PortState::Done
         {
-            self.state = RangeJoinState::Probe(transition_to_probe(sink_node, &self.params)?);
+            self.state = RangeJoinState::Probe(build.finish(&self.params)?);
         }
 
         if let RangeJoinState::Probe(_) = &self.state
@@ -234,8 +396,8 @@ impl ComputeNode for RangeJoinNode {
         }
 
         match self.state {
-            RangeJoinState::Build(ref mut sink_node) => {
-                sink_node.update_state(point, &mut [], state)?;
+            RangeJoinState::Build(_) => {
+                point[0] = PortState::Ready;
                 interval[0] = PortState::Blocked;
                 send[0] = PortState::Blocked;
             },
@@ -257,7 +419,7 @@ impl ComputeNode for RangeJoinNode {
         scope: &'s TaskScope<'s, 'env>,
         recv_ports: &mut [Option<RecvPort<'_>>],
         send_ports: &mut [Option<SendPort<'_>>],
-        state: &'s StreamingExecutionState,
+        _state: &'s StreamingExecutionState,
         join_handles: &mut Vec<JoinHandle<PolarsResult<()>>>,
     ) {
         assert!(recv_ports.len() == 2 && send_ports.len() == 1);
@@ -267,10 +429,20 @@ impl ComputeNode for RangeJoinNode {
         let interval_idx = 1 - point_idx;
 
         match &mut self.state {
-            RangeJoinState::Build(sink_node) => {
+            RangeJoinState::Build(build) => {
                 assert!(recv_ports[interval_idx].is_none());
-                let build = recv_ports[point_idx].take().unwrap();
-                sink_node.spawn(scope, &mut [Some(build)], &mut [], state, join_handles)
+                let build = &*build;
+                let receivers = recv_ports[point_idx].take().unwrap().parallel();
+                join_handles.extend(receivers.into_iter().map(|mut recv| {
+                    scope.spawn_task(TaskPriority::High, async move {
+                        while let Ok(mut morsel) = recv.recv().await {
+                            morsel.take_consume_token();
+                            let seq = morsel.seq();
+                            build.insert(seq, morsel.into_df().await, params)?;
+                        }
+                        Ok(())
+                    })
+                }));
             },
             RangeJoinState::Probe(probe_state) => {
                 assert!(recv_ports[point_idx].is_none());
@@ -286,37 +458,6 @@ impl ComputeNode for RangeJoinNode {
             RangeJoinState::Done => unreachable!(),
         }
     }
-}
-
-fn transition_to_probe(
-    sink_node: &mut InMemorySinkNode,
-    params: &RangeJoinParams,
-) -> PolarsResult<ProbeState> {
-    let point_df = sink_node.get_output()?.unwrap();
-    let key_col = point_df.column(params.point_key_col())?;
-    let mut point_df = point_df.filter(&key_col.is_not_null())?;
-    debug_assert!(
-        {
-            let key_col = point_df.column(params.point_key_col())?;
-            let expected = key_col
-                .sort(SortOptions::default().with_order_descending(params.descending))
-                .unwrap();
-            *key_col == expected
-        },
-        "point input to range-join node is not sorted correctly"
-    );
-    point_df.rechunk_mut_par();
-    let point_key = point_df
-        .column(params.point_key_col())?
-        .as_materialized_series()
-        .clone();
-    if let Some(col) = &params.point_tmp_key_col {
-        point_df.drop_in_place(col)?;
-    }
-    Ok(ProbeState {
-        point_df,
-        point_key,
-    })
 }
 
 fn op_to_sss<const IS_LOWER: bool>(op: InequalityOperator) -> SearchSortedSide {
@@ -335,10 +476,7 @@ async fn compute_and_emit_task(
     params: &RangeJoinParams,
 ) -> PolarsResult<()> {
     let ideal_morsel_size = get_ideal_morsel_size();
-    let ProbeState {
-        point_df,
-        point_key,
-    } = probe_state;
+    let ProbeState { points, point_key } = probe_state;
 
     let sss_lower = params.lower_op.map(op_to_sss::<true>);
     let sss_upper = params.upper_op.map(op_to_sss::<false>);
@@ -357,7 +495,7 @@ async fn compute_and_emit_task(
     }
 
     let wait_group = WaitGroup::default();
-    let mut builder_point = DataFrameBuilder::new(params.point_schema.clone());
+    let mut builder_point = PointBuilder::new(points, params.point_schema.clone());
     let mut builder_interval = DataFrameBuilder::new(params.interval_schema.clone());
     while let Ok(morsel) = recv.recv().await {
         let (interval_sf, seq, st, _) = morsel.into_inner();
@@ -398,7 +536,7 @@ async fn compute_and_emit_task(
             Some(v) => v,
             None => IdxCa::new_vec(
                 PlSmallStr::EMPTY,
-                vec![point_df.height() as IdxSize; starts.len()],
+                vec![point_key.len() as IdxSize; starts.len()],
             ),
         };
 
@@ -418,12 +556,7 @@ async fn compute_and_emit_task(
             }
 
             let match_len = (end - start) as usize;
-            builder_point.subslice_extend(
-                point_df,
-                start as usize,
-                match_len,
-                ShareStrategy::Never,
-            );
+            builder_point.extend(start, end);
             builder_interval.subslice_extend_repeated(
                 &interval_df,
                 row_idx,
@@ -447,7 +580,7 @@ async fn compute_and_emit_task(
                 wait_group.wait().await;
             }
         }
-        if !builder_point.is_empty() {
+        if builder_point.len() > 0 {
             freeze_builders_and_emit(
                 &mut send,
                 &mut builder_point,
@@ -466,7 +599,7 @@ async fn compute_and_emit_task(
 
 async fn freeze_builders_and_emit(
     send: &mut PortSender,
-    builder_point: &mut DataFrameBuilder,
+    builder_point: &mut PointBuilder<'_>,
     builder_interval: &mut DataFrameBuilder,
     params: &RangeJoinParams,
     seq: MorselSeq,

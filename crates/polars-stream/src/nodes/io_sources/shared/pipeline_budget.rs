@@ -17,7 +17,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 //   delivered bandwidth times the slack, and the count limit is 8192 once a file follows a store
 //   (otherwise the default x2, at most 2048).
 // - Local file fetches grow to as many row groups as it takes to give every decoder a task, plus
-//   one being read.
+//   two. Their count is limited to the same number, as is that of in-memory sources,
+//   unless an env var sets the limit.
 // - In-memory sources and limits set by env vars keep a fixed window.
 // - A fetch larger than the window grows it if it can, else runs alone (`OversizedPermit`).
 // - Each scan starts at the default limits. Bytes above them come from one process-wide pool (a
@@ -195,7 +196,7 @@ struct LogStats {
 pub(crate) enum WindowGrowth<'a> {
     /// The window keeps its limits.
     Fixed,
-    /// As many fetches as it takes to give every decoder a task, plus one being read.
+    /// As many fetches as it takes to give every decoder a task, plus two.
     Local,
     /// Derived from the in-flight byte budget of the fetch's store (see `grow_window`).
     Store(&'a InFlightBudget),
@@ -439,12 +440,20 @@ impl PipelineBudget {
     ) -> PipelinePermit {
         let may_grow = self.can_grow_kbytes && !matches!(window, WindowGrowth::Fixed);
         let inflight = window.inflight();
+        // Enough fetches to give every decoder a task, plus one being read and one that waits for
+        // others to be put in order.
+        let fetches = self.num_pipelines.div_ceil(decode_tasks.max(1)) + 2;
         if matches!(window, WindowGrowth::Local) {
-            // Enough fetches to give every decoder a task, plus one being read.
-            let fetches = self.num_pipelines.div_ceil(decode_tasks.max(1)) + 1;
             self.local_target
                 .fetch_max(fetches.saturating_mul(n_bytes), Ordering::Relaxed);
         }
+        // More of them are of no use if the source is on this machine: they would only wait, decoded,
+        // for the pipelines. So each takes a share of the permits.
+        let count = if inflight.is_none() && self.can_grow_count {
+            (self.count_limit() / fetches).max(1)
+        } else {
+            1
+        };
         if may_grow && self.kbytes.available_permits() < n_bytes.div_ceil(1 << 10) {
             self.grow_window(n_bytes, inflight);
         }
@@ -489,10 +498,12 @@ impl PipelineBudget {
         }
         let _oversized = oversized.then(|| OversizedPermit::new(&self.oversized_in_flight));
 
-        if polars_config::config().log_concurrency() && self.count.available_permits() == 0 {
+        if polars_config::config().log_concurrency() && self.count.available_permits() < count {
             self.log_stats.count_waits.fetch_add(1, Ordering::Relaxed);
         }
-        let _count = self.count.clone().acquire_owned().await.unwrap();
+        // At most `MAX_DEFAULT_COUNT_LIMIT`, unless the source follows a store.
+        let _count = self.count.clone().acquire_many_owned(count as u32);
+        let _count = _count.await.unwrap();
 
         if polars_config::config().log_concurrency() {
             if let Ok(mut last_log) = self.last_reported.lock() {

@@ -143,6 +143,12 @@ impl RowGroupDecoder {
         }
     }
 
+    /// Whether row groups are decoded by `row_group_data_to_df_prefiltered`, unless they are
+    /// sliced or need no filter.
+    pub(super) fn can_prefilter(&self) -> bool {
+        self.prefilters(false, false)
+    }
+
     /// Whether a row group is decoded by `row_group_data_to_df_prefiltered`.
     fn prefilters(&self, sliced: bool, nothing_to_evaluate: bool) -> bool {
         self.use_prefiltered

@@ -2,6 +2,8 @@
 #[cfg(feature = "python")]
 mod python;
 
+#[cfg(feature = "streaming")]
+mod blocks;
 mod cached_arenas;
 #[cfg(feature = "streaming")]
 mod deferred;
@@ -10,21 +12,33 @@ mod distinct_rows;
 mod err;
 #[cfg(not(target_arch = "wasm32"))]
 mod exitable;
+#[cfg(all(feature = "streaming", feature = "python"))]
+mod function_calls;
+#[cfg(feature = "streaming")]
+mod infallible;
+#[cfg(feature = "streaming")]
+mod reduce;
+#[cfg(feature = "streaming")]
+mod streamable;
 
 use std::num::NonZeroUsize;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
 
 pub use anonymous_scan::*;
+#[cfg(feature = "streaming")]
+pub use blocks::{BlockRows, Blocks};
 #[cfg(feature = "csv")]
 pub use csv::*;
 #[cfg(feature = "streaming")]
-pub use deferred::{Collected, Deferral};
+pub use deferred::{Collected, Collector, Deferral};
 #[cfg(feature = "streaming")]
 pub use distinct_rows::DistinctRows;
 #[cfg(not(target_arch = "wasm32"))]
 pub use exitable::*;
 pub use file_list_reader::*;
+#[cfg(all(feature = "streaming", feature = "python"))]
+pub use function_calls::{CallKind, CallResult, FrameFunctionCall, FunctionCall, FunctionCalls};
 #[cfg(feature = "json")]
 pub use ndjson::*;
 #[cfg(feature = "parquet")]
@@ -35,6 +49,7 @@ use polars_core::error::feature_gated;
 use polars_core::frame::PivotColumnNaming;
 use polars_core::prelude::*;
 use polars_core::query_result::QueryResult;
+use polars_core::runtime::waiting_elsewhere;
 #[cfg(feature = "is_between")]
 use polars_defs::expr::ClosedInterval;
 use polars_defs::join::{
@@ -50,6 +65,8 @@ use polars_plan::plans::ExecutionHooks;
 use polars_plan::prelude::ir_plan_to_description;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::slice_enum::Slice;
+#[cfg(feature = "streaming")]
+pub use reduce::ColumnReduction;
 
 use crate::frame::cached_arenas::CachedArena;
 use crate::prelude::*;
@@ -577,6 +594,8 @@ impl LazyFrame {
             deferred::make_sorts_stable(root, opt_flags, ir_arena);
             deferred::keep_order(root, ir_arena, expr_arena);
             deferred::mark_in_memory_groups(root, ir_arena, expr_arena);
+            #[cfg(feature = "top_k")]
+            deferred::mark_in_memory_ties(root, ir_arena, expr_arena);
         } else {
             deferred::keep_order_of_frames(root, ir_arena, expr_arena);
         }
@@ -664,7 +683,17 @@ impl LazyFrame {
     /// `engine`.
     ///
     /// The query is optimized prior to execution.
-    pub fn collect_with_engine(mut self, engine: Engine) -> PolarsResult<QueryResult> {
+    pub fn collect_with_engine(self, engine: Engine) -> PolarsResult<QueryResult> {
+        self.collect_plan(engine, |_, _| ())
+    }
+
+    /// Like [`Self::collect_with_engine`], but calls `edit_plan` with the optimized plan and the
+    /// engine that runs it.
+    fn collect_plan(
+        mut self,
+        engine: Engine,
+        edit_plan: impl FnOnce(&mut IRPlan, Engine),
+    ) -> PolarsResult<QueryResult> {
         #[cfg(feature = "streaming")]
         if engine != Engine::Gpu
             && let Some(df) = self.collect_in_passes(engine)?
@@ -733,6 +762,7 @@ impl LazyFrame {
                 }
             })?;
         }
+        edit_plan(&mut ir_plan, engine);
 
         match engine {
             Engine::Streaming => feature_gated!("streaming", {
@@ -823,7 +853,7 @@ impl LazyFrame {
         let ldf = self.sink_batches(
             PlanCallback::new(move |df| {
                 // Stop if receiver has closed.
-                let send_result = send.send(Ok(df));
+                let send_result = waiting_elsewhere(|| send.send(Ok(df)));
                 Ok(send_result.is_err())
             }),
             maintain_order,
@@ -2505,6 +2535,6 @@ impl Iterator for CollectBatches {
 
     fn next(&mut self) -> Option<Self::Item> {
         self.start();
-        self.recv.recv().ok()
+        waiting_elsewhere(|| self.recv.recv()).ok()
     }
 }

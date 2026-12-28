@@ -15,7 +15,7 @@
     not(target_os = "emscripten"),
 ))]
 mod jemalloc {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use tikv_jemalloc_sys as jemalloc_sys;
@@ -23,10 +23,26 @@ mod jemalloc {
     use crate::estimate_memory_usage;
 
     /// Purged on top of the excess, so that the next allocations don't purge again.
-    const SLACK_BYTES: u64 = 32 << 20;
+    const SLACK_BYTES: u64 = 8 << 20;
 
     /// Fewer dirty pages than this are not worth visiting every arena for.
-    const MIN_PURGE_BYTES: u64 = 16 << 20;
+    const MIN_PURGE_BYTES: u64 = 4 << 20;
+
+    /// By default, jemalloc makes four arenas per core. Memory that was freed in one of them does
+    /// not serve allocations in another, so with the large, short-lived buffers of the engine most
+    /// of it lies idle. With an arena for four cores, queries take the same time.
+    ///
+    /// But threads would wait for each other to allocate a few bytes, for the rows of each of many
+    /// groups. So each arena has the slabs for small allocations four times.
+    ///
+    /// jemalloc also adds a page to every allocation of 16 KB or more, to give them different
+    /// positions in the cache. Columns of compressed blocks are often not much larger than that.
+    ///
+    /// jemalloc reads this when it starts. The environment variable `_RJEM_MALLOC_CONF` goes first.
+    #[used]
+    #[unsafe(export_name = "_rjem_malloc_conf")]
+    static MALLOC_CONF: Option<&'static c_char> =
+        Some(unsafe { &*c"narenas_ratio:0.25,bin_shards:1-4096:4,cache_oblivious:false".as_ptr() });
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
 

@@ -18,6 +18,8 @@ use crate::morsel::{Morsel, MorselSeq, SourceToken};
 use crate::pipe::{RecvPort, SendPort};
 use crate::utils::morsel_distributor::morsel_distributor;
 
+const MIN_BATCH_LEN: u64 = 1 << 16;
+
 /// The rows `[i + offset, i + offset + length)` form the window of row `i`, clipped to the input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RollingFixedWindow {
@@ -48,7 +50,9 @@ impl fmt::Display for RollingFixedWindow {
 /// in its window.
 ///
 /// The function is applied to contiguous batches of rows and must return one value per row, with
-/// the windows truncated at the edges of the batch.
+/// the windows truncated at the edges of the batch. A batch has the same rows however the input is
+/// split: functions that update their result from one window to the next round differently if they
+/// start at another row.
 pub struct RollingFixedWindowNode {
     func: Arc<dyn ColumnsUdf>,
     window: RollingFixedWindow,
@@ -85,40 +89,36 @@ impl RollingFixedWindowNode {
         }
     }
 
-    /// Returns the rows to apply the function to, together with the range of its output to send,
-    /// if enough rows are ready to be sent.
-    fn next_batch(&mut self) -> Option<(DataFrame, usize, usize)> {
-        let buf_end = self.buf_start + self.buf.height() as u64;
-        let ahead = self.window.ahead();
-        let behind = self.window.behind();
+    /// The number of rows that a batch sends, except for the last one.
+    fn batch_len(&self) -> u64 {
+        // Every batch also computes up to `behind + ahead + 1` rows around the rows that it sends.
+        // This keeps the overhead at most 25%.
+        MIN_BATCH_LEN.max(4 * (self.window.behind() + self.window.ahead() + 1))
+    }
 
-        let ready_end = buf_end.saturating_sub(ahead);
-        let num_ready = ready_end.saturating_sub(self.next_row);
-
-        // Every batch also computes up to `behind + ahead + 1` rows around the ready rows that it
-        // doesn't send, so wait until four times as many rows are ready to keep this overhead at
-        // most 25%.
-        let min_ready = 4 * (behind + ahead + 1);
-        if num_ready < min_ready {
+    /// Returns the rows to apply the function to, together with the first row of its output to
+    /// send, if enough rows are there.
+    fn next_batch(&mut self) -> Option<(DataFrame, usize)> {
+        let end = self.next_row + self.batch_len();
+        let batch_end = end + self.window.ahead();
+        if self.buf_start + (self.buf.height() as u64) < batch_end {
             return None;
         }
-
-        let batch = self.buf.clone();
+        let batch = self.buf.slice(0..(batch_end - self.buf_start) as usize);
         let out_offset = (self.next_row - self.buf_start) as usize;
-        self.next_row = ready_end;
+        self.next_row = end;
 
-        // Some functions limit the window size to the batch size, so keep at least a full window
-        // for the next batch. The first batch holds one as `min_ready >= length`.
-        let keep_start = ready_end
-            .saturating_sub(behind)
-            .min(buf_end.saturating_sub(self.window.length as u64))
+        // Some functions limit the window size to the batch size, so the next batch starts at
+        // least a full window earlier. This also holds the rows behind.
+        let keep_start = end
+            .saturating_sub(self.window.length as u64)
             .max(self.buf_start);
         self.buf = self
             .buf
             .slice((keep_start - self.buf_start) as usize..self.buf.height());
         self.buf_start = keep_start;
 
-        Some((batch, out_offset, num_ready as usize))
+        Some((batch, out_offset))
     }
 
     fn evaluate(
@@ -255,14 +255,15 @@ impl ComputeNode for RollingFixedWindowNode {
 
                 self.buf.vstack_mut_owned(df)?;
 
-                if let Some((batch, out_offset, out_len)) = self.next_batch() {
-                    let morsel = Morsel::new_unregistered(batch, seq, source_token);
+                let batch_len = self.batch_len() as usize;
+                while let Some((batch, out_offset)) = self.next_batch() {
+                    let morsel = Morsel::new_unregistered(batch, seq, source_token.clone());
                     if distributor
-                        .send((morsel, (out_offset, out_len)))
+                        .send((morsel, (out_offset, batch_len)))
                         .await
                         .is_err()
                     {
-                        break;
+                        return Ok(());
                     }
                 }
             }

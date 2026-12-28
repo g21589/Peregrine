@@ -53,8 +53,20 @@ jobs:
           c='-msse3 -mssse3 -msse4.1 -msse4.2 -mpopcnt -mcx16 -mavx -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mpclmul -mmovbe'
           echo "RUSTFLAGS=-C target-feature=$rust -Z tune-cpu=skylake" >> $GITHUB_ENV
           echo "CFLAGS=$c -mtune=skylake" >> $GITHUB_ENV
+          # Puts the functions that are used next to each other, which saves up to 30 MB of memory.
+          linker=$PWD/tools/function-order/link-cc.py
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$linker" >> $GITHUB_ENV
       - if: matrix.arch == 'arm64'
         run: echo JEMALLOC_SYS_WITH_LG_PAGE=16 >> $GITHUB_ENV
+      # `dist-release` optimizes all crates together, which takes more than the 16 GB of the machine.
+      - name: Add swap space
+        run: |
+          df -h /
+          sudo fallocate -l 12G /peregrine-swap
+          sudo chmod 600 /peregrine-swap
+          sudo mkswap /peregrine-swap
+          sudo swapon /peregrine-swap
+          free -h
       - name: Build the wheel
         uses: PyO3/maturin-action@v1
         with:

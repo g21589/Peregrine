@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, GroupPositions};
-use polars_core::runtime::ASYNC;
+use polars_core::runtime::{ASYNC, busy_elsewhere};
 use polars_error::PolarsResult;
 use polars_expr::prelude::{AggregationContext, ExecutionState, PhysicalExpr};
 
@@ -28,7 +28,7 @@ impl StreamExpr {
             let phys_expr = self.inner.clone();
             let df = df.clone();
             ASYNC
-                .spawn_blocking(move || phys_expr.evaluate(&df, &state))
+                .spawn_blocking(move || busy_elsewhere(|| phys_expr.evaluate(&df, &state)))
                 .await
                 .unwrap()
         } else {
@@ -69,9 +69,11 @@ impl StreamExpr {
             let df = df.clone();
             ASYNC
                 .spawn_blocking(move || {
-                    Ok(phys_expr
-                        .evaluate_on_groups(&df, &groups, &state)?
-                        .into_static())
+                    busy_elsewhere(|| {
+                        Ok(phys_expr
+                            .evaluate_on_groups(&df, &groups, &state)?
+                            .into_static())
+                    })
                 })
                 .await
                 .unwrap()

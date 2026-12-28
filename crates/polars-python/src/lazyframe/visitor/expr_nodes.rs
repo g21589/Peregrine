@@ -2233,7 +2233,9 @@ pub(crate) fn into_py(py: Python<'_>, expr: &AExpr) -> PyResult<Py<PyAny>> {
                     return Err(PyNotImplementedError::new_err("business"));
                 },
                 #[cfg(feature = "top_k")]
-                IRFunctionExpr::TopKBy { descending } => ("top_k_by", descending).into_py_any(py),
+                IRFunctionExpr::TopKBy { descending, .. } => {
+                    ("top_k_by", descending).into_py_any(py)
+                },
                 IRFunctionExpr::EwmMeanBy { half_life } => {
                     (PyEwmFunction::MeanBy, Wrap(*half_life)).into_py_any(py)
                 },

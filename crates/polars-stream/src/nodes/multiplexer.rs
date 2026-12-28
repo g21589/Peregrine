@@ -1,16 +1,58 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use polars_async::executor::TaskMetricAggregator;
+use parking_lot::Mutex;
+use polars_async::executor::{self, TaskMetricAggregator};
 use polars_async::primitives::wait_group::WaitGroup;
-use polars_ooc::{MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
+use polars_ooc::{CompressedFrame, MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use super::compute_node_prelude::*;
 use crate::morsel::SourceToken;
 
+/// The number of frames that a blocked output keeps as they are. It probably has to wait for the
+/// end of the input if there are more, so these are compressed.
+const MAX_PLAIN_FRAMES: usize = 16;
+
+/// The rows of a morsel that an output did not take yet.
+#[derive(Clone)]
+enum BufferedFrame {
+    Plain(SpillFrame),
+    /// A task replaces the frame.
+    Compressed(Arc<Mutex<Result<CompressedFrame, SpillFrame>>>),
+}
+
+impl BufferedFrame {
+    /// Starts to compress the rows.
+    fn compress(sf: SpillFrame) -> (Self, JoinHandle<()>) {
+        let slot = Arc::new(Mutex::new(Err(sf.clone())));
+        let weak = Arc::downgrade(&slot);
+        let task = executor::spawn(TaskPriority::High, None, async move {
+            if weak.strong_count() == 0 {
+                return;
+            }
+            let compressed = CompressedFrame::new(&*sf.get().await);
+            if let Some(slot) = weak.upgrade() {
+                *slot.lock() = Ok(compressed);
+            }
+        });
+        (Self::Compressed(slot), task)
+    }
+
+    fn into_sf(self) -> SpillFrame {
+        match self {
+            Self::Plain(sf) => sf,
+            Self::Compressed(slot) => match &*slot.lock() {
+                Ok(compressed) => SpillFrame::new_unregistered(compressed.decompress()),
+                // The output is faster than the task.
+                Err(sf) => sf.clone(),
+            },
+        }
+    }
+}
+
 enum BufferedStream {
-    Open(VecDeque<(SpillFrame, MorselSeq)>, MostRecentSpillContext),
+    Open(VecDeque<(BufferedFrame, MorselSeq)>, MostRecentSpillContext),
     Closed,
 }
 
@@ -131,7 +173,7 @@ impl ComputeNode for MultiplexerNode {
         scope: &'s TaskScope<'s, 'env>,
         recv_ports: &mut [Option<RecvPort<'_>>],
         send_ports: &mut [Option<SendPort<'_>>],
-        _state: &'s StreamingExecutionState,
+        state: &'s StreamingExecutionState,
         join_handles: &mut Vec<JoinHandle<PolarsResult<()>>>,
     ) {
         assert!(recv_ports.len() == 1 && !send_ports.is_empty());
@@ -143,7 +185,7 @@ impl ComputeNode for MultiplexerNode {
                 MostRecentSpillContext,
             ),
             Buffering(
-                &'a mut VecDeque<(SpillFrame, MorselSeq)>,
+                &'a mut VecDeque<(BufferedFrame, MorselSeq)>,
                 MostRecentSpillContext,
             ),
             Inactive,
@@ -171,7 +213,9 @@ impl ComputeNode for MultiplexerNode {
         // TODO: parallel multiplexing.
         if let Some(mut receiver) = recv_ports[0].take().map(|r| r.serial()) {
             let buffered_source_token = buffered_source_token.clone();
+            let max_tasks = state.num_pipelines;
             join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                let mut tasks = VecDeque::new();
                 loop {
                     let Ok(mut morsel) = receiver.recv().await else {
                         break;
@@ -181,6 +225,12 @@ impl ComputeNode for MultiplexerNode {
                     let mut anyone_interested = false;
                     let mut active_listener_interested = false;
                     let seq = morsel.seq();
+                    // The same for all outputs.
+                    let mut compressed = None;
+                    // Not more frames than can be compressed at once wait for it.
+                    while tasks.len() >= max_tasks {
+                        tasks.pop_front().unwrap().await;
+                    }
                     for buf_sender in &mut buf_senders {
                         match buf_sender {
                             Listener::Active(s, ctx) => {
@@ -197,8 +247,18 @@ impl ComputeNode for MultiplexerNode {
                             },
                             Listener::Buffering(b, ctx) => {
                                 let sf = morsel.sf().clone();
-                                ctx.register(&sf).await;
-                                b.push_front((sf, seq));
+                                let frame = if b.len() < MAX_PLAIN_FRAMES {
+                                    ctx.register(&sf).await;
+                                    BufferedFrame::Plain(sf)
+                                } else {
+                                    let compress = || {
+                                        let (frame, task) = BufferedFrame::compress(sf);
+                                        tasks.push_back(task);
+                                        frame
+                                    };
+                                    compressed.get_or_insert_with(compress).clone()
+                                };
+                                b.push_front((frame, seq));
                                 anyone_interested = true;
                             },
                             Listener::Inactive => {},
@@ -229,7 +289,8 @@ impl ComputeNode for MultiplexerNode {
                 let buffered_source_token = buffered_source_token.clone();
                 join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                     // First we try to flush all the old buffered data.
-                    while let Some((sf, seq)) = buf.pop_back() {
+                    while let Some((frame, seq)) = buf.pop_back() {
+                        let sf = frame.into_sf();
                         let mut morsel = Morsel::new(sf, seq, buffered_source_token.clone());
                         morsel.set_consume_token(wait_group.token());
                         if sender.send(morsel).await.is_err() {
@@ -241,7 +302,7 @@ impl ComputeNode for MultiplexerNode {
                             drop(sender);
                             while let Some((sf, seq, source_token)) = rx.recv().await {
                                 source_token.stop();
-                                buf.push_front((sf, seq));
+                                buf.push_front((BufferedFrame::Plain(sf), seq));
                             }
                             return Ok(());
                         }

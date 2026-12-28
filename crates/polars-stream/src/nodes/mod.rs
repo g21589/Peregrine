@@ -11,6 +11,7 @@ pub mod dynamic_slice;
 pub mod ewm;
 pub mod filter;
 pub mod forward_fill;
+pub mod function_by;
 pub mod gather;
 pub mod gather_every;
 pub mod group_by;
@@ -21,6 +22,7 @@ pub mod in_memory_source;
 pub mod input_independent_select;
 #[cfg(feature = "interpolate")]
 pub mod interpolate;
+pub mod into_one_row;
 pub mod io_sinks;
 pub mod io_sources;
 #[cfg(feature = "is_first_distinct")]
@@ -33,8 +35,11 @@ pub mod merge_sorted;
 pub mod multiplexer;
 pub mod negative_slice;
 pub mod ordered_union;
+pub mod partitioned_distinct;
 pub mod partitioned_group_by;
 pub mod peak_minmax;
+#[cfg(feature = "range")]
+pub mod range;
 pub mod recursive;
 pub mod reduce;
 pub mod repeat;

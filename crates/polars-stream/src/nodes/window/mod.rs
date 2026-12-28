@@ -1,5 +1,6 @@
 mod evaluate;
 mod flush;
+mod ordered_partitions;
 mod sink_partitions;
 mod tuning;
 
@@ -10,10 +11,14 @@ use polars_core::prelude::*;
 use polars_core::schema::Schema;
 use polars_expr::hash_keys::KeyEncoder;
 use polars_expr::prelude::WindowExpr;
-use polars_ooc::{LeastRecentSpillContext, ParameterFreeSpillContext, SpillFrame, memory_manager};
+use polars_ooc::{
+    LeastRecentSpillContext, MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame,
+    memory_manager,
+};
 use polars_utils::pl_str::PlSmallStr;
 
 use self::flush::FlushState;
+use self::ordered_partitions::OrderedPartitions;
 use self::sink_partitions::SinkPartitions;
 use self::tuning::WindowTuning;
 use super::compute_node_prelude::*;
@@ -158,8 +163,8 @@ impl WindowParams {
 /// the input morsels, which are output with fresh sequence numbers in input order. Without
 /// `maintain_order` the rows are output in an unspecified order.
 ///
-/// When the rows of a partition may be evaluated in any order and the stored morsels need too
-/// much memory, the rows are instead hash partitioned as they arrive, and each partition is
+/// Once the stored morsels need too much memory, the rows are instead hash partitioned as they
+/// arrive, see [`OrderedPartitions`]. When they may be output in any order, each partition is
 /// evaluated when it is output.
 pub struct WindowNode {
     params: Arc<WindowParams>,
@@ -175,6 +180,8 @@ enum WindowState {
         spill_ctx: LeastRecentSpillContext,
         /// With [`WindowOutput::SinkPartitions`].
         partitions: Option<SinkPartitions>,
+        /// With [`WindowOutput::OrderedMorsels`].
+        ordered_partitions: Option<OrderedPartitions>,
     },
     Flush(FlushState),
     Done,
@@ -193,6 +200,23 @@ struct StoredMorsel {
     bytes: usize,
 }
 
+impl StoredMorsel {
+    /// All needed columns.
+    async fn into_df(self) -> DataFrame {
+        let mut df = self.sf.into_df().await;
+        if let Some(kept) = self.kept {
+            let kept = kept.into_df().await;
+            // SAFETY: both have the height of the morsel, and different columns.
+            unsafe { df.hstack_mut_unchecked(kept.columns()) };
+        }
+        df
+    }
+
+    fn into_df_blocking(self) -> DataFrame {
+        polars_async::ASYNC.block_in_place_on(self.into_df())
+    }
+}
+
 impl WindowNode {
     pub fn new(
         params: Arc<WindowParams>,
@@ -202,6 +226,8 @@ impl WindowNode {
         let tuning = WindowTuning::from_env();
         let partitions =
             (params.output == WindowOutput::SinkPartitions).then(|| SinkPartitions::new(&tuning));
+        let ordered_partitions = (params.output == WindowOutput::OrderedMorsels)
+            .then(|| OrderedPartitions::new(num_pipelines));
         Self {
             params,
             tuning,
@@ -210,6 +236,7 @@ impl WindowNode {
                 morsels: (0..num_pipelines).map(|_| Vec::new()).collect(),
                 spill_ctx: LeastRecentSpillContext::new("window".into(), task_metrics),
                 partitions,
+                ordered_partitions,
             },
         }
     }
@@ -237,11 +264,28 @@ impl ComputeNode for WindowNode {
                 morsels,
                 spill_ctx,
                 partitions,
+                ordered_partitions,
             } = std::mem::replace(&mut self.state, WindowState::Done)
             else {
                 unreachable!()
             };
+            let ordered_partitions = ordered_partitions.filter(|p| p.is_partitioning());
             self.state = WindowState::Flush(match partitions {
+                _ if let Some(partitions) = ordered_partitions => {
+                    for m in morsels.into_iter().flatten() {
+                        partitions.insert(m.seq, &m.into_df_blocking(), &self.params)?;
+                    }
+                    let spill_ctxs = (
+                        spill_ctx,
+                        MostRecentSpillContext::new("window-partitions".into(), None),
+                    );
+                    FlushState::new(
+                        self.params.clone(),
+                        partitions.evaluate(&self.params, &state.in_memory_exec_state)?,
+                        self.tuning.output_ahead_bytes(),
+                        spill_ctxs,
+                    )
+                },
                 Some(partitions) if partitions.is_partitioning() => {
                     for m in morsels.into_iter().flatten() {
                         partitions.insert_blocking(m.sf.into_df_blocking(), &self.params)?;
@@ -311,12 +355,14 @@ impl ComputeNode for WindowNode {
                 morsels,
                 spill_ctx,
                 partitions,
+                ordered_partitions,
             } => {
                 assert!(send_ports[0].is_none());
                 let receivers = recv_ports[0].take().unwrap().parallel();
                 let params = &*self.params;
                 let spill_ctx = &*spill_ctx;
                 let partitions = partitions.as_ref();
+                let ordered_partitions = ordered_partitions.as_ref();
 
                 for (local, mut recv) in morsels.iter_mut().zip(receivers) {
                     join_handles.push(scope.spawn_task(TaskPriority::High, async move {
@@ -332,7 +378,22 @@ impl ComputeNode for WindowNode {
                                 partitions.insert(df, params).await?;
                                 continue;
                             }
+                            if let Some(partitions) = ordered_partitions
+                                && partitions.is_partitioning()
+                            {
+                                for m in local.drain(..) {
+                                    let seq = m.seq;
+                                    partitions.insert(seq, &m.into_df().await, params)?;
+                                }
+                                morsel.take_consume_token();
+                                let seq = morsel.seq();
+                                partitions.insert(seq, &morsel.into_df().await, params)?;
+                                continue;
+                            }
                             let m = store_morsel(morsel, params, spill_ctx).await;
+                            if let Some(partitions) = ordered_partitions {
+                                partitions.add_whole_bytes(m.bytes);
+                            }
                             if let Some(partitions) = partitions {
                                 partitions.add_whole_bytes(m.bytes);
                             }
