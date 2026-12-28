@@ -22,7 +22,6 @@ use polars_core::series::IsSorted;
 use polars_core::series::builder::SeriesBuilder;
 use polars_core::with_match_physical_numeric_polars_type;
 use polars_utils::aliases::PlSeedableRandomStateQuality;
-use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
@@ -90,11 +89,10 @@ impl PyLazyFrame {
         let ldf = self.ldf.read().clone();
         let rows = BlockRows::AtMost(BLOCK_ROWS);
         let mut blocks = py.enter_polars(|| ldf.into_blocks(rows, false))?;
-        // SAFETY: this is a list. Nothing else uses it until all of its items are set.
-        let list = unsafe {
-            let list = ffi::PyList_New(height as ffi::Py_ssize_t);
-            Bound::from_owned_ptr_or_err(py, list)?.cast_into_unchecked::<PyList>()
-        };
+        // This writes to the memory of the list. The system would map a page twice, and interrupt the
+        // other threads, if it was read first, as `set_item` does.
+        let list = PyList::new(py, [py.None()])?.as_sequence().repeat(height)?;
+        let list = list.cast_into::<PyList>()?;
         let mut start = 0;
         while let Some(df) = py.enter_polars(|| blocks.next().transpose())? {
             let s = df.columns()[0].as_materialized_series();
