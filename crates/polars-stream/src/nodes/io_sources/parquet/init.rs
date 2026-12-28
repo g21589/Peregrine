@@ -285,13 +285,8 @@ impl ParquetReadImpl {
         } else {
             InFlightLimit::default_size(num_pipelines)
         };
-        // In thirds, so that a row group with few values, which takes little memory and is soon
-        // done, can count as two of them.
         let mut decoded_limit = InFlightLimit::new(3 * max_decoded);
         let share_of_limit = move |decode_tasks: usize| {
-            if decode_tasks <= 2 && !looks_ahead {
-                return 2;
-            }
             let tasks_per_pipeline = decode_tasks.div_ceil(num_pipelines);
             (3 * tasks_per_pipeline).min(max_decoded)
         };
