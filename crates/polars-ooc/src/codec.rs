@@ -496,7 +496,7 @@ unsafe fn prefetch<'a>(rows: &[RowRef], i: usize, ints: impl Fn(usize) -> &'a In
 /// The values that tell whether they repeat.
 const SAMPLED_NUMBERS: usize = 1024;
 /// With random values from a set, more different ones in the sample are from too large a set.
-const MAX_DIFFERENT_NUMBERS: usize = 950;
+const MAX_DIFFERENT_NUMBERS: usize = 1000;
 
 pub struct CompressedPrimitive {
     /// The values, or their numbers in `dictionary`.
@@ -513,10 +513,12 @@ impl CompressedPrimitive {
         let mut values = Ints::compress(array.values(), validity);
         let mut dictionary = None;
         // Few bits for a value cannot get much fewer.
+        let max_size = values.size() / 4 * 3;
         if size_of::<T>() >= 4
             && values.size() > 2 * array.len()
-            && let Some((numbers, different)) = Self::to_dictionary(array.values(), validity)
-            && numbers.size() + size_of_val(&*different) < values.size() / 4 * 3
+            && let Some((numbers, different)) =
+                Self::to_dictionary(array.values(), validity, max_size)
+            && numbers.size() + size_of_val(&*different) < max_size
         {
             values = numbers;
             dictionary = Some(different);
@@ -528,10 +530,12 @@ impl CompressedPrimitive {
         }
     }
 
-    /// Finds the numbers of the values if they repeat. Nulls get any number.
+    /// Finds the numbers of the values if they repeat. Nulls get any number. Does not try if the
+    /// result is likely to be larger than `max_size`.
     fn to_dictionary<T: Packable>(
         values: &[T],
         validity: Option<&Bitmap>,
+        max_size: usize,
     ) -> Option<(Ints, Box<[u64]>)> {
         if values.len() < 4 * SAMPLED_NUMBERS {
             return None;
@@ -544,6 +548,18 @@ impl CompressedPrimitive {
         sample.sort_unstable();
         sample.dedup();
         if sample.len() > MAX_DIFFERENT_NUMBERS {
+            return None;
+        }
+        // If few values are in the sample more than once, there are about so many (see the birthday
+        // problem).
+        let num_repeated = SAMPLED_NUMBERS - sample.len();
+        let num_different = if num_repeated < SAMPLED_NUMBERS / 4 {
+            SAMPLED_NUMBERS * SAMPLED_NUMBERS / (2 * num_repeated)
+        } else {
+            sample.len()
+        };
+        let min_bits = num_different.ilog2() as usize;
+        if values.len() * min_bits / 8 + sample.len() * size_of::<u64>() > max_size {
             return None;
         }
 

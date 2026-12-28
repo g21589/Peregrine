@@ -120,8 +120,14 @@ pub type InFlightPermit = Arc<OwnedSemaphorePermit>;
 
 impl InFlightLimit {
     /// The number of morsels that is enough for `num_pipelines` tasks that process them at the same
-    /// time. Some more than the tasks: others go on while one takes longer than usual.
+    /// time. More than the tasks: others go on while one takes longer than usual, or waits for its
+    /// turn to be written.
     pub fn default_size(num_pipelines: usize) -> usize {
+        2 * num_pipelines
+    }
+
+    /// For morsels that take much longer to read than what follows, so that fewer wait.
+    pub fn size_for_slow_source(num_pipelines: usize) -> usize {
         num_pipelines + num_pipelines.div_ceil(2)
     }
 
