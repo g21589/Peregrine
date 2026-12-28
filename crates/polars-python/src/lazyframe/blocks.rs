@@ -20,9 +20,11 @@ use polars_core::frame::DataFrame;
 use polars_core::runtime::busy_elsewhere;
 use polars_core::series::IsSorted;
 use polars_core::series::builder::SeriesBuilder;
+use polars_core::with_match_physical_numeric_polars_type;
 use polars_utils::aliases::PlSeedableRandomStateQuality;
+use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyList, PyTuple};
 
 use super::PyLazyFrame;
 use super::general::{PyCollected, collected};
@@ -81,6 +83,45 @@ impl PyLazyFrame {
             }
             PolarsResult::Ok(builder.freeze(name.clone()).into())
         })
+    }
+
+    /// Returns the values of the only column of the result, which has `height` rows, as a list.
+    fn to_list<'py>(&self, py: Python<'py>, height: usize) -> PyResult<Bound<'py, PyList>> {
+        let ldf = self.ldf.read().clone();
+        let rows = BlockRows::AtMost(BLOCK_ROWS);
+        let mut blocks = py.enter_polars(|| ldf.into_blocks(rows, false))?;
+        // SAFETY: this is a list. Nothing else uses it until all of its items are set.
+        let list = unsafe {
+            let list = ffi::PyList_New(height as ffi::Py_ssize_t);
+            Bound::from_owned_ptr_or_err(py, list)?.cast_into_unchecked::<PyList>()
+        };
+        let mut start = 0;
+        while let Some(df) = py.enter_polars(|| blocks.next().transpose())? {
+            let s = df.columns()[0].as_materialized_series();
+            macro_rules! set_items {
+                ($values:expr) => {
+                    for (i, value) in $values.enumerate() {
+                        list.set_item(start + i, value)?;
+                    }
+                };
+            }
+            match s.dtype() {
+                DataType::Boolean => set_items!(s.bool().unwrap().iter()),
+                dtype if dtype.is_primitive_numeric() => {
+                    with_match_physical_numeric_polars_type!(s.dtype(), |$T| {
+                        let ca: &ChunkedArray<$T> = s.as_ref().as_ref();
+                        set_items!(ca.iter())
+                    })
+                },
+                _ => {
+                    let values = PySeries::from(s.clone()).to_list(py)?;
+                    set_items!(values.cast_into::<PyList>()?.iter())
+                },
+            }
+            start += s.len();
+        }
+        assert_eq!(start, height);
+        Ok(list)
     }
 
     /// Reads the only column of the result, which has `height` numbers, into one chunk that has NaN

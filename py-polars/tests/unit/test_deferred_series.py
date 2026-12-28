@@ -847,3 +847,11 @@ def test_operators_on_a_single_value(
                     for df in (deferred, expected)
                 )
                 assert_same(actual, wanted)
+
+
+def test_to_list(frames: tuple[pl.DataFrame, pl.DataFrame]) -> None:
+    expected, deferred = frames
+    for name in expected.columns:
+        # As text, since NaN is not equal to itself.
+        assert repr(deferred[name].to_list()) == repr(expected[name].to_list()), name
+    assert deferred["y"].filter(deferred["y"] > math.inf).to_list() == []

@@ -360,12 +360,7 @@ def map_elements(
 def to_list(s: Series) -> list[Any] | None:
     if (deferred := s._deferred) is None or deferred.source._contents is not None:
         return None
-    values: list[Any] = [None] * len(s)
-    start = 0
-    for block in _blocks(deferred.to_plan()):
-        values[start : start + block.height] = block.to_series()._s.to_list()
-        start += block.height
-    return values
+    return deferred.to_plan()._ldf.to_list(len(s))
 
 
 def scatter(s: Series, indices: Series, values: Series) -> bool:
