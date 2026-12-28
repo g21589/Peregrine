@@ -286,6 +286,9 @@ impl ParquetReadImpl {
             InFlightLimit::default_size(num_pipelines)
         };
         let mut decoded_limit = InFlightLimit::new(3 * max_decoded);
+        if !looks_ahead {
+            decoded_limit = decoded_limit.growing_by(3 * num_pipelines);
+        }
         let share_of_limit = move |decode_tasks: usize| {
             let tasks_per_pipeline = decode_tasks.div_ceil(num_pipelines);
             (3 * tasks_per_pipeline).min(max_decoded)

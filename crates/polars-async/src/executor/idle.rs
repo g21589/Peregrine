@@ -114,6 +114,13 @@ thread_local! {
     static IS_BUSY_ELSEWHERE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether at least half of the workers have nothing to do right now.
+pub fn is_half_idle() -> bool {
+    let executor = Executor::global();
+    let num_idle = executor.park_groups.iter().map(|group| group.num_idle());
+    2 * num_idle.sum::<usize>() >= executor.thread_task_lists.len()
+}
+
 /// Runs `f`, for which tasks of the executor wait, on a thread that is not one of its workers. The
 /// workers do not count as idle until then.
 pub fn busy_elsewhere<R>(f: impl FnOnce() -> R) -> R {

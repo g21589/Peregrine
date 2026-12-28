@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use polars_async::executor::when_idle;
+use polars_async::executor::{is_half_idle, when_idle};
 use polars_async::primitives::linearizer::{Inserter, Linearizer};
 use polars_async::primitives::wait_group::WaitToken;
 use polars_core::frame::DataFrame;
@@ -113,12 +113,20 @@ pub struct InFlightLimit {
     own_permits: Arc<Semaphore>,
     /// For all senders.
     shared_permits: Arc<Semaphore>,
+    /// How many more permits there can be, see [`growing_by`](Self::growing_by).
+    max_more: usize,
+    /// How often half of the workers had nothing to do while there was no permit, minus how often
+    /// they had.
+    num_starved: usize,
 }
 
 /// Held by a morsel until it is consumed. Morsels that are slices of the same rows share one.
 pub type InFlightPermit = Arc<OwnedSemaphorePermit>;
 
 impl InFlightLimit {
+    /// There is one more permit after the workers had nothing to do this many times.
+    const MAX_STARVED: usize = 4;
+
     /// The number of morsels that is enough for `num_pipelines` tasks that process them at the same
     /// time. More than the tasks: others go on while one takes longer than usual, or waits for its
     /// turn to be written.
@@ -137,7 +145,16 @@ impl InFlightLimit {
         Self {
             own_permits: Arc::new(Semaphore::new(limit)),
             shared_permits: Arc::new(Semaphore::new(0)),
+            max_more: 0,
+            num_starved: 0,
         }
+    }
+
+    /// Allows up to `max_more` more if they are needed to keep the workers busy. This is so if the
+    /// rows are quickly made, but wait for a node that takes them one after another.
+    pub fn growing_by(mut self, max_more: usize) -> Self {
+        self.max_more = max_more;
+        self
     }
 
     /// One for each of several senders, for `limit` morsels altogether. Every sender can always have
@@ -147,6 +164,8 @@ impl InFlightLimit {
         (0..num_senders).map(move |_| Self {
             own_permits: Arc::new(Semaphore::new(1)),
             shared_permits: shared_permits.clone(),
+            max_more: 0,
+            num_starved: 0,
         })
     }
 
@@ -165,6 +184,18 @@ impl InFlightLimit {
         for permits in [own, shared] {
             if let Ok(permit) = permits.clone().try_acquire_many_owned(n) {
                 return Some(Arc::new(permit));
+            }
+        }
+        if self.max_more >= n as usize {
+            self.num_starved = if is_half_idle() {
+                self.num_starved + 1
+            } else {
+                self.num_starved.saturating_sub(1)
+            };
+            if self.num_starved == Self::MAX_STARVED {
+                self.num_starved = 0;
+                self.max_more -= n as usize;
+                own.add_permits(n as usize);
             }
         }
         // Workers can be busy with what waits for this morsel, such as a function of the user that

@@ -578,7 +578,7 @@ impl FileReader for IpcFileReader {
         // For all rows from the start of the decoding to the end of the pipes, as they take the most
         // memory. Record batches usually have several times the rows of a morsel.
         let max_decoded = InFlightLimit::default_size(num_pipelines);
-        let mut decoded_limit = InFlightLimit::new(max_decoded);
+        let mut decoded_limit = InFlightLimit::new(max_decoded).growing_by(num_pipelines);
 
         // Receives fetched record batches and synchronizes row position, then calls decode.
         let decode_dispatch_task = if maintain_order {

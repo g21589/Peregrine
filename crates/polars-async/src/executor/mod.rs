@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker as WorkQueue};
 use crossbeam_utils::CachePadded;
 use idle::IdleWaiters;
-pub use idle::{WhenIdle, busy_elsewhere, waiting_elsewhere, when_idle};
+pub use idle::{WhenIdle, busy_elsewhere, is_half_idle, waiting_elsewhere, when_idle};
 use metrics::TaskMetrics;
 pub use metrics::{TaskMetricAggregator, TaskMetricsSnapshot};
 use numa::{NumaRegionId, cpu_idx_to_numa_region, num_numa_regions, pin_thread_to_numa_region};
