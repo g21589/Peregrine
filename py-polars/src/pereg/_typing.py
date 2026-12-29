@@ -267,6 +267,7 @@ JoinBuildSide: TypeAlias = Literal[
 ]
 NdjsonCompression: TypeAlias = Literal["uncompressed", "gzip", "zstd"]
 NonExistent: TypeAlias = Literal["raise", "null"]
+MemoryCompression: TypeAlias = Literal["auto", "always", "never"]
 NullBehavior: TypeAlias = Literal["ignore", "drop"]
 ParallelStrategy: TypeAlias = Literal[
     "auto", "columns", "row_groups", "prefiltered", "none"

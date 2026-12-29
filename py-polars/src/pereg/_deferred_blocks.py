@@ -11,7 +11,6 @@ is kept compressed.
 
 from __future__ import annotations
 
-import sys
 from typing import TYPE_CHECKING, Any
 
 import pereg._reexport as pl
@@ -437,7 +436,7 @@ def _compressed(
 
 
 def _min_bytes() -> int:
-    return int(min(_deferred.min_size(), sys.maxsize))
+    return _deferred.result_min_bytes()
 
 
 def read_ipc_stream(*args: Any) -> DataFrame:

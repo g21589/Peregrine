@@ -9,7 +9,10 @@ program uses both. `polars_error::env_var` does the same in Rust.
 from __future__ import annotations
 
 import os
-from typing import overload
+from typing import TYPE_CHECKING, cast, overload
+
+if TYPE_CHECKING:
+    from pereg._typing import MemoryCompression
 
 _PREFIX = "POLARS_"
 _OWN_PREFIX = "PEREG_"
@@ -35,6 +38,21 @@ def get_option(name: str, default: str | int | None = None) -> str | int | None:
     if own is None:
         return os.environ.get(name, default)
     return default if own == _DEFAULT else own
+
+
+def resolve_memory_compression(
+    override: MemoryCompression | None = None,
+) -> MemoryCompression:
+    """Resolve a per-call override without mutating the process-wide configuration."""
+    value = (
+        get_option("POLARS_MEMORY_COMPRESSION", "auto")
+        if override is None
+        else override
+    )
+    if value not in ("auto", "always", "never"):
+        msg = f"`memory_compression` must be 'auto', 'always' or 'never', got {value!r}"
+        raise ValueError(msg)
+    return cast("MemoryCompression", value)
 
 
 def set_option(name: str, value: str) -> None:

@@ -9,6 +9,7 @@ import pereg.functions as F
 from pereg import _deferred
 from pereg import concat as plconcat
 from pereg._dependencies import import_optional
+from pereg._utils.environment import resolve_memory_compression
 from pereg._utils.expired import RemovedParameter, RenamedParameter, removed_parameters
 from pereg._utils.unstable import issue_unstable_warning
 from pereg._utils.various import (
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
         DefaultFieldValues,
         DeletionFiles,
         FileSource,
+        MemoryCompression,
         ParallelStrategy,
         ParquetDecryption,
         SchemaDict,
@@ -100,6 +102,7 @@ def read_parquet(
     hive_schema: SchemaDict | None = None,
     try_parse_hive_dates: bool = True,
     low_memory: bool = False,
+    memory_compression: MemoryCompression | None = None,
     storage_options: StorageOptionsDict | None = None,
     credential_provider: CredentialProviderFunction | Literal["auto"] | None = "auto",
     use_pyarrow: bool = False,
@@ -172,6 +175,13 @@ def read_parquet(
         Whether to try parsing hive values as date/datetime types.
     low_memory
         Reduce memory pressure at the expense of performance.
+    memory_compression : {'auto', 'always', 'never'}, optional
+        Override `Config.set_memory_compression` for this read and its file cache.
+        Leave unset to inherit the configuration. Use `auto` for size thresholds,
+        `always` to compress eligible contents even when small, or `never` to keep
+        immediate results plain and skip the compressed file cache. All three
+        allow deferred reads. With `use_pyarrow=True`, compression is applied after
+        conversion. The Parquet file and later operations are unaffected.
     storage_options
         Options that indicate how to connect to a cloud provider.
 
@@ -231,14 +241,13 @@ def read_parquet(
     scan_parquet: Lazily read from a parquet file or multiple files via glob patterns.
     scan_pyarrow_dataset
 
-    Warnings
-    --------
-    Calling `read_parquet().lazy()` is an antipattern as this forces Polars to
-    materialize a full parquet file and therefore cannot push any optimizations
-    into the reader. Therefore always prefer `scan_parquet` if you want to work
-    with `LazyFrame` s.
+    Notes
+    -----
+    Large local files can stay deferred in every compression mode. Use
+    `scan_parquet` to plan a lazy query for any input size.
 
     """
+    policy = resolve_memory_compression(memory_compression)
     row_index = parse_row_index_args(row_index_name, row_index_offset)
     del row_index_name
     del row_index_offset
@@ -286,6 +295,8 @@ def read_parquet(
             name, offset = row_index
             df = df.with_row_index(name, offset)
 
+        if policy == "always":
+            return _deferred.run_and_keep(df.lazy(), policy)
         return df
 
     # For other inputs, defer to `scan_parquet`
@@ -323,7 +334,7 @@ def read_parquet(
         and include_file_paths is None
         and storage_options is None
         and decryption is None
-        and (df := _deferred.read_files(lf, select)) is not None
+        and (df := _deferred.read_files(lf, select, policy)) is not None
     ):
         return df
 
@@ -333,7 +344,7 @@ def read_parquet(
         name, offset = row_index
         lf = lf.with_row_index(name, offset)
 
-    return _deferred.read(lf)
+    return _deferred.read(lf, policy)
 
 
 def _read_parquet_with_pyarrow(
