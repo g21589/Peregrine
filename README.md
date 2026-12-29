@@ -168,8 +168,33 @@ file in place, the next operation that reads it raises an error. Windows does no
 replace a file that is open, so Peregrine reads the file into memory and closes it when a program
 is about to do that. Files on Windows network drives are read at once for the same reason.
 
+### Choosing memory compression
+
+`auto` uses the size thresholds below. `always` compresses eligible results even when small.
+`never` keeps those results uncompressed and skips the compressed cache for repeatedly read file
+columns. Large local files can stay deferred in all three modes.
+
+```python
+import pereg as pl
+
+pl.Config.set_memory_compression("always")
+df = pl.read_parquet("sales.parquet", memory_compression="never")
+with pl.Config(memory_compression="auto"):
+    other = pl.read_parquet("other.parquet")
+pl.Config.set_memory_compression(None)  # Restore the default.
+```
+
+The configuration applies to new reads and results that Peregrine can store compressed.
+A `read_parquet` argument overrides it only for that read and its file cache, even if the file
+is read later. Passing `"auto"` explicitly selects the thresholds. Omitting the argument or
+passing `None` inherits the current setting. With PyArrow, `always` compresses after conversion.
+Empty or single-row batches and unsupported data types can stay plain. The setting leaves
+Parquet encoding, already stored data and temporary storage inside operators such as sorts and
+joins unchanged.
+
 | Environment variable | |
 |---|---|
+| `PEREG_MEMORY_COMPRESSION` | Storage policy for reads and retained results. One of `auto` (default), `always`, `never`. |
 | `PEREG_DEFER_MIN_MB` | Read files at once that take less memory than this. Default 64; `inf` reads all files at once. Files that take 4 MB or more are no longer read at once when a program has read this much from such files. |
 | `PEREG_COMPRESS_MIN_MB` | Keep results that take less memory than this as they are. Default 16. |
 | `POLARS_PARTITIONED_GROUP_BY_MIN_BYTES` | Aggregations that need all values of a group split their rows into parts from this size on. Default 32 MB. |
@@ -1478,7 +1503,7 @@ the run. To release a version:
 
 1. Change it in `py-polars/pyproject.toml`, in a pull request. PyPI does not take a version twice.
 2. Start [Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) on `main` with
-   `release`, or push the tag: `git tag 0.0.5 && git push origin 0.0.5`.
+   `release`, or push the tag: `git tag 0.0.6 && git push origin 0.0.6`.
 
 This builds and tests the wheels, installs them on every version of Python, tags the commit, uploads
 the wheels to PyPI, installs them again from there, and adds them to a

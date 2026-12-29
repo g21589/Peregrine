@@ -6,7 +6,12 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, get_args
 
 from pereg._dependencies import json
 from pereg._typing import EngineType
-from pereg._utils.environment import get_option, set_option, unset_option
+from pereg._utils.environment import (
+    get_option,
+    resolve_memory_compression,
+    set_option,
+    unset_option,
+)
 from pereg._utils.expired import getattr_fallback, raise_for_removed_attributes
 from pereg._utils.monitoring import (
     MONITORING_ENV_VAR,
@@ -28,7 +33,7 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import Self, TypeAlias, Unpack
 
-    from pereg._typing import Alignment, EngineType, FloatFmt
+    from pereg._typing import Alignment, EngineType, FloatFmt, MemoryCompression
     from pereg.io.cloud.credential_provider._providers import (
         CredentialProviderFunction,
     )
@@ -80,6 +85,7 @@ _POLARS_CFG_ENV_VARS: Final[set[str]] = {
     "POLARS_VERBOSE",
     "POLARS_MAX_EXPR_DEPTH",
     "POLARS_ENGINE_AFFINITY",
+    "POLARS_MEMORY_COMPRESSION",
     "POLARS_QUERY_MONITORING",
     "POLARS_QUERY_MONITORING_WORKSPACE",
     "POLARS_QUERY_MONITORING_ORGANIZATION",
@@ -168,6 +174,7 @@ class ConfigParameters(TypedDict, total=False):
     verbose: bool | None
     expr_depth_warning: int
     engine_affinity: EngineType | None
+    memory_compression: MemoryCompression | None
     default_credential_provider: CredentialProviderFunction | Literal["auto"] | None
     enable_monitoring: bool | None
 
@@ -195,6 +202,7 @@ class ConfigParameters(TypedDict, total=False):
     set_verbose: bool | None
     set_expr_depth_warning: int
     set_engine_affinity: EngineType | None
+    set_memory_compression: MemoryCompression | None
 
 
 class _Meta(type):
@@ -403,6 +411,8 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
 
         cfg_load = Config()
         opts = options.get("environment", {})
+        if opts.get("POLARS_MEMORY_COMPRESSION") is not None:
+            resolve_memory_compression(opts["POLARS_MEMORY_COMPRESSION"])
         if "POLARS_ENGINE_AFFINITY" in opts:
             # A saved affinity value replaces any object affinity.
             set_engine_affinity_override(None)
@@ -1532,6 +1542,34 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
 
         set_option("POLARS_MAX_EXPR_DEPTH", str(limit))
         plr.config_reload_env_var("POLARS_MAX_EXPR_DEPTH")
+        return cls
+
+    @classmethod
+    def set_memory_compression(
+        cls, strategy: MemoryCompression | None = None
+    ) -> type[Config]:
+        """
+        Choose how Peregrine stores file contents and results in memory.
+
+        Parameters
+        ----------
+        strategy : {'auto', 'always', 'never'}, optional
+            Use the size thresholds by default (`auto`), compress eligible results
+            regardless of size (`always`), or keep them uncompressed (`never`).
+            Pass `None` to reset the option. All modes allow deferred file reads.
+            This leaves temporary storage inside query operators unchanged.
+
+        Examples
+        --------
+        >>> with pl.Config(memory_compression="always"):
+        ...     df = pl.read_parquet("data.parquet")  # doctest: +SKIP
+        """
+        if strategy is None:
+            unset_option("POLARS_MEMORY_COMPRESSION")
+        else:
+            set_option(
+                "POLARS_MEMORY_COMPRESSION", resolve_memory_compression(strategy)
+            )
         return cls
 
     @classmethod

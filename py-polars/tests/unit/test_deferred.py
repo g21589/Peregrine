@@ -43,6 +43,7 @@ if TYPE_CHECKING:
         EngineType,
         JoinStrategy,
         MaintainOrderJoin,
+        MemoryCompression,
     )
 
 N = 1000
@@ -113,6 +114,86 @@ def test_small_sources_are_read_at_once(
         assert [is_deferred(frame) for frame in frames] == [deferred] * 4
         for frame, expected_frame in zip(frames, expected, strict=True):
             assert_frame_equal(frame, expected_frame)
+
+
+@pytest.mark.parametrize("threshold", ["0", "1", "inf"])
+@pytest.mark.parametrize("policy", ["auto", "always", "never"])
+def test_memory_compression_on_read(
+    path: Path,
+    df: pl.DataFrame,
+    plmonkeypatch: pytest.MonkeyPatch,
+    threshold: str,
+    policy: MemoryCompression,
+) -> None:
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", threshold)
+    # A row limit and a byte buffer both require an immediate read. A deferred
+    # result here can only be a compressed table, not a plan over the file.
+    compressed = policy == "always" or (policy == "auto" and threshold == "0")
+    data = path.read_bytes()
+    other = "never" if policy == "always" else "always"
+    with pl.Config(memory_compression=other):
+        rows = pl.read_parquet(path, memory_compression=policy, n_rows=100)
+        cols = pl.read_parquet(data, memory_compression=policy, columns=["d", "a"])
+        local = pl.read_parquet(path, memory_compression=policy)
+        assert is_deferred(rows) == compressed
+        assert is_deferred(cols) == compressed
+        assert is_deferred(local) == (threshold == "0" or compressed)
+        assert is_deferred(pl.read_parquet(data)) == (other == "always")
+    assert_frame_equal(rows, df.head(100))
+    assert_frame_equal(cols, df.select("d", "a"))
+    assert_frame_equal(local, df)
+
+
+def test_memory_compression_config(
+    path: Path, plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", "inf")
+    with pl.Config(restore_defaults=True):
+        assert pl.Config.set_memory_compression("always") is pl.Config
+        saved = pl.Config.save()
+        with pl.Config(memory_compression="never"):
+            assert not is_deferred(pl.read_parquet(path))
+            assert not is_deferred(pl.scan_parquet(path).collect(engine="streaming"))
+        assert is_deferred(pl.read_parquet(path))
+        assert is_deferred(pl.scan_parquet(path).collect(engine="streaming"))
+        pl.Config.set_memory_compression(None)
+        assert not is_deferred(pl.read_parquet(path))
+        pl.Config.load(saved)
+        assert is_deferred(pl.read_parquet(path))
+
+
+def test_invalid_memory_compression(path: Path) -> None:
+    with pl.Config(memory_compression="never"):
+        with pytest.raises(ValueError, match="memory_compression"):
+            pl.Config.set_memory_compression("sometimes")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="memory_compression"):
+            pl.read_parquet(path, memory_compression="")  # type: ignore[arg-type]
+        assert not is_deferred(pl.read_parquet(path, n_rows=100))
+
+
+def test_memory_compression_pyarrow(path: Path, df: pl.DataFrame) -> None:
+    pytest.importorskip("pyarrow")
+    for policy in ("always", "never"):
+        result = pl.read_parquet(path, use_pyarrow=True, memory_compression=policy)
+        assert is_deferred(result) == (policy == "always")
+        assert_frame_equal(result, df)
+
+
+def test_memory_compression_on_pinned_columns(path: Path) -> None:
+    with pl.Config(memory_compression="never"):
+        plain = pl.read_parquet(path)
+        cached = pl.read_parquet(path, memory_compression="always")
+    assert is_deferred(plain)
+    assert is_deferred(cached)
+    # Each file keeps the policy of its own read, even after leaving the context.
+    expected = sum(range(N))
+    for _ in range(20):
+        for result in (plain, cached):
+            assert result.select(pl.col("a").sum()).item() == expected
+    os.utime(path, ns=(1, 1))
+    assert cached.select(pl.col("a").sum()).item() == expected
+    with pytest.raises(ComputeError, match="a file was changed while a DataFrame"):
+        plain.select(pl.col("a").sum())
 
 
 def test_metadata_does_not_read(path: Path, df: pl.DataFrame) -> None:

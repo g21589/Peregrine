@@ -33,7 +33,7 @@ from pereg import functions as F
 from pereg import selectors as cs
 from pereg._dependencies import _check_for_numpy
 from pereg._dependencies import numpy as np
-from pereg._utils.environment import get_option
+from pereg._utils.environment import get_option, resolve_memory_compression
 from pereg._utils.parse.expr import (
     parse_into_list_of_expressions_require_selectors,
     parse_list_into_selector,
@@ -67,6 +67,7 @@ if TYPE_CHECKING:
         IntoExpr,
         JoinStrategy,
         MaintainOrderJoin,
+        MemoryCompression,
         PolarsIntegerType,
         UniqueKeepStrategy,
     )
@@ -128,6 +129,16 @@ def in_use() -> bool:
 def min_size() -> float:
     """Return the estimated size in memory, in bytes, from which data is deferred."""
     return float(os.environ.get("PEREG_DEFER_MIN_MB", DEFAULT_MIN_MB)) * 1024 * 1024
+
+
+def result_min_bytes(policy: MemoryCompression | None = None) -> int:
+    """Size threshold for retained results, independent of deferring file reads."""
+    policy = resolve_memory_compression(policy)
+    if policy == "always":
+        return 0
+    if policy == "never":
+        return sys.maxsize
+    return int(min(min_size(), sys.maxsize))
 
 
 class Deferred:
@@ -618,10 +629,11 @@ def match_chunks(result: DataFrame, plan: LazyFrame) -> Series:
     return wrap_s(plan._ldf.match_chunks(result._df.to_series(0)))
 
 
-def run_and_keep(plan: LazyFrame) -> DataFrame:
-    """Run an eager operation, and keep its result compressed if it is large."""
+def run_and_keep(plan: LazyFrame, policy: MemoryCompression | None = None) -> DataFrame:
+    """Run an eager operation and apply the storage policy to its result."""
+    min_bytes = result_min_bytes(policy)
     try:
-        return _collect_compressed(plan, min_size())
+        return _collect_compressed(plan, min_bytes)
     except PolarsError:
         return _run_for_error(plan)
 
@@ -642,7 +654,7 @@ def collect_query(
         and (df := _deferred_functions.call_on_frame(ldf, engine)) is not None
     ):
         return df
-    return _collected(ldf.collect_query(engine, int(min(min_size(), sys.maxsize))))
+    return _collected(ldf.collect_query(engine, result_min_bytes()))
 
 
 def _collect_compressed(plan: LazyFrame, min_bytes: float) -> DataFrame:
@@ -678,7 +690,7 @@ def collect_eager(plan: LazyFrame) -> DataFrame | None:
         return None
     # This runs at once, so that the input need not stay in memory.
     try:
-        return _collect_compressed(plan, min_size())
+        return _collect_compressed(plan, result_min_bytes())
     except Exception:
         # The caller raises the usual error.
         return None
@@ -960,7 +972,9 @@ def gather(df: DataFrame, indices: Series) -> DataFrame | None:
         return None
     if not df.columns:
         return None
-    min_bytes = int(min(min_size(), sys.maxsize))
+    min_bytes = result_min_bytes()
+    if min_bytes == sys.maxsize:
+        return None
     plan = deferred.reusable_plan()._ldf
     try:
         return _collected(plan.gather_rows(indices._s, df.height, min_bytes))
@@ -1446,7 +1460,7 @@ def with_stored_inputs(
     if _is_plain(left) and _is_plain(right):
         size = left._df.estimated_size() * right.height
         size += right._df.estimated_size() * left.height
-        if size >= min_size():
+        if size >= min_size() and resolve_memory_compression() != "never":
             left = _collect_compressed(left.lazy(), 0)
             right = _collect_compressed(right.lazy(), 0)
     return left, right
@@ -1472,7 +1486,9 @@ def _has_rows(df: DataFrame, n: int) -> bool:
 
 
 def read_files(
-    scan: LazyFrame, select: Callable[[LazyFrame], LazyFrame]
+    scan: LazyFrame,
+    select: Callable[[LazyFrame], LazyFrame],
+    policy: MemoryCompression | None = None,
 ) -> DataFrame | None:
     """
     Return the contents of the files that a plan scans, deferred if they are large.
@@ -1486,16 +1502,20 @@ def read_files(
         The scan of the files, without any operation on it.
     select
         Selects the columns to read.
+    policy
+        How to store the result and any columns cached on repeated reads.
     """
     global _small_files_size
 
+    policy = resolve_memory_compression(policy)
     min_bytes = min_size()
     if min_bytes == float("inf"):
         return None
     try:
         # Do not spend time on small files.
         min_file_bytes = int(min(min_bytes, MIN_SMALL_SIZE) / MAX_COMPRESSION)
-        if (pinned := scan._ldf.pin_files(min_file_bytes)) is None:
+        pinned = scan._ldf.pin_files(min_file_bytes, cache_columns=policy != "never")
+        if pinned is None:
             return None
         ldf, file_bytes = pinned
         plan = select(wrap_ldf(ldf))
@@ -1513,19 +1533,34 @@ def read_files(
     if size < min_bytes and (size < MIN_SMALL_SIZE or _small_files_size < min_bytes):
         if size >= MIN_SMALL_SIZE:
             _small_files_size += size
-        return select(scan)._collect_eager()
+        return _read_now(select(scan), policy)
     return frame(deferred)
 
 
-def read(plan: LazyFrame) -> DataFrame:
+def _read_now(plan: LazyFrame, policy: MemoryCompression) -> DataFrame:
+    if policy == "always":
+        return run_and_keep(plan, policy)
+    if policy == "never":
+        return _collect_in_memory(plan)
+    # A per-read "auto" must not inherit a different global policy on fallback.
+    if resolve_memory_compression() != "auto":
+        return run_and_keep(plan, policy)
+    return plan._collect_eager()
+
+
+def read(plan: LazyFrame, policy: MemoryCompression | None = None) -> DataFrame:
     """
     Read files at once, and keep their contents compressed if they are large.
 
     Reading a part of a text file takes as long as reading all of it, and this has to
     raise an error if any part of it is invalid.
     """
-    df = _read_compressed(plan)
-    return plan._collect_eager() if df is None else df
+    policy = resolve_memory_compression(policy)
+    if policy == "auto":
+        df = _read_compressed(plan)
+        if df is not None:
+            return df
+    return _read_now(plan, policy)
 
 
 def _read_compressed(plan: LazyFrame) -> DataFrame | None:
