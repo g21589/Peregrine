@@ -1185,7 +1185,11 @@ impl LazyFrame {
     ///
     /// Returns `None` if the result would not be the same, or if the files have less than
     /// `min_bytes` bytes.
-    pub fn pin_files(&self, min_bytes: u64) -> PolarsResult<Option<(LazyFrame, u64)>> {
+    pub fn pin_files(
+        &self,
+        min_bytes: u64,
+        cache_columns: bool,
+    ) -> PolarsResult<Option<(LazyFrame, u64)>> {
         let DslPlan::Scan {
             sources: ScanSources::Paths(paths),
             unified_scan_args,
@@ -1262,6 +1266,10 @@ impl LazyFrame {
             },
             _ => false,
         };
+        if can_defer && !cache_columns {
+            // Keep the policy on this scan, including after its Config context ends.
+            ColumnCache::lock(sources.file_cache().unwrap()).disabled = true;
+        }
         Ok(can_defer.then_some((scan, bytes)))
     }
 }
@@ -4661,6 +4669,11 @@ impl Collected {
 
 /// Results that take less memory than this are not compressed. `PEREG_COMPRESS_MIN_MB`.
 fn min_compressed_bytes() -> usize {
+    match polars_core::error::env_var("POLARS_MEMORY_COMPRESSION").as_deref() {
+        Ok("always") => return 0,
+        Ok("never") => return usize::MAX,
+        _ => {},
+    }
     let mb = match std::env::var("PEREG_COMPRESS_MIN_MB") {
         Ok(mb) => mb
             .parse::<f64>()
@@ -5581,6 +5594,7 @@ impl AnonymousScan for DerivedFrame {
 /// most of what an operation needs was read before.
 #[derive(Default)]
 struct ColumnCache {
+    disabled: bool,
     /// The bytes that were read of each column.
     bytes_read: PlHashMap<PlSmallStr, u64>,
     columns: Option<CompressedTable>,
@@ -5803,6 +5817,9 @@ fn use_cached_columns(node: Node, cache: &FileCache, plan: &mut IRPlan) -> Polar
     }
 
     let mut cache = ColumnCache::lock(cache);
+    if cache.disabled {
+        return Ok(());
+    }
     let is_stored = |name: &PlSmallStr| cache.columns.as_ref().is_some_and(|c| c.contains(name));
     let missing: Vec<PlSmallStr> = needed
         .iter()

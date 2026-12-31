@@ -719,8 +719,14 @@ impl PyLazyFrame {
     /// Returns this scan with its files opened, and their total size in bytes. Returns `None` if
     /// they cannot be kept open or have less than `min_bytes` bytes. See [`LazyFrame::pin_files`].
     #[cfg(all(feature = "streaming", feature = "parquet"))]
-    fn pin_files(&self, py: Python<'_>, min_bytes: u64) -> PyResult<Option<(Self, u64)>> {
-        let pinned = py.enter_polars(|| self.ldf.read().pin_files(min_bytes))?;
+    #[pyo3(signature = (min_bytes, *, cache_columns=true))]
+    fn pin_files(
+        &self,
+        py: Python<'_>,
+        min_bytes: u64,
+        cache_columns: bool,
+    ) -> PyResult<Option<(Self, u64)>> {
+        let pinned = py.enter_polars(|| self.ldf.read().pin_files(min_bytes, cache_columns))?;
         Ok(pinned.map(|(ldf, bytes)| (ldf.into(), bytes)))
     }
 
