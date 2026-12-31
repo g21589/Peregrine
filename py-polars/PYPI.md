@@ -21,7 +21,7 @@ and passes its 35,000 tests, apart from three that check internals and one that 
 ## How much memory it saves
 
 `pl.read_parquet` and similar functions do not load large files, and large results are kept
-compressed. In a comparison with Polars 2.2.0 on Linux, 54 of 58 queries used at least 80% less
+compressed. In a comparison with Polars 2.2.0 on Linux, 56 of 58 queries used at least 80% less
 memory, most of them in less time. They read files with up to 20 million rows and compute at once,
 without `scan_parquet`.
 

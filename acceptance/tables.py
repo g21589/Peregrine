@@ -99,13 +99,13 @@ def render(outcomes: dict[str, Outcome]) -> str:
     lines += [_summary(title, list(rows.values())) for title, rows in groups.items()]
     lines += [_summary("**All single operations, except lazy queries**", single)]
     # Those that take little themselves have nothing to save.
-    greedy = [o for o in single if o.saved < 0.1 and o.baseline_mb >= 500]
+    greedy = [o for o in single if o.saved < 0.5 and o.baseline_mb >= 500]
     slow = [o for o in single if "speed" in o.failures and _speed(o) <= 1 / 1.5]
     lines += [
         "",
-        f"{len(greedy)} operations need about as much memory as with Polars. They save less than 10%:",
+        f"{len(greedy)} operations save less than half of the memory that Polars takes, the least first:",
         "",
-        *_list(greedy),
+        *_list(sorted(greedy, key=lambda o: o.saved)),
         "",
         f"{len(slow)} operations take at least 1.5 times as long as with Polars, the slowest first:",
         "",
