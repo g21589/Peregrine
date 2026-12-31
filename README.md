@@ -304,7 +304,7 @@ df.sort("price")
 | Arrays: `.arr`, `nested.select(…)` | 98% | 32 of 32 | 4.8× | 0 of 32 |
 | Structs, maps, categories and binary data: `.struct`, `.map`, `.cat`, `.bin` | 98% | 33 of 33 | 3.5× | 0 of 33 |
 | Single columns: `df["price"]` | 98% | 32 of 32 | 4.7× | 0 of 32 |
-| Functions | 98% | 40 of 45 | 3.8× | 0 of 45 |
+| Functions | 98% | 40 of 45 | 3.9× | 0 of 45 |
 | Lazy queries | 69% | no goal | 1.0× | 2 of 19 |
 | Whole programs | 95% | 35 of 36 | 2.2× | 2 of 40 |
 | The 22 queries of TPC-H | 96% | 19 of 20 | 3.0× | 0 of 20 |
@@ -462,7 +462,7 @@ All results:
 | `df.select("price", "qty", "key_low").mean_horizontal()` | 2,043 | 49 | 98% | 0.73 | 0.22 | 3.3× |
 | `df.select("price", "qty", "key_low").min_horizontal()` | 2,042 | 50 | 98% | 0.67 | 0.17 | 3.9× |
 | `df.select("price", "qty", "key_low").max_horizontal()` | 2,038 | 51 | 98% | 0.68 | 0.19 | 3.5× |
-| `df.select("price", "qty", "key_low").fold(lambda a, b: a + b)` | 2,335 | 43 | 98% | 0.84 | 0.17 | 5.0× |
+| `df.select("price", "qty", "key_low").fold(lambda a, b: a + b)` | 2,335 | 45 | 98% | 0.85 | 0.18 | 4.8× |
 | `df.hash_rows()` | 2,177 | 277 | 87% | 0.83 | 0.75 | 1.1× |
 | `df.equals(pl.read_parquet("fact.parquet"))` | 3,673 | 131 | 96% | 1.51 | 0.99 | 1.5× |
 | `df.estimated_size()` | 1,868 | 71 | 96% | 0.66 | 0.47 | 1.4× |
@@ -1246,10 +1246,10 @@ All results:
 | `df.select(pl.min_horizontal("price", "qty"))` | 2,032 | 36 | 98% | 0.64 | 0.15 | 4.2× |
 | `df.select(pl.max_horizontal("price", "qty"))` | 2,031 | 36 | 98% | 0.63 | 0.16 | 4.1× |
 | `df.select(pl.cum_sum_horizontal("price", "qty"))` | 2,030 | 42 | 98% | 0.67 | 0.18 | 3.8× |
-| `df.select(pl.fold(pl.lit(0.0), lambda a, b: a + b, [pl.col("price", "qty")]))` | 2,185 | 37 | 98% | 0.74 | 0.16 | 4.5× |
-| `df.select(pl.reduce(lambda a, b: a + b, [pl.col("price", "qty")]))` | 2,179 | 36 | 98% | 0.72 | 0.16 | 4.6× |
-| `df.select(pl.cum_fold(pl.lit(0.0), lambda a, b: a + b, [pl.col("price", "qty")]))` | 2,177 | 45 | 98% | 0.74 | 0.18 | 4.1× |
-| `df.select(pl.cum_reduce(lambda a, b: a + b, [pl.col("price", "qty")]))` | 2,185 | 41 | 98% | 0.75 | 0.20 | 3.8× |
+| `df.select(pl.fold(pl.lit(0.0), lambda a, b: a + b, [pl.col("price", "qty")]))` | 2,183 | 38 | 98% | 0.79 | 0.19 | 4.2× |
+| `df.select(pl.reduce(lambda a, b: a + b, [pl.col("price", "qty")]))` | 2,178 | 36 | 98% | 0.73 | 0.17 | 4.4× |
+| `df.select(pl.cum_fold(pl.lit(0.0), lambda a, b: a + b, [pl.col("price", "qty")]))` | 2,176 | 48 | 98% | 0.79 | 0.20 | 3.9× |
+| `df.select(pl.cum_reduce(lambda a, b: a + b, [pl.col("price", "qty")]))` | 2,178 | 47 | 98% | 0.76 | 0.18 | 4.3× |
 | `df.select(pl.map_batches(["price", "qty"], lambda s: s[0] * s[1], return_dtype=pl.Float64))` | 2,180 | 36 | 98% | 0.74 | 0.16 | 4.6× |
 | `df.group_by("key_low").agg(pl.map_groups(["price", "qty"], lambda s: (s[0] * s[1]).max(), return_dtype=pl.Float64, returns_scalar=True))` | 3,573 | 775 | **78%** | 1.28 | 0.70 | 1.8× |
 | `df.select(pl.coalesce("price", "qty"))` | 2,038 | 39 | 98% | 0.63 | 0.16 | 3.9× |
