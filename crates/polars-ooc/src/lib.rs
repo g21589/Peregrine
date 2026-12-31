@@ -8,8 +8,10 @@ mod spill_context;
 mod spill_frame;
 mod spill_token;
 
-pub use compressed_frame::{CompressedChunks, CompressedFrame, RowRef, RowRun, Rows};
-pub use dirty_limit::release_unused_memory;
+pub use compressed_frame::{
+    AscendingRows, CompressedChunks, CompressedFrame, RowRef, RowRun, Rows, SharedTables,
+};
+pub use dirty_limit::{PeakGuard, release_unused_memory};
 pub use global_alloc::{Allocator, estimate_memory_usage};
 pub use memory_grant::MemoryGrant;
 pub use memory_manager::{MemoryReservation, QueryGuard, ResultMemory, memory_manager};

@@ -6,8 +6,36 @@
 //! at its new size, so the old allocations that moving reallocations still hold
 //! are added separately.
 //!
+//! While there is a [`PeakGuard`], more dirty pages are allowed.
+//!
 //! mimalloc, the allocator on Windows, has no such hook. It returns unused pages after
 //! some milliseconds instead of a second.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NUM_PEAK_GUARDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Marks that an operation runs until this is dropped. The allocator then keeps more unused memory,
+/// but not so much that the process takes more than it already did during the operation.
+pub struct PeakGuard(());
+
+impl PeakGuard {
+    #[expect(clippy::new_without_default)]
+    pub fn new() -> Self {
+        if NUM_PEAK_GUARDS.fetch_add(1, Ordering::Relaxed) == 0 {
+            start_peak();
+        }
+        Self(())
+    }
+}
+
+impl Drop for PeakGuard {
+    fn drop(&mut self) {
+        if NUM_PEAK_GUARDS.fetch_sub(1, Ordering::Relaxed) == 1 {
+            end_peak();
+        }
+    }
+}
 
 #[cfg(all(
     feature = "fast_alloc",
@@ -16,7 +44,7 @@
 ))]
 mod jemalloc {
     use std::ffi::{c_char, c_void};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use tikv_jemalloc_sys as jemalloc_sys;
 
@@ -46,6 +74,23 @@ mod jemalloc {
 
     static INSTALLED: AtomicBool = AtomicBool::new(false);
 
+    /// The most memory in use, with the dirty pages, since the first of the [`PeakGuard`]s was made.
+    /// Zero if there are none.
+    static PEAK: AtomicU64 = AtomicU64::new(0);
+    /// Whether there were more dirty pages than allowed, as the memory in use was below the peak.
+    static KEPT_PAGES: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn start_peak() {
+        PEAK.store(estimate_memory_usage().max(1), Ordering::Relaxed);
+    }
+
+    pub(super) fn end_peak() {
+        PEAK.store(0, Ordering::Relaxed);
+        if KEPT_PAGES.swap(false, Ordering::Relaxed) {
+            release_unused_memory();
+        }
+    }
+
     type PurgeBeforeGrowHook = extern "C" fn(usize, usize, usize) -> usize;
 
     /// Runs inside malloc, so it must not allocate. The allocator counts an allocation
@@ -57,13 +102,24 @@ mod jemalloc {
     ) -> usize {
         let dirty_bytes = dirty_bytes as u64;
         let usage = estimate_memory_usage() + dirty_bytes + ralloc_move_bytes as u64;
+        let mut too_many = dirty_bytes.saturating_sub(polars_config::get_ooc_max_dirty_bytes());
+        // An operation does not take less memory if pages are returned after it needed the most.
+        // But this interrupts all threads, and most of the pages are soon needed again.
+        let peak = PEAK.load(Ordering::Relaxed);
+        if peak > 0 && too_many > usage.saturating_sub(peak) {
+            KEPT_PAGES.store(true, Ordering::Relaxed);
+            too_many = usage.saturating_sub(peak);
+        }
         let excess = usage
             .saturating_sub(polars_config::get_ooc_dirty_limit_bytes())
-            .max(dirty_bytes.saturating_sub(polars_config::get_ooc_max_dirty_bytes()));
-        let purge = (excess + SLACK_BYTES).min(dirty_bytes);
+            .max(too_many);
+        let mut purge = (excess + SLACK_BYTES).min(dirty_bytes);
         if excess == 0 || purge < MIN_PURGE_BYTES {
-            return 0;
+            purge = 0;
         }
+        // Unless the last guard was dropped in the meantime.
+        let new_peak = |peak: u64| (peak > 0).then(|| peak.max(usage - purge));
+        let _ = PEAK.try_update(Ordering::Relaxed, Ordering::Relaxed, new_peak);
         purge.try_into().unwrap_or(usize::MAX)
     }
 
@@ -112,6 +168,12 @@ pub(crate) use jemalloc::install;
     not(target_os = "emscripten"),
 ))]
 pub use jemalloc::release_unused_memory;
+#[cfg(all(
+    feature = "fast_alloc",
+    target_family = "unix",
+    not(target_os = "emscripten"),
+))]
+use jemalloc::{end_peak, start_peak};
 
 #[cfg(all(
     feature = "fast_alloc",
@@ -152,6 +214,20 @@ pub(crate) use mimalloc::install;
     any(not(target_family = "unix"), target_os = "emscripten"),
 ))]
 pub use mimalloc::release_unused_memory;
+
+#[cfg(not(all(
+    feature = "fast_alloc",
+    target_family = "unix",
+    not(target_os = "emscripten"),
+)))]
+fn start_peak() {}
+
+#[cfg(not(all(
+    feature = "fast_alloc",
+    target_family = "unix",
+    not(target_os = "emscripten"),
+)))]
+fn end_peak() {}
 
 /// The allocator of the system decides when to return unused memory.
 #[cfg(not(feature = "fast_alloc"))]

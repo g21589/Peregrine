@@ -17,8 +17,8 @@ use polars_io::{SerReader, SerWriter};
 use polars_utils::compression::ZstdLevel;
 
 use crate::codec::{
-    CompressedBinary, CompressedPrimitive, compact, slice_validity, take_bits, take_validity,
-    validity_size,
+    CompressedBinary, CompressedPrimitive, SharedSymbols, compact, slice_validity, take_bits,
+    take_validity, validity_size,
 };
 pub use crate::codec::{RowRef, RowRun, Rows};
 
@@ -30,6 +30,20 @@ pub struct CompressedFrame {
     height: usize,
     columns: Vec<CompressedColumn>,
     size: usize,
+}
+
+/// What similar frames have in common when they are compressed.
+#[derive(Default)]
+pub struct SharedTables {
+    columns: Vec<SharedSymbols>,
+}
+
+impl SharedTables {
+    pub fn new(num_columns: usize) -> Self {
+        let mut columns = Vec::new();
+        columns.resize_with(num_columns, Default::default);
+        Self { columns }
+    }
 }
 
 struct CompressedColumn {
@@ -90,18 +104,28 @@ macro_rules! with_packable {
 
 impl CompressedFrame {
     pub fn new(df: &DataFrame) -> Self {
-        Self::compress(df, false)
+        Self::compress(df, false, &SharedTables::default())
+    }
+
+    /// As [`new`](Self::new), for one of many frames with the same columns and similar values. This
+    /// is faster for small ones.
+    pub fn new_similar(df: &DataFrame, tables: &SharedTables) -> Self {
+        Self::compress(df, false, tables)
     }
 
     /// Unlike a frame from [`new`](Self::new), this one can be used in [`CompressedChunks`].
     /// Columns of nested types are not compressed.
     pub fn new_indexable(df: &DataFrame) -> Self {
-        Self::compress(df, true)
+        Self::compress(df, true, &SharedTables::default())
     }
 
-    fn compress(df: &DataFrame, indexable: bool) -> Self {
-        let compress = |column| CompressedColumn::new(column, indexable);
-        let columns: Vec<_> = df.columns().iter().map(compress).collect();
+    fn compress(df: &DataFrame, indexable: bool, tables: &SharedTables) -> Self {
+        let columns = df.columns().iter().enumerate().map(|(i, column)| {
+            let own = SharedSymbols::default();
+            let symbols = tables.columns.get(i).unwrap_or(&own);
+            CompressedColumn::new(column, indexable, symbols)
+        });
+        let columns: Vec<_> = columns.collect();
         Self {
             height: df.height(),
             size: columns.iter().map(|column| column.values.size()).sum(),
@@ -262,19 +286,65 @@ impl CompressedChunks {
     pub fn take(&self, rows: &[IdxSize], names: &[PlSmallStr]) -> DataFrame {
         #[allow(clippy::unnecessary_cast)]
         let rows: Vec<RowRef> = rows.iter().map(|row| self.find(*row as usize)).collect();
+        // SAFETY: `find` checks the bounds.
         let columns = names
             .iter()
-            .map(|name| {
-                let first = self.chunks[0].columns.iter();
-                let i = first.clone().position(|c| c.name == *name).unwrap();
-                let chunks: Vec<_> = self.chunks.iter().map(|chunk| &chunk.columns[i]).collect();
-                // SAFETY: `find` checks the bounds.
-                unsafe { CompressedColumn::take(&chunks, Rows::Single(&rows)) }
-            })
-            .collect();
+            .map(|name| unsafe { self.take_column(Rows::Single(&rows), name) });
         // SAFETY: the columns have a value for every row.
-        unsafe { DataFrame::new_unchecked(rows.len(), columns) }
+        unsafe { DataFrame::new_unchecked(rows.len(), columns.collect()) }
     }
+
+    /// Where rows are that go up. This takes long if they do not. Panics if a row is out of bounds.
+    pub fn find_ascending(&self, rows: &[IdxSize]) -> AscendingRows {
+        let mut runs = Vec::new();
+        let mut in_chunk = Vec::with_capacity(rows.len());
+        while in_chunk.len() < rows.len() {
+            let rest = &rows[in_chunk.len()..];
+            #[allow(clippy::unnecessary_cast)]
+            let chunk = self.find(rest[0] as usize).chunk;
+            let range = self.offsets[chunk as usize]..self.offsets[chunk as usize + 1];
+            #[allow(clippy::unnecessary_cast)]
+            let is_inside = |row: &&IdxSize| range.contains(&(**row as usize));
+            #[allow(clippy::unnecessary_cast)]
+            let numbers = rest
+                .iter()
+                .take_while(is_inside)
+                .map(|row| (*row as usize - range.start) as u32);
+            in_chunk.extend(numbers);
+            runs.push(RowRun {
+                chunk,
+                end: in_chunk.len() as u32,
+            });
+        }
+        AscendingRows {
+            rows: in_chunk,
+            runs,
+        }
+    }
+
+    /// Reads a column of rows that were found in these chunks. This is faster than
+    /// [`take`](Self::take), as the values are read in the order in which they are stored. Panics if
+    /// the column does not exist.
+    pub fn take_ascending(&self, rows: &AscendingRows, name: &PlSmallStr) -> Column {
+        // SAFETY: `find_ascending` checks the bounds.
+        unsafe { self.take_column(Rows::Runs(&rows.rows, &rows.runs), name) }
+    }
+
+    /// # Safety
+    /// The rows must be in-bounds.
+    unsafe fn take_column(&self, rows: Rows, name: &PlSmallStr) -> Column {
+        let mut first = self.chunks[0].columns.iter();
+        let i = first.position(|c| c.name == *name).unwrap();
+        let chunks: Vec<_> = self.chunks.iter().map(|chunk| &chunk.columns[i]).collect();
+        unsafe { CompressedColumn::take(&chunks, rows) }
+    }
+}
+
+/// Where rows of [`CompressedChunks`] are, in the order of the chunks.
+pub struct AscendingRows {
+    /// The numbers of the rows in their chunks.
+    rows: Vec<u32>,
+    runs: Vec<RowRun>,
 }
 
 /// All chunks of a column have the same type, and so the same kind of values.
@@ -326,12 +396,12 @@ unsafe fn binary_array(physical: &DataType, array: BinaryViewArray) -> Box<dyn A
 }
 
 impl CompressedColumn {
-    fn new(column: &Column, indexable: bool) -> Self {
+    fn new(column: &Column, indexable: bool, symbols: &SharedSymbols) -> Self {
         Self {
             name: column.name().clone(),
             dtype: column.dtype().clone(),
             sorted: column.is_sorted_flag(),
-            values: Values::new(column, indexable),
+            values: Values::new(column, indexable, symbols),
         }
     }
 
@@ -368,10 +438,11 @@ impl CompressedColumn {
         let array: Box<dyn Array> = match &this.values {
             Values::Raw(_) => {
                 let chunks = unwrap_chunks!(chunks, Values::Raw(series) => series);
-                let Rows::Single(rows) = rows else {
-                    unimplemented!()
-                };
-                return take_raw(chunks, rows).into();
+                return match rows {
+                    Rows::Single(rows) => take_raw(chunks, rows),
+                    Rows::Runs(rows, runs) => unsafe { take_raw_runs(chunks, rows, runs) },
+                }
+                .into();
             },
             Values::Ipc(_) | Values::List { .. } | Values::Struct { .. } => {
                 panic!("cannot read rows of a frame that is not indexable")
@@ -412,6 +483,24 @@ impl CompressedColumn {
         // SAFETY: the array has the physical type of the column.
         unsafe { this.to_column(array) }
     }
+}
+
+/// # Safety
+/// The rows must be in-bounds.
+unsafe fn take_raw_runs(chunks: &[&Series], rows: &[u32], runs: &[RowRun]) -> Series {
+    let mut builder = SeriesBuilder::new(chunks[0].dtype().clone());
+    builder.reserve(rows.len());
+    let mut idx = Vec::new();
+    let mut start = 0;
+    for run in runs {
+        let rows = &rows[start..run.end as usize];
+        start = run.end as usize;
+        idx.clear();
+        idx.extend(rows.iter().map(|row| *row as IdxSize));
+        let chunk = chunks[run.chunk as usize];
+        unsafe { builder.gather_extend(chunk, &idx, ShareStrategy::Always) };
+    }
+    builder.freeze(chunks[0].name().clone())
 }
 
 fn take_raw(chunks: &[&Series], rows: &[RowRef]) -> Series {
@@ -466,7 +555,7 @@ fn has_ipc_format(dtype: &ArrowDataType) -> bool {
 }
 
 impl Values {
-    fn new(column: &Column, indexable: bool) -> Self {
+    fn new(column: &Column, indexable: bool, symbols: &SharedSymbols) -> Self {
         let series = column.as_materialized_series().rechunk();
         let physical = series.to_physical_repr();
         let array = physical.chunks()[0].as_ref();
@@ -474,7 +563,7 @@ impl Values {
             && (!indexable || !series.dtype().is_nested())
             && has_format(physical.dtype());
         if has_format {
-            Self::from_array(array, physical.dtype())
+            Self::from_array(array, physical.dtype(), symbols)
         } else if indexable || !has_ipc_format(array.dtype()) || series.dtype().contains_objects() {
             Self::Raw(series)
         } else {
@@ -482,8 +571,9 @@ impl Values {
         }
     }
 
-    /// The array must have this type, which must have a format of its own.
-    fn from_array(array: &dyn Array, physical: &DataType) -> Self {
+    /// The array must have this type, which must have a format of its own. `symbols` are for the
+    /// values of strings, or of lists of them.
+    fn from_array(array: &dyn Array, physical: &DataType, symbols: &SharedSymbols) -> Self {
         match physical {
             DataType::List(inner) => {
                 let array: &ListArray<i64> = array.as_any().downcast_ref().unwrap();
@@ -496,7 +586,7 @@ impl Values {
                 return Self::List {
                     offsets: CompressedPrimitive::new(&offsets),
                     validity: validity.map(compact),
-                    values: Box::new(Self::from_array(values.as_ref(), inner)),
+                    values: Box::new(Self::from_array(values.as_ref(), inner, symbols)),
                 };
             },
             DataType::Struct(fields) => {
@@ -507,17 +597,20 @@ impl Values {
                     len: array.len(),
                     validity: validity.map(compact),
                     fields: arrays
-                        .map(|(array, field)| Self::from_array(array.as_ref(), field.dtype()))
+                        .map(|(array, field)| {
+                            let symbols = SharedSymbols::default();
+                            Self::from_array(array.as_ref(), field.dtype(), &symbols)
+                        })
                         .collect(),
                 };
             },
             DataType::String => {
                 let array: &Utf8ViewArray = array.as_any().downcast_ref().unwrap();
-                return Self::Binary(CompressedBinary::new(&array.to_binview()));
+                return Self::Binary(CompressedBinary::new(&array.to_binview(), symbols));
             },
             DataType::Binary => {
                 let array: &BinaryViewArray = array.as_any().downcast_ref().unwrap();
-                return Self::Binary(CompressedBinary::new(array));
+                return Self::Binary(CompressedBinary::new(array, symbols));
             },
             DataType::Boolean => {
                 let array: &BooleanArray = array.as_any().downcast_ref().unwrap();
@@ -782,6 +875,20 @@ mod tests {
         assert_eq!(chunks.take(&rows[..5], &names[2..3]).shape(), (5, 1));
         assert_eq!(chunks.take(&rows[..5], &[]).shape(), (5, 0));
         assert_eq!(chunks.take(&[], &names).shape(), (0, names.len()));
+
+        for step in [1, 3, 5000] {
+            let rows: Vec<IdxSize> = (step / 2..height).step_by(step as usize).collect();
+            let expected = unsafe { df.take_slice_unchecked(&rows) };
+            for range in [0..rows.len(), 1..2, 0..0] {
+                let found = chunks.find_ascending(&rows[range.clone()]);
+                for column in expected.columns() {
+                    let taken = chunks.take_ascending(&found, column.name());
+                    let expected = column.slice(range.clone());
+                    assert!(taken.equals_missing(&expected));
+                    assert_eq!(taken.dtype(), column.dtype());
+                }
+            }
+        }
 
         for name in &names {
             let column = df.select([name.as_str()]).unwrap();

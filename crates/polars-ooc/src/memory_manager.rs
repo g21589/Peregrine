@@ -111,7 +111,10 @@ impl MemoryManager {
         queries.with_full_budget += usize::from(!holds_only_groups);
         self.holds_only_groups
             .store(queries.with_full_budget == 0, Ordering::Relaxed);
-        QueryGuard { holds_only_groups }
+        QueryGuard {
+            holds_only_groups,
+            _peak: crate::PeakGuard::new(),
+        }
     }
 
     /// The memory that the running queries may take together, in bytes.
@@ -635,6 +638,7 @@ impl Drop for OocActivity {
 /// Marks a running query, see [`MemoryManager::start_query`].
 pub struct QueryGuard {
     holds_only_groups: bool,
+    _peak: crate::PeakGuard,
 }
 
 impl Drop for QueryGuard {

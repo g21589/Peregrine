@@ -1377,6 +1377,25 @@ pub fn holds_only_groups(phys_sm: &DenseSlotMap<PhysNodeKey, PhysNode>) -> bool 
     has_groups
 }
 
+/// How many rows a node gets at most from this one, if they are in memory already.
+pub fn max_rows_in_memory(
+    mut node: PhysNodeKey,
+    phys_sm: &DenseSlotMap<PhysNodeKey, PhysNode>,
+) -> Option<usize> {
+    loop {
+        node = match phys_sm[node].kind() {
+            PhysNodeKind::InMemorySource { df, .. } => return Some(df.height()),
+            PhysNodeKind::CompressedSource { rows, .. } => return Some(rows.len()),
+            PhysNodeKind::Select { input, .. }
+            | PhysNodeKind::Filter { input, .. }
+            | PhysNodeKind::SimpleProjection { input, .. }
+            | PhysNodeKind::WithRowIndex { input, .. }
+            | PhysNodeKind::GroupByChoice { input, .. } => input.node,
+            _ => return None,
+        };
+    }
+}
+
 /// Lets scans read files without mapping them if a callback gets the rows and all columns are
 /// read. Other plans can depend on columns in mapped files, which take no other memory.
 fn copy_files(root: PhysNodeKey, phys_sm: &mut DenseSlotMap<PhysNodeKey, PhysNode>) {

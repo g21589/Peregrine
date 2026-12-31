@@ -16,7 +16,7 @@ use super::tuning::RowSizes;
 use crate::hash_shuffle::split::{NullRows, split};
 use crate::morsel::MorselSeq;
 use crate::utils::partitioned_rows::{
-    PartitionedRows, ResultsInOrder, SplitMorsel, default_num_partitions,
+    DEFAULT_BUFFER_BYTES, PartitionedRows, ResultsInOrder, SplitMorsel, default_num_partitions,
 };
 
 /// The size of the input from which on its rows are partitioned as they arrive.
@@ -43,7 +43,7 @@ impl OrderedPartitions {
         Self {
             whole_bytes: AtomicUsize::new(0),
             partitioning: AtomicBool::new(false),
-            rows: PartitionedRows::new(num_partitions),
+            rows: PartitionedRows::new(num_partitions, DEFAULT_BUFFER_BYTES),
             morsels: Mutex::default(),
             partitioner: HashPartitioner::new(num_partitions, 0),
             random_state: PlRandomState::default(),

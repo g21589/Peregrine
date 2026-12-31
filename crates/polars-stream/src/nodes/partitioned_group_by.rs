@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_core::frame::DataFrame;
+use polars_core::frame::group_by::with_expected_groups;
 use polars_core::prelude::{Column, PlRandomState};
 use polars_core::runtime::RAYON;
 use polars_core::schema::SchemaRef;
@@ -41,7 +42,9 @@ use crate::graph::PortState;
 use crate::hash_shuffle::split::RowPartitioner;
 use crate::morsel::{InFlightLimit, MorselSeq};
 use crate::pipe::{RecvPort, SendPort};
-use crate::utils::partitioned_rows::{Partition, PartitionedRows, default_num_partitions};
+use crate::utils::partitioned_rows::{
+    DEFAULT_BUFFER_BYTES, Partition, PartitionedRows, default_num_partitions,
+};
 
 /// The size of the input from which on it is partitioned.
 const DEFAULT_MIN_BYTES: u64 = 32 << 20;
@@ -61,6 +64,38 @@ struct Params {
     rows_per_group: Option<RowsPerGroup>,
 }
 
+/// Aggregating a partition of so many rows takes little memory.
+const ROWS_PER_PARTITION: usize = 100_000;
+
+/// How the rows are divided.
+#[derive(Clone, Copy)]
+struct Sizes {
+    num_partitions: usize,
+    /// The partitions buffer about this much together before they compress their rows.
+    buffer_bytes: usize,
+}
+
+impl Sizes {
+    /// `max_rows` is the most rows that arrive, if this is known.
+    fn new(num_pipelines: usize, max_rows: Option<usize>) -> Self {
+        let num_partitions = default_num_partitions(num_pipelines);
+        // Half of the partitions are enough for few rows. It takes 15% less time to divide them
+        // into fewer and larger pieces.
+        let is_small = max_rows.is_some_and(|n| n <= num_partitions / 2 * ROWS_PER_PARTITION);
+        if is_small {
+            Self {
+                num_partitions: num_partitions / 2,
+                buffer_bytes: DEFAULT_BUFFER_BYTES / 2 * 3,
+            }
+        } else {
+            Self {
+                num_partitions,
+                buffer_bytes: DEFAULT_BUFFER_BYTES,
+            }
+        }
+    }
+}
+
 struct Sink {
     /// The size of the input so far.
     bytes: AtomicU64,
@@ -70,11 +105,11 @@ struct Sink {
 }
 
 impl Sink {
-    fn new(num_partitions: usize) -> Self {
+    fn new(sizes: Sizes) -> Self {
         Self {
             bytes: AtomicU64::new(0),
             whole: Mutex::default(),
-            partitions: PartitionedRows::new(num_partitions),
+            partitions: PartitionedRows::new(sizes.num_partitions, sizes.buffer_bytes),
         }
     }
 
@@ -102,6 +137,9 @@ struct Partitions {
     partitions: Vec<Mutex<Option<Partition>>>,
     /// The next partition to aggregate.
     next: AtomicU64,
+    /// The groups for every `2^20` rows of the partition that was aggregated last. Those of the
+    /// others are likely to be as large.
+    group_rate: AtomicU64,
 }
 
 /// Flags these columns as sorted, or as descending if set. Clears the flags of all others.
@@ -139,6 +177,7 @@ impl PartitionedGroupByNode {
         input_schema: SchemaRef,
         output_schema: SchemaRef,
         num_pipelines: usize,
+        max_rows: Option<usize>,
         rows_per_group: Option<RowsPerGroup>,
         key_ranges: &[KeyRange],
     ) -> Self {
@@ -150,7 +189,7 @@ impl PartitionedGroupByNode {
         let key_schema = input_schema
             .try_project(keys.iter().map(|(name, _)| name))
             .expect("the input has the keys");
-        let num_partitions = default_num_partitions(num_pipelines);
+        let sizes = Sizes::new(num_pipelines, max_rows);
         Self {
             params: Params {
                 keys,
@@ -160,11 +199,11 @@ impl PartitionedGroupByNode {
                 output_schema,
                 key_encoder: KeyEncoder::new(Arc::new(key_schema), true, &[]),
                 random_state: PlRandomState::default(),
-                partitioner: RowPartitioner::new(num_partitions, key_ranges),
+                partitioner: RowPartitioner::new(sizes.num_partitions, key_ranges),
                 min_bytes,
                 rows_per_group,
             },
-            state: State::Sink(Sink::new(num_partitions)),
+            state: State::Sink(Sink::new(sizes)),
         }
     }
 }
@@ -242,6 +281,7 @@ impl Params {
                     .map(|p| Mutex::new(Some(p)))
                     .collect(),
                 next: AtomicU64::new(0),
+                group_rate: AtomicU64::new(0),
             }));
         }
 
@@ -277,7 +317,15 @@ impl Partitions {
         let partition = partition.lock().take().unwrap();
         // The rows and what the in-memory engine needs to aggregate them.
         let _reservation = memory_manager().reserve(2 * partition.bytes() as u64).await;
-        params.aggregate(partition.into_df(), state).map(Some)
+        let height = partition.height();
+        // With some more room, as the numbers of groups differ a little.
+        let rate = self.group_rate.load(Ordering::Relaxed) / 16 * 17;
+        let expected = ((height as u64 * rate) >> 20).min(height as u64) as usize;
+        let groups =
+            with_expected_groups(expected, || params.aggregate(partition.into_df(), state))?;
+        let rate = ((groups.height() as u64) << 20) / height as u64;
+        self.group_rate.store(rate, Ordering::Relaxed);
+        Ok(Some(groups))
     }
 }
 

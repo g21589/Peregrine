@@ -449,15 +449,21 @@ impl KeyLayout {
     /// Packs the keys of the rows of one block.
     pub fn pack(&self, parts: &[KeyPart], height: usize) -> Vec<u128> {
         let mut out = vec![0u128; height];
-        for (layout, part) in self.parts.iter().zip(parts) {
-            layout.pack(part, &mut out);
+        let mut parts = self.parts.iter().zip(parts);
+        if let Some((layout, part)) = parts.next() {
+            layout.pack::<true>(part, &mut out);
+        }
+        for (layout, part) in parts {
+            layout.pack::<false>(part, &mut out);
         }
         out
     }
 }
 
 impl PartLayout {
-    fn pack(&self, part: &KeyPart, out: &mut [u128]) {
+    /// The first part does not read `out`, which is new memory. The system would map each of its
+    /// pages twice, and interrupt the other threads for that.
+    fn pack<const IS_FIRST: bool>(&self, part: &KeyPart, out: &mut [u128]) {
         let mask = (1u128 << self.num_bits) - 1;
         let flip = if self.descending { mask } else { 0 };
         let mut push = |i: usize, value: u128| {
@@ -469,7 +475,11 @@ impl PartLayout {
                 bits |= ((is_null == nulls_last) as u128) << num_bits;
                 num_bits += 1;
             }
-            out[i] = (out[i] << num_bits) | bits;
+            out[i] = if IS_FIRST {
+                bits
+            } else {
+                (out[i] << num_bits) | bits
+            };
         };
         match (&self.values, &part.values) {
             (ValueLayout::Ints { min, shift }, KeyValues::Ints(values)) => {
