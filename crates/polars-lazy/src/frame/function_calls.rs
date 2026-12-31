@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
+use polars_core::utils::get_supertype;
 use polars_plan::callback::PlanCallback;
+use polars_plan::plans::expr_ir::ExprIR;
 use polars_plan::prelude::python_dsl::PythonUdfExpression;
 use polars_utils::python_function::{PythonFunction, PythonObject};
 use polars_utils::unitvec;
@@ -319,7 +321,54 @@ fn find_calls(node: Node, exprs: &Arena<AExpr>, calls: &mut Vec<Node>) -> bool {
     found || is_call
 }
 
+/// The types in `dtype`, that of the result, that `reduce` and `cum_reduce` find out by themselves.
+fn reduced_dtypes<'a>(
+    function: &IRFunctionExpr,
+    dtype: &'a mut DataType,
+) -> Option<Vec<&'a mut DataType>> {
+    match (function, dtype) {
+        (
+            IRFunctionExpr::ReduceHorizontal {
+                return_dtype: None, ..
+            },
+            dtype,
+        ) => Some(vec![dtype]),
+        #[cfg(feature = "dtype-struct")]
+        (
+            IRFunctionExpr::CumReduceHorizontal {
+                return_dtype: None, ..
+            },
+            DataType::Struct(fields),
+        ) => {
+            // The first field is the first argument.
+            Some(fields.iter_mut().skip(1).map(|f| &mut f.dtype).collect())
+        },
+        _ => None,
+    }
+}
+
 impl Operation {
+    /// The type that the values of all `exprs` can be cast to, if there is one.
+    fn supertype(&self, exprs: &[ExprIR]) -> PolarsResult<Option<DataType>> {
+        let ctx = ToFieldContext::new(&self.arena, &self.schema);
+        let mut supertype = None;
+        for e in exprs {
+            let dtype = self.arena.get(e.node()).to_field(&ctx)?.dtype;
+            // Literals have a type of their own once they are computed.
+            let Ok(dtype) = dtype.materialize_unknown(false) else {
+                return Ok(None);
+            };
+            supertype = match supertype {
+                None => Some(dtype),
+                Some(other) => match get_supertype(&other, &dtype) {
+                    None => return Ok(None),
+                    supertype => supertype,
+                },
+            };
+        }
+        Ok(supertype)
+    }
+
     fn function_call(&self, node: Node) -> PolarsResult<Option<FunctionCall>> {
         let ae = self.arena.get(node);
         let (AExpr::AnonymousFunction { input, .. } | AExpr::Function { input, .. }) = ae else {
@@ -339,13 +388,27 @@ impl Operation {
         let Some(arguments) = arguments.collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
-        let field = ae.to_field(&ToFieldContext::new(&self.arena, &self.schema))?;
+        let mut dtype = ae
+            .to_field(&ToFieldContext::new(&self.arena, &self.schema))?
+            .dtype;
+        if let AExpr::Function { function, .. } = ae
+            && let Some(results) = reduced_dtypes(function, &mut dtype)
+        {
+            // All results of these have the type that the arguments have in common. The schema says
+            // something else if the types differ, or if one of them is a literal without a type.
+            let Some(supertype) = self.supertype(input)? else {
+                return Ok(None);
+            };
+            for dtype in results {
+                *dtype = supertype.clone();
+            }
+        }
         let output = self.exprs.iter().find(|e| e.node() == node);
         let mut call = FunctionCall {
             kind: CallKind::Batches,
             function: Python::attach(|py| py.None()),
             arguments,
-            dtype: field.dtype,
+            dtype,
             given_dtype: None,
             returns_scalar: false,
             is_elementwise: false,

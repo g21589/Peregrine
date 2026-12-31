@@ -610,3 +610,72 @@ def test_expressions_of_aggregates(frames: tuple[pl.DataFrame, pl.DataFrame]) ->
         assert_same(lambda df, e=expr: df.head(0).select(total=e), frames)
     assert_same(lambda df: df.select(**exprs), frames)
     assert_same(lambda df: df.select(price - price.mean(), **exprs), frames)
+
+
+@pytest.mark.parametrize("include_init", [False, True])
+@pytest.mark.parametrize("return_dtype", [None, pl.Float64])
+@pytest.mark.parametrize(
+    "function",
+    [
+        lambda a, b: a + b,
+        lambda _, b: b,
+        lambda a, b: a.cast(pl.Float64) + b.cast(pl.Float64),
+        lambda a, b: a == b,
+    ],
+)
+@pytest.mark.parametrize(
+    "exprs",
+    [
+        ["price", "small"],
+        ["small", "price"],
+        ["small", "qty", "ratio"],
+        ["qty", "text", "small"],
+        ["flag", "small"],
+        ["small", pl.lit(1)],
+        [pl.lit(1), "small"],
+        ["small", pl.lit(2**40), "qty"],
+        ["qty", pl.lit(1.5)],
+        ["price", pl.lit(1), "small"],
+        ["small", pl.lit(None)],
+        ["price", pl.col("small") * 2 + 1],
+    ],
+)
+def test_folds_of_different_types(
+    exprs: list[Any],
+    function: Callable[[pl.Series, pl.Series], pl.Series],
+    return_dtype: pl.DataType | None,
+    include_init: bool,
+    frames: tuple[pl.DataFrame, pl.DataFrame],
+) -> None:
+    exprs = [pl.col(e) if isinstance(e, str) else e for e in exprs]
+    first, *others = exprs
+    folds = [
+        pl.reduce(function, exprs, return_dtype=return_dtype),
+        pl.cum_reduce(function, exprs, return_dtype=return_dtype),
+        pl.fold(first, function, others, return_dtype=return_dtype),
+        pl.cum_fold(
+            first,
+            function,
+            others,
+            return_dtype=return_dtype,
+            include_init=include_init,
+        ),
+    ]
+    for e in folds:
+        assert_same(lambda df, e=e: df.select(e), frames)  # type: ignore[misc]
+        assert_same(lambda df, e=e: df.with_columns(x=e), frames)  # type: ignore[misc]
+
+
+def test_cum_reduce_keeps_the_common_type(
+    frames: tuple[pl.DataFrame, pl.DataFrame],
+) -> None:
+    for df in frames:
+        result = df.select(pl.cum_reduce(lambda a, b: a + b, ["price", "small"]))
+        dtype = pl.Struct({"price": pl.Float64, "small": pl.Float64})
+        assert result.schema == {"cum_reduce": dtype}
+        total = df["price"] + df["small"]
+        small = result.unnest("cum_reduce")["small"]
+        assert_series_equal(small, total, check_names=False)
+
+        result = df.select(pl.reduce(lambda a, b: a + b, ["small", pl.lit(1)]))
+        assert result.schema == {"small": pl.Int32}
