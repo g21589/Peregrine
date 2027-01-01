@@ -18,8 +18,9 @@ from pereg._utils.various import (
 from pereg.exceptions import NoDataError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from contextlib import AbstractContextManager as ContextManager
+    from io import IOBase
 
     from pereg._typing import PolarsDataType, StorageOptionsDict
 
@@ -39,6 +40,34 @@ def null_count_dtype(dtype: PolarsDataType) -> PolarsDataType:
             {field.name: null_count_dtype(field.dtype) for field in dtype.fields}
         )
     return pl.get_index_type()
+
+
+def reread(source: str | Path | IOBase | IO[bytes] | bytes) -> Callable[[], Any]:
+    """
+    Return a function that gives the source again each time that a query reads it.
+
+    File-like objects go back to where they are now.
+    """
+    if isinstance(source, (str, Path)):
+        path = normalize_filepath(source)
+        return lambda: path
+    if isinstance(source, StringIO):
+        source = source.getvalue().encode()
+    if isinstance(source, bytes):
+        return lambda: BytesIO(source)
+    file = source
+    position = file.tell()
+
+    def rewind() -> Any:
+        file.seek(position)
+        return file
+
+    return rewind
+
+
+def min_rows(a: int | None, b: int | None) -> int | None:
+    """Return the smaller number of rows, where `None` stands for all."""
+    return min((n for n in (a, b) if n is not None), default=None)
 
 
 def parse_columns_arg(

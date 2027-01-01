@@ -12,6 +12,7 @@ from pereg._utils.async_ import _AioDataFrameResult, _GeventDataFrameResult
 from pereg._utils.unstable import issue_unstable_warning
 from pereg._utils.wrap import wrap_df
 from pereg._warnings import issue_warning
+from pereg.lazyframe._whole_frame import whole_frame
 from pereg.lazyframe.in_process import InProcessQuery
 from pereg.lazyframe.query_result import SingleNodeQueryResult
 from pereg.lazyframe.sink_plan import (
@@ -409,6 +410,8 @@ class _LocalEngine(Engine):
         if post_opt_callback is not None:
             callback = post_opt_callback
         if callback is None and not optimizations._pyoptflags.query_monitoring:
+            if (operation := whole_frame(lf)) is not None:
+                return operation.run()
             return _deferred.collect_query(ldf, self.name)
         return wrap_df(ldf.collect(self.name, callback))
 

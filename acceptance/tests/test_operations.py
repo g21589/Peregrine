@@ -108,6 +108,12 @@ def test_lazy_operation_gives_the_same(
         frames.append(worker.as_frame(pl, run(pl, data), query.writes))
         for file in data.glob("out.*"):
             file.unlink()
+    if name == "DataFrame.describe":
+        # The mean of a time is rounded to microseconds, after additions in any order.
+        frames = [
+            frame.with_columns(pl.col("ts").str.head(len("2025-01-01 00:00:00")))
+            for frame in frames
+        ]
     if name in DIFFERENT_IF_LAZY:
         assert frames[0].schema == frames[1].schema
     else:

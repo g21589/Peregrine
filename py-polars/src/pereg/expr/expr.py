@@ -7161,7 +7161,9 @@ class Expr(metaclass=_Meta):
         │ [9, 10]   ┆ 3                ┆ false    │
         └───────────┴──────────────────┴──────────┘
         """
-        if isinstance(other, Collection) and not isinstance(other, (str, pl.Series)):
+        if isinstance(other, Collection) and not isinstance(
+            other, (str, pl.Series, pl.LazyFrame)
+        ):
             other = list(other)  # eg: set, frozenset, etc
 
         other_pyexpr = parse_into_expression(other)

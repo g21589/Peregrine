@@ -76,7 +76,10 @@ import polars as pl  # Peregrine, in this program only.
 ## Compatibility
 
 - This version has the API of Polars 2.2.0. Of the more than 35,000 tests that Polars passes, it passes
-  all but six, which look at internal plans, at the version or for another package.
+  all but 18. Twelve of these expect an error where Peregrine returns a result, and the others look at
+  internal plans, at the version or for another package.
+- A `LazyFrame` also has the methods and operators that Polars only has for a `DataFrame`, such as
+  `sample`, `transpose`, `write_csv` and `lf["price"]`.
 - Python 3.10 to 3.15 on Linux (x86-64 and ARM64, glibc 2.17 or later) and Windows (x86-64).
   Processors of the x86-64 kind need AVX2.
 - There is no GPU engine, no Polars Cloud, and no 64-bit row index.

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from itertools import islice
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Literal
 
@@ -15,14 +16,17 @@ from pereg._utils.various import (
 from pereg._utils.wrap import wrap_ldf
 from pereg.io._utils import (
     get_sources,
+    min_rows,
     parse_columns_arg,
     parse_row_index_args,
     prepare_file_arg,
+    reread,
 )
 from pereg.io.cloud.credential_provider._builder import (
     _init_credential_provider_builder,
 )
 from pereg.io.scan_options._options import ScanOptions
+from pereg.lazyframe._whole_frame import WholeFrame
 
 with contextlib.suppress(ImportError):  # Module not available when building docs
     from pereg._plr import PyLazyFrame
@@ -310,6 +314,76 @@ def read_ipc_stream(
             row_index_name=row_index_name,
             row_index_offset=row_index_offset,
         )
+
+
+def scan_ipc_stream(
+    source: str | Path | IO[bytes] | bytes,
+    *,
+    n_rows: int | None = None,
+    storage_options: StorageOptionsDict | None = None,
+    row_index_name: str | None = None,
+    row_index_offset: int = 0,
+) -> LazyFrame:
+    """
+    Lazily read from an Arrow IPC record batch stream.
+
+    The stream is read when the query runs, and only the columns that the query needs.
+
+    See "Streaming format" on https://arrow.apache.org/docs/python/ipc.html.
+
+    Parameters
+    ----------
+    source
+        Path to a file or a file-like object (by "file-like object" we refer to objects
+        that have a `read()` method, such as a file handler like the builtin `open`
+        function, or a `BytesIO` instance). If `fsspec` is installed, it might be used
+        to open remote files.
+    n_rows
+        Stop reading from IPC stream after reading `n_rows`.
+    storage_options
+        Extra options that make sense for `fsspec.open()` or a particular storage
+        connection, e.g. host, port, username, password, etc.
+    row_index_name
+        Insert a row index column with the given name into the DataFrame as the first
+        column. If set to `None` (default), no row index column is created.
+    row_index_offset
+        Start the row index at this offset. Cannot be negative.
+        Only used if `row_index_name` is set.
+
+    Returns
+    -------
+    LazyFrame
+
+    See Also
+    --------
+    read_ipc_stream
+    scan_ipc
+
+    Examples
+    --------
+    >>> lf = pl.scan_ipc_stream("values.arrows")  # doctest: +SKIP
+    """
+    get_source = reread(source)
+
+    def read(columns: list[str] | None, limit: int | None) -> DataFrame:
+        if columns is not None:
+            columns = [name for name in columns if name != row_index_name]
+            if not columns:
+                names = (name for name in schema() if name != row_index_name)
+                columns = list(islice(names, 1)) or None
+        return read_ipc_stream(
+            get_source(),
+            columns=columns,
+            n_rows=min_rows(n_rows, limit),
+            storage_options=storage_options,
+            row_index_name=row_index_name,
+            row_index_offset=row_index_offset,
+        )
+
+    def schema() -> SchemaDict:
+        return read(None, 0).schema
+
+    return WholeFrame(read, schema).lazy("IPC STREAM")
 
 
 def _read_ipc_stream_impl(

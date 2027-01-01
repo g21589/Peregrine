@@ -12,20 +12,31 @@ Manipulation/selection
     LazyFrame.clear
     LazyFrame.clone
     LazyFrame.drop
+    LazyFrame.drop_in_place
     LazyFrame.drop_nans
     LazyFrame.drop_nulls
     LazyFrame.explode
+    LazyFrame.extend
     LazyFrame.fill_nan
     LazyFrame.fill_null
     LazyFrame.filter
     LazyFrame.first
     LazyFrame.gather
     LazyFrame.gather_every
+    LazyFrame.get_column
+    LazyFrame.get_column_index
+    LazyFrame.get_columns
     LazyFrame.group_by
     LazyFrame.group_by_dynamic
     LazyFrame.head
+    LazyFrame.hstack
+    LazyFrame.insert_column
     LazyFrame.inspect
     LazyFrame.interpolate
+    LazyFrame.item
+    LazyFrame.iter_columns
+    LazyFrame.iter_rows
+    LazyFrame.iter_slices
     LazyFrame.join
     LazyFrame.join_asof
     LazyFrame.join_where
@@ -33,24 +44,38 @@ Manipulation/selection
     LazyFrame.limit
     LazyFrame.match_to_schema
     LazyFrame.merge_sorted
+    LazyFrame.partition_by
     LazyFrame.pivot
+    LazyFrame.rechunk
     LazyFrame.remove
     LazyFrame.rename
+    LazyFrame.replace_column
     LazyFrame.reverse
     LazyFrame.rolling
+    LazyFrame.row
+    LazyFrame.rows
+    LazyFrame.rows_by_key
+    LazyFrame.sample
     LazyFrame.select
     LazyFrame.select_seq
     LazyFrame.set_sorted
     LazyFrame.shift
+    LazyFrame.shrink_to_fit
     LazyFrame.slice
     LazyFrame.sort
     LazyFrame.sql
     LazyFrame.tail
+    LazyFrame.to_dummies
+    LazyFrame.to_series
     LazyFrame.top_k
+    LazyFrame.transpose
     LazyFrame.unique
     LazyFrame.unnest
     LazyFrame.unpivot
+    LazyFrame.unstack
     LazyFrame.update
+    LazyFrame.upsample
+    LazyFrame.vstack
     LazyFrame.with_columns
     LazyFrame.with_columns_seq
     LazyFrame.with_row_index

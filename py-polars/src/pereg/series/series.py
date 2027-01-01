@@ -135,7 +135,7 @@ if TYPE_CHECKING:
 
     import jax
 
-    from pereg import DataFrame, DataType, Expr
+    from pereg import DataFrame, DataType, Expr, LazyFrame
     from pereg._deferred_series import DeferredSeries
     from pereg._typing import (
         ApproxQuantileErrorBound,
@@ -385,7 +385,9 @@ class Series(PolarsObject, metaclass=_Meta):
                 original_name, values, dtype=dtype, strict=strict
             )
 
-        elif isinstance(values, pl.DataFrame):
+        elif isinstance(values, (pl.DataFrame, pl.LazyFrame)):
+            if isinstance(values, pl.LazyFrame):
+                values = values.collect()
             self._s = dataframe_to_pyseries(
                 original_name, values, dtype=dtype, strict=strict
             )
@@ -1145,15 +1147,18 @@ class Series(PolarsObject, metaclass=_Meta):
     def __add__(self, other: DataFrame) -> DataFrame: ...
 
     @overload
+    def __add__(self, other: LazyFrame) -> LazyFrame: ...
+
+    @overload
     def __add__(self, other: Expr) -> Expr: ...
 
     @overload
     def __add__(self, other: Any) -> Self: ...
 
-    def __add__(self, other: Any) -> Series | DataFrame | Expr:
+    def __add__(self, other: Any) -> Series | DataFrame | LazyFrame | Expr:
         if isinstance(other, str):
             other = Series("", [other])
-        elif isinstance(other, pl.DataFrame):
+        elif isinstance(other, (pl.DataFrame, pl.LazyFrame)):
             return other + self
         elif isinstance(other, pl.Expr):
             return F.lit(self) + other
@@ -1252,9 +1257,12 @@ class Series(PolarsObject, metaclass=_Meta):
     def __mul__(self, other: DataFrame) -> DataFrame: ...
 
     @overload
+    def __mul__(self, other: LazyFrame) -> LazyFrame: ...
+
+    @overload
     def __mul__(self, other: Any) -> Series: ...
 
-    def __mul__(self, other: Any) -> Series | DataFrame | Expr:
+    def __mul__(self, other: Any) -> Series | DataFrame | LazyFrame | Expr:
         if isinstance(other, pl.Expr):
             return F.lit(self) * other
         if self.dtype.is_temporal() and not isinstance(self.dtype, Duration):
@@ -1264,7 +1272,7 @@ class Series(PolarsObject, metaclass=_Meta):
             self.dtype.is_decimal() or isinstance(self.dtype, Duration)
         ):
             return self._apply(lambda values: values * other)
-        elif isinstance(other, pl.DataFrame):
+        elif isinstance(other, (pl.DataFrame, pl.LazyFrame)):
             return other * self
         else:
             return self._arithmetic(other, "mul", "mul_<>")

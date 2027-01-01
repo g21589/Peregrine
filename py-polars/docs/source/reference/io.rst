@@ -9,7 +9,9 @@ Avro
    :toctree: api/
 
    read_avro
+   scan_avro
    DataFrame.write_avro
+   LazyFrame.write_avro
 
 Clipboard
 ~~~~~~~~~
@@ -18,6 +20,7 @@ Clipboard
 
    read_clipboard
    DataFrame.write_clipboard
+   LazyFrame.write_clipboard
 
 CSV
 ~~~
@@ -27,6 +30,7 @@ CSV
    read_csv
    scan_csv
    DataFrame.write_csv
+   LazyFrame.write_csv
    LazyFrame.sink_csv
 
 .. currentmodule:: polars
@@ -41,6 +45,7 @@ Database
    scan_database
    io.database.show_drivers
    DataFrame.write_database
+   LazyFrame.write_database
 
 Delta Lake
 ~~~~~~~~~~
@@ -50,6 +55,7 @@ Delta Lake
    read_delta
    scan_delta
    DataFrame.write_delta
+   LazyFrame.write_delta
    LazyFrame.sink_delta
 
 Excel / ODS
@@ -60,6 +66,7 @@ Excel / ODS
    read_excel
    read_ods
    DataFrame.write_excel
+   LazyFrame.write_excel
 
 Feather / IPC
 ~~~~~~~~~~~~~
@@ -70,8 +77,11 @@ Feather / IPC
    read_ipc_schema
    read_ipc_stream
    scan_ipc
+   scan_ipc_stream
    DataFrame.write_ipc
    DataFrame.write_ipc_stream
+   LazyFrame.write_ipc
+   LazyFrame.write_ipc_stream
    LazyFrame.sink_ipc
 
 Iceberg
@@ -81,6 +91,7 @@ Iceberg
 
    scan_iceberg
    DataFrame.write_iceberg
+   LazyFrame.write_iceberg
    LazyFrame.sink_iceberg
    delete_iceberg
 
@@ -98,10 +109,13 @@ JSON
    :toctree: api/
 
    read_json
+   scan_json
    read_ndjson
    scan_ndjson
    DataFrame.write_json
    DataFrame.write_ndjson
+   LazyFrame.write_json
+   LazyFrame.write_ndjson
    LazyFrame.sink_ndjson
 
 Lines
@@ -141,6 +155,7 @@ Parquet
    read_parquet_schema
    scan_parquet
    DataFrame.write_parquet
+   LazyFrame.write_parquet
    LazyFrame.sink_parquet
 
 Parquet encryption

@@ -273,11 +273,11 @@ def test_slice_pushdown_literal_projection_14349() -> None:
         (-1, 1, 1),
     ],
 )
-def test_slice_lazy_frame_raises_proper(input_slice: tuple[int | None]) -> None:
-    ldf = pl.LazyFrame({"a": [1, 2, 3]})
+def test_slice_lazy_frame_by_length(input_slice: tuple[int | None]) -> None:
+    # These depend on the number of rows, and raise an error in Polars.
+    df = pl.DataFrame({"a": [1, 2, 3]})
     s = slice(*input_slice)
-    with pytest.raises(ValueError, match="not supported"):
-        ldf[s].collect()
+    assert_frame_equal(df.lazy()[s].collect(), df[s])
 
 
 def test_double_sort_slice_pushdown_15779() -> None:

@@ -292,8 +292,9 @@ def _parse_inputs_as_iterable(
 
 
 def _is_iterable(input: Any) -> bool:
+    # Going through the columns of a LazyFrame would run its query.
     return isinstance(input, Iterable) and not isinstance(
-        input, (str, bytes, pl.Series)
+        input, (str, bytes, pl.Series, pl.LazyFrame)
     )
 
 

@@ -45,6 +45,41 @@ change in most programs.
   raises an error.
 - `pl.Config.set_memory_compression` and the argument `memory_compression` of `read_parquet`, see
   [Configuration](configuration.md).
+- From version 0.0.8 on, a `LazyFrame` has all methods and operators of a `DataFrame`, see below.
+
+### All DataFrame operations on a LazyFrame
+
+In Polars, a `LazyFrame` lacks about 90 methods and operators of a `DataFrame`, such as `sample`,
+`transpose`, `partition_by`, `write_csv`, `lf["price"]`, `lf * 2` and `lf == other`. In Peregrine it has
+them, with the same arguments and the same results:
+
+```python
+lf = pl.scan_parquet("sales.parquet")
+lf.pivot("month", index="customer", values="price", aggregate_function="sum").collect()
+lf[:-1].sample(1000, seed=0).collect()
+lf["price"].max()
+```
+
+- What returns a DataFrame there returns a LazyFrame here, and runs nothing before `collect()`, also if
+  it needs all rows, such as `transpose` or `sample`. Errors are raised then, too.
+- What returns something else runs the query, such as `lf["price"]`, `lf.to_pandas()`, `lf.rows()`,
+  `lf.is_empty()` and `lf.write_csv(...)`. `partition_by` and `for key, group in lf.group_by(...)` run
+  it once, and give DataFrames. `lf.height`, `lf.shape`, `lf.flags` and `len(lf)` warn about that with a
+  `PerformanceWarning`, as `lf.schema` does. A program that needs several of these should call
+  `collect()` once, and use the DataFrame.
+- The columns of some results depend on the values, such as those of `pivot` without `on_columns`,
+  `to_dummies` and `transpose`. If a program asks for their schema, or if a later step needs it, the
+  query up to there runs for that.
+- `extend`, `insert_column`, `replace_column`, `drop_in_place`, `lf[0, "a"] = 1` and
+  `vstack(in_place=True)` change the LazyFrame itself. Queries that were made from it before stay as
+  they are.
+- If the two sides of `==` or another comparison have different numbers of rows, `collect()` raises a
+  `ShapeError`, and not a `ValueError`. `replace_column` with the name of another column raises a
+  `DuplicateError`. `bool(lf)`, `if lf:` and the like raise an error, as for a DataFrame.
+- `serialize` saves the query and not its result. `join` and `join_where` of a LazyFrame need another
+  LazyFrame, and expressions do not take one: `lf.select(other)` raises a `TypeError`, as in Polars.
+- `scan_json`, `scan_avro` and `scan_ipc_stream` are the lazy forms of `read_json`, `read_avro` and
+  `read_ipc_stream`. They read the whole file, but only when the query runs.
 
 ## Where Polars itself gives different results
 

@@ -6,7 +6,7 @@ from functools import reduce
 from inspect import signature
 from operator import add
 from string import ascii_letters
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
@@ -1543,14 +1543,14 @@ def test_compare_aggregation_between_lazy_and_eager_6904(
     ],
 )
 def test_lazy_comparison_operators(
-    comparators: tuple[str, Callable[[pl.LazyFrame, Any], NoReturn]],
+    comparators: tuple[str, Callable[[pl.LazyFrame, Any], pl.LazyFrame]],
 ) -> None:
-    # we cannot compare lazy frames, so all should raise a TypeError
-    with pytest.raises(
-        TypeError,
-        match=f'"{comparators[0]!r}" comparison not supported for LazyFrame objects',
-    ):
-        comparators[1](pl.LazyFrame(), pl.LazyFrame())
+    # Polars cannot compare lazy frames. Here, this is a query like any other.
+    left, right = pl.DataFrame({"a": [1, 2, 3]}), pl.DataFrame({"a": [2, 2, 2]})
+    result = comparators[1](left.lazy(), right.lazy())
+    assert isinstance(result, pl.LazyFrame)
+    expected = getattr(left, comparators[1].__name__)(right)
+    assert_frame_equal(result.collect(), expected)
 
 
 def test_lf_properties() -> None:
