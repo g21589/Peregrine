@@ -113,7 +113,7 @@ jobs:
           cp -r py-polars/tests empty/
           cp py-polars/pyproject.toml empty/
           cd empty
-          ../candidate/Scripts/python -m pytest -q -n auto tests/unit/test_deferred.py tests/unit/test_deferred_series.py tests/unit/test_pereg.py tests/unit/io/test_csv_separator.py
+          ../candidate/Scripts/python -m pytest -q -n auto tests/unit/test_deferred.py tests/unit/test_deferred_series.py tests/unit/test_pereg.py tests/unit/io/test_csv_separator.py tests/unit/io/test_ndjson_fields.py
       - name: Tests of Polars
         if: matrix.suite == 'upstream'
         run: |

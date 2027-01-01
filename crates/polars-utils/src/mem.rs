@@ -98,19 +98,30 @@ pub mod prefetch {
     pub unsafe fn release_mapped(#[allow(unused)] part: &[u8], #[allow(unused)] mapped: &[u8]) {
         #[cfg(target_family = "unix")]
         {
-            // Linux maps the pages around the one that is read as well, in windows of this size.
+            // Linux maps the pages around the one that is read as well: those in a window of this
+            // size, and in recent versions all pages that the page cache keeps together. Those are up
+            // to 2 MB, and start at a multiple of their size in the file. Parts that were released
+            // before are mapped again that way when what follows them is read, so release them too.
             const WINDOW: usize = 1 << 16;
+            const LARGEST_FOLIO: usize = 1 << 21;
 
             let mapped_at = mapped.as_ptr_range();
             let part_at = part.as_ptr_range();
             if part_at.start < mapped_at.start || part_at.end > mapped_at.end {
                 return;
             }
+            let mapped_start = mapped_at.start as usize;
+            let offset = part_at.start as usize - mapped_start;
+            let end_offset = part_at.end as usize - mapped_start;
+
             let start = part_at.start as usize / WINDOW * WINDOW;
             let end = (part_at.end as usize).next_multiple_of(WINDOW);
-            let mapped_start = mapped_at.start as usize;
-            let start = start.saturating_sub(mapped_start);
-            let end = (end - mapped_start).min(mapped.len());
+            let start = start
+                .saturating_sub(mapped_start)
+                .min(offset / LARGEST_FOLIO * LARGEST_FOLIO);
+            let end = (end - mapped_start)
+                .max(end_offset.next_multiple_of(LARGEST_FOLIO))
+                .min(mapped.len());
             madvise(&mapped[start..end], libc::MADV_DONTNEED);
         }
     }
