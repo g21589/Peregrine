@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use polars_async::primitives::wait_group::WaitGroup;
+use polars_core::frame::DataFrame;
 use polars_error::polars_ensure;
 use polars_utils::relaxed_cell::RelaxedCell;
 
@@ -86,23 +87,19 @@ impl ComputeNode for GatherEveryNode {
             Ok(())
         }));
 
-        // But gathering the column can be done in parallel.
+        // But gathering the columns can be done in parallel.
         for (mut send, mut recv) in senders.into_iter().zip(distr_receivers) {
             join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                 let wait_group = WaitGroup::default();
                 while let Ok((morsel, offset)) = recv.recv().await {
                     let mut morsel = morsel
-                        .try_map(|mut df| {
-                            let column = &df.columns()[0];
-                            let out = column
-                                .gather_every(n, offset)?
-                                .with_name(column.name().clone());
-                            unsafe {
-                                let height = out.len();
-                                df.columns_mut_retain_schema()[0] = out;
-                                df.set_height(height);
-                            };
-                            PolarsResult::Ok(df)
+                        .try_map(|df| {
+                            let columns = df.columns().iter().map(|column| {
+                                let name = column.name().clone();
+                                Ok(column.gather_every(n, offset)?.with_name(name))
+                            });
+                            let columns = columns.collect::<PolarsResult<Vec<_>>>()?;
+                            DataFrame::new_infer_height(columns)
                         })
                         .await?;
                     morsel.set_consume_token(wait_group.token());

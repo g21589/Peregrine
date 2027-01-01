@@ -342,6 +342,17 @@ fn lower_ir_inner(
             }
 
             let phys_input = lower_ir!(*input)?;
+            if let Some((n, offset, columns)) = gathered_columns(&selectors, expr_arena) {
+                // Take the rows of all columns at once.
+                let input = build_select_stream(
+                    phys_input, &columns, expr_arena, phys_sm, expr_cache, ctx,
+                )?;
+                let schema = input.output_schema(phys_sm).clone();
+                let kind = PhysNodeKind::GatherEvery { input, n, offset };
+                return Ok(PhysStream::first(
+                    phys_sm.insert(PhysNode::new(schema, kind)),
+                ));
+            }
             return build_select_stream(
                 phys_input, &selectors, expr_arena, phys_sm, expr_cache, ctx,
             );
@@ -2479,6 +2490,32 @@ fn round_plan(
         ir_arena.replace(node, cache);
     }
     plan
+}
+
+/// Returns `n`, `offset` and the columns, with the names of the output, if this selects the same rows
+/// of several columns with `gather_every`.
+fn gathered_columns(
+    exprs: &[ExprIR],
+    expr_arena: &Arena<AExpr>,
+) -> Option<(usize, usize, Vec<ExprIR>)> {
+    let mut rows = None;
+    let columns = exprs.iter().map(|e| {
+        let AExpr::Function {
+            input,
+            function: IRFunctionExpr::GatherEvery { n, offset },
+            ..
+        } = expr_arena.get(e.node())
+        else {
+            return None;
+        };
+        let column = input.first()?;
+        let is_column = matches!(expr_arena.get(column.node()), AExpr::Column(_));
+        (is_column && *rows.get_or_insert((*n, *offset)) == (*n, *offset))
+            .then(|| column.with_alias(e.output_name().clone()))
+    });
+    let columns = columns.collect::<Option<Vec<_>>>()?;
+    let (n, offset) = rows.filter(|_| columns.len() > 1)?;
+    Some((n, offset, columns))
 }
 
 /// The most rows that a DataFrame in memory has after some simple operations, or `None` if the rows
