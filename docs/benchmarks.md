@@ -21,8 +21,9 @@ table that it uses. It is measured in three ways:
   through the whole result. The three ways take turns.
 - **LazyFrame** uses the engine that Polars chooses by default, which is the streaming engine.
   Operations that write a file use `sink_parquet` and the like there. A dash means that a LazyFrame does
-  not have the operation. A program has to call `collect()` for it, and then needs what it needs with a
-  DataFrame.
+  not have the operation in Polars. A program has to call `collect()` for it, and then needs what it
+  needs with a DataFrame. In Peregrine, a LazyFrame
+  [has these operations](differences.md#all-dataframe-operations-on-a-lazyframe).
 - **▲** marks where Peregrine takes more memory than the LazyFrame of Polars (by more than 10% and
   32 MB), or longer than either (by more than 10% and 50 ms). Smaller differences are within the noise.
 - The first table has the medians over the operations of each group. A speed of 2.0× means half the

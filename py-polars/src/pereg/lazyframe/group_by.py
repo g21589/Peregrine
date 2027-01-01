@@ -2,17 +2,22 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import pereg._reexport as pl
 from pereg import functions as F
 from pereg._utils.expired import getattr_fallback, raise_for_removed_attributes
 from pereg._utils.parse import parse_into_list_of_expressions
-from pereg._utils.wrap import wrap_df, wrap_ldf
+from pereg._utils.various import NO_DEFAULT
+from pereg._utils.wrap import wrap_df, wrap_expr, wrap_ldf
+from pereg.lazyframe._whole_frame import on_whole_frame, read
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from pereg import DataFrame, LazyFrame
     from pereg._plr import PyLazyGroupBy
     from pereg._typing import IntoExpr, QuantileMethod, SchemaDict
+    from pereg._utils.various import NoDefault
+    from pereg.dataframe.group_by import DynamicGroupBy, GroupBy, RollingGroupBy
 
 
 class LazyGroupBy:
@@ -24,8 +29,36 @@ class LazyGroupBy:
 
     lgb: PyLazyGroupBy
 
-    def __init__(self, lgb: PyLazyGroupBy) -> None:
+    def __init__(
+        self,
+        lgb: PyLazyGroupBy,
+        lf: LazyFrame,
+        groups: Callable[[DataFrame], GroupBy | RollingGroupBy | DynamicGroupBy],
+    ) -> None:
         self.lgb = lgb
+        # The LazyFrame, and how to group a DataFrame in the same way.
+        self._lf = lf
+        self._groups = groups
+        self._predicates: list[Any] = []
+
+    def __iter__(self) -> Iterator[tuple[tuple[Any, ...], DataFrame]]:
+        """
+        Run the query, and go through its groups.
+
+        Each item is a tuple with the values of the group, and its rows as a DataFrame.
+
+        Examples
+        --------
+        >>> lf = pl.LazyFrame({"foo": ["a", "a", "b"], "bar": [1, 2, 3]})
+        >>> for name, rows in lf.group_by("foo", maintain_order=True):
+        ...     print(name, rows["bar"].to_list())
+        ('a',) [1, 2]
+        ('b',) [3]
+        """
+        groups = self._groups(read(self._lf))
+        if self._predicates:
+            groups = groups.having(self._predicates)
+        return iter(groups)
 
     def having(self, *predicates: IntoExpr | Iterable[IntoExpr]) -> LazyGroupBy:
         """
@@ -67,6 +100,7 @@ class LazyGroupBy:
         """
         pyexprs = parse_into_list_of_expressions(*predicates)
         self.lgb = self.lgb.having(pyexprs)
+        self._predicates.extend(wrap_expr(e) for e in pyexprs)
         return self
 
     def agg(
@@ -192,7 +226,7 @@ class LazyGroupBy:
     def map_groups(
         self,
         function: Callable[[DataFrame], DataFrame],
-        schema: SchemaDict | None,
+        schema: SchemaDict | NoDefault | None = NO_DEFAULT,
     ) -> LazyFrame:
         """
         Apply a custom/user-defined function (UDF) over the groups as a new DataFrame.
@@ -220,6 +254,8 @@ class LazyGroupBy:
             Schema of the output function. This has to be known statically. If the
             given schema is incorrect, this is a bug in the caller's query and may
             lead to errors. If set to None, polars assumes the schema is unchanged.
+            If not given, the query has to run to find out the schema. This is possible
+            after `group_by`, but not after `rolling` or `group_by_dynamic`.
 
         Examples
         --------
@@ -256,6 +292,21 @@ class LazyGroupBy:
         ...     pl.int_range(pl.len()).shuffle().over("color") < 2
         ... ).collect()  # doctest: +IGNORE_RESULT
         """
+        if schema is NO_DEFAULT:
+            from pereg.dataframe.group_by import GroupBy
+
+            groups = self._groups
+            if not isinstance(groups(pl.DataFrame()), GroupBy):
+                msg = "map_groups() missing 1 required positional argument: 'schema'"
+                raise TypeError(msg)
+            if self._predicates:
+                msg = "cannot call `map_groups` when filtering groups with `having`"
+                raise TypeError(msg)
+            return on_whole_frame(
+                self._lf,
+                "MAP GROUPS",
+                lambda df: groups(df).map_groups(function),  # type: ignore[call-arg]
+            )
         return wrap_ldf(
             self.lgb.map_groups(lambda df: function(wrap_df(df))._df, schema)
         )

@@ -73,6 +73,15 @@ totals.write_parquet("totals.parquet")
 This is ordinary Polars code. The [documentation of Polars](https://docs.pola.rs) applies to
 Peregrine too, lazy queries with `pl.scan_parquet` included.
 
+In Peregrine, a `LazyFrame` also has all methods and operators of a `DataFrame` (from version 0.0.8 on),
+so a lazy query does not have to end where Polars has no lazy form of an operation:
+
+```python
+sales = pl.scan_parquet("sales.parquet")
+per_month = sales.pivot("month", index="customer", values="price", aggregate_function="sum")
+per_month.sample(1000).collect()  # Nothing runs before this.
+```
+
 ### Moving from Polars
 
 Change the import, and leave the rest of the program as it is:
@@ -208,8 +217,9 @@ See [Configuration](docs/configuration.md) for all settings.
 ## Compatibility
 
 This version has the API of Polars 2.2.0. It runs the tests of Polars before each release: of the
-more than 35,000 that Polars passes, it passes all but six. Four of these look at the internal plan of a
-query, one at the version number, and one imports a package that needs Polars.
+more than 35,000 that Polars passes, it passes all but 18. Twelve of these expect an error from a
+`LazyFrame` where Peregrine returns a result, four look at the internal plan of a query, one looks at
+the version number, and one imports a package that needs Polars.
 
 These differences matter most in practice:
 

@@ -496,7 +496,9 @@ class DataFrame(PolarsObject):
                 infer_schema_length=infer_schema_length,
             )
 
-        elif isinstance(data, pl.DataFrame):
+        elif isinstance(data, (pl.DataFrame, pl.LazyFrame)):
+            if isinstance(data, pl.LazyFrame):
+                data = data.collect()
             self._df = dataframe_to_pydf(
                 data=data,
                 schema=schema,

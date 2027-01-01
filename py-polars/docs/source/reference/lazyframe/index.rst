@@ -11,6 +11,7 @@ This page gives an overview of all public LazyFrame methods.
    aggregation
    attributes
    descriptive
+   export
    group_by
    modify_select
    miscellaneous

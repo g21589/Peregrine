@@ -8,5 +8,8 @@ Attributes
 
     LazyFrame.columns
     LazyFrame.dtypes
+    LazyFrame.flags
+    LazyFrame.height
     LazyFrame.schema
+    LazyFrame.shape
     LazyFrame.width

@@ -40,6 +40,15 @@ KNOWN_DIFFERENCES = {
         )
         for length in ("len", "count")
     },
+    # Peregrine's copies of these tests compare the results.
+    **{
+        f"{test}{number}]": "expects an error, but Peregrine supports this on a LazyFrame"
+        for test in (
+            "tests.unit.lazyframe.test_lazyframe::test_lazy_comparison_operators[comparators",
+            "tests.unit.operations.test_slice::test_slice_lazy_frame_raises_proper[input_slice",
+        )
+        for number in range(6)
+    },
 }
 
 

@@ -7,12 +7,14 @@ from typing import TYPE_CHECKING
 from pereg import _deferred_blocks
 from pereg._utils.various import normalize_filepath
 from pereg.datatypes import N_INFER_DEFAULT
+from pereg.io._utils import reread
+from pereg.lazyframe._whole_frame import WholeFrame
 
 if TYPE_CHECKING:
     from io import IOBase
 
-    from pereg import DataFrame
-    from pereg._typing import SchemaDefinition
+    from pereg import DataFrame, LazyFrame
+    from pereg._typing import SchemaDefinition, SchemaDict
 
 
 def read_json(
@@ -52,6 +54,7 @@ def read_json(
     See Also
     --------
     read_ndjson
+    scan_json
 
     Notes
     -----
@@ -97,3 +100,73 @@ def read_json(
     return _deferred_blocks.read_json(
         source, infer_schema_length, schema, schema_overrides
     )
+
+
+def scan_json(
+    source: str | Path | IOBase | bytes,
+    *,
+    schema: SchemaDefinition | None = None,
+    schema_overrides: SchemaDefinition | None = None,
+    infer_schema_length: int | None = N_INFER_DEFAULT,
+) -> LazyFrame:
+    """
+    Lazily read from a JSON file.
+
+    The file is read when the query runs, and always as a whole. Files with one JSON
+    object per line can be read in parts, see `scan_ndjson`.
+
+    Parameters
+    ----------
+    source
+        Path to a file or a file-like object (by "file-like object" we refer to objects
+        that have a `read()` method, such as a file handler like the builtin `open`
+        function, or a `BytesIO` instance).
+    schema : {str:DataType,} dict
+        The names and data types of the columns. Without them, the file has to be read
+        to find them out, for example for `collect_schema`. What was read then is what
+        the next query gets, without reading the file again.
+    schema_overrides : dict, default None
+        Support type specification or override of one or more columns; note that
+        any dtypes inferred from the schema param will be overridden.
+    infer_schema_length
+        The maximum number of rows to scan for schema inference.
+        If set to `None`, the full data may be scanned *(this is slow)*.
+
+    Returns
+    -------
+    LazyFrame
+
+    See Also
+    --------
+    read_json
+    scan_ndjson
+
+    Examples
+    --------
+    >>> from io import StringIO
+    >>> json_str = '[{"foo":1,"bar":6},{"foo":2,"bar":7},{"foo":3,"bar":8}]'
+    >>> pl.scan_json(StringIO(json_str)).filter(pl.col("foo") > 1).collect()
+    shape: (2, 2)
+    ┌─────┬─────┐
+    │ foo ┆ bar │
+    │ --- ┆ --- │
+    │ i64 ┆ i64 │
+    ╞═════╪═════╡
+    │ 2   ┆ 7   │
+    │ 3   ┆ 8   │
+    └─────┴─────┘
+    """
+    get_source = reread(source)
+
+    def read(_columns: list[str] | None, _limit: int | None) -> DataFrame:
+        return _deferred_blocks.read_json(
+            get_source(), infer_schema_length, schema, schema_overrides
+        )
+
+    def known_schema() -> SchemaDict:
+        # As `read_json` would return it.
+        return _deferred_blocks.read_json(
+            BytesIO(b"[]"), infer_schema_length, schema, schema_overrides
+        ).schema
+
+    return WholeFrame(read, None if schema is None else known_schema).lazy("JSON")

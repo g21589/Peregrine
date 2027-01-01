@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import warnings
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache, reduce
@@ -51,7 +51,6 @@ from pereg._utils.parse import (
 )
 from pereg._utils.parse.expr import parse_list_into_selector
 from pereg._utils.serde import serialize_polars_object
-from pereg._utils.slice import LazyPolarsSlice
 from pereg._utils.unstable import issue_unstable_warning, unstable
 from pereg._utils.various import (
     _is_generator,
@@ -98,7 +97,9 @@ from pereg.datatypes import (
 )
 from pereg.datatypes.classes import Struct
 from pereg.datatypes.group import DataTypeGroup
-from pereg.exceptions import InvalidOperationError, PerformanceWarning
+from pereg.exceptions import InvalidOperationError, PerformanceWarning, ShapeError
+from pereg.lazyframe._dataframe_methods import DataFrameMethods
+from pereg.lazyframe._whole_frame import on_whole_frame, snapshot
 from pereg.lazyframe.engine_config import (
     _eager_engine,
     _select_engine,
@@ -121,7 +122,6 @@ with contextlib.suppress(ImportError):  # Module not available when building doc
     from pereg._plr import PyLazyFrame
 
 if TYPE_CHECKING:
-    from builtins import slice as slice_
     from collections.abc import Awaitable, Callable
     from io import IOBase
     from typing import IO, Concatenate, Literal, ParamSpec
@@ -139,7 +139,7 @@ if TYPE_CHECKING:
     with contextlib.suppress(ImportError):  # Module not available when building docs
         from pereg._plr import PyExpr, PySelector
 
-    from pereg import DataFrame, DataType, Expr
+    from pereg import DataFrame, DataType, Expr, Series
     from pereg._typing import (
         Alignment,
         ArrowSchemaExportable,
@@ -162,6 +162,8 @@ if TYPE_CHECKING:
         JoinWhereStrategy,
         Label,
         MaintainOrderJoin,
+        MultiColSelector,
+        MultiIndexSelector,
         Orientation,
         ParquetCompression,
         ParquetEncryption,
@@ -174,6 +176,8 @@ if TYPE_CHECKING:
         SchemaDefinition,
         SchemaDict,
         SerializationFormat,
+        SingleColSelector,
+        SingleIndexSelector,
         StartBy,
         StorageOptionsDict,
         SyncOnCloseMethod,
@@ -196,7 +200,7 @@ _COLLECT_BATCHES_POOL = ThreadPoolExecutor(thread_name_prefix="pl_col_batch_")
 _HEIGHT_COLUMN = "__POLARS_INTERNAL_HEIGHT_COLUMN"
 
 
-class LazyFrame(PolarsObject):
+class LazyFrame(DataFrameMethods, PolarsObject):
     """
     Representation of a Lazy computation graph/query against a DataFrame.
 
@@ -604,6 +608,29 @@ class LazyFrame(PolarsObject):
         )
         return self.collect_schema().names()
 
+    @columns.setter
+    def columns(self, names: Sequence[str]) -> None:
+        """
+        Change the column names of the LazyFrame.
+
+        Parameters
+        ----------
+        names
+            A list with new names for the LazyFrame.
+            The length of the list should be equal to the width of the LazyFrame.
+        """
+        old = self.collect_schema().names()
+        if isinstance(names, str) or not isinstance(names, Sequence):
+            msg = f"expected a list of names, not {qualified_type_name(names)!r}"
+            raise TypeError(msg)
+        new = list(names)
+        if len(new) != len(old):
+            msg = (
+                f"{len(new)} column names provided for a LazyFrame of width {len(old)}"
+            )
+            raise ShapeError(msg)
+        self._replace_plan(self.rename(dict(zip(old, new, strict=True))))
+
     @property
     def dtypes(self) -> list[DataType]:
         """
@@ -728,28 +755,6 @@ class LazyFrame(PolarsObject):
         )
         raise TypeError(msg)
 
-    def _comparison_error(self, operator: str) -> NoReturn:
-        msg = f'"{operator!r}" comparison not supported for LazyFrame objects'
-        raise TypeError(msg)
-
-    def __eq__(self, other: object) -> NoReturn:
-        self._comparison_error("==")
-
-    def __ne__(self, other: object) -> NoReturn:
-        self._comparison_error("!=")
-
-    def __gt__(self, other: Any) -> NoReturn:
-        self._comparison_error(">")
-
-    def __lt__(self, other: Any) -> NoReturn:
-        self._comparison_error("<")
-
-    def __ge__(self, other: Any) -> NoReturn:
-        self._comparison_error(">=")
-
-    def __le__(self, other: Any) -> NoReturn:
-        self._comparison_error("<=")
-
     def __contains__(self, key: str) -> bool:
         issue_warning(
             "checking membership of a LazyFrame using `in` requires resolving its schema,"
@@ -765,18 +770,51 @@ class LazyFrame(PolarsObject):
     def __deepcopy__(self, memo: None = None) -> LazyFrame:
         return self.clone()
 
-    def __getitem__(self, item: slice_) -> LazyFrame:
-        """
-        Support slice syntax, returning a new LazyFrame.
+    # The order of these is that of DataFrame.
+    @overload
+    def __getitem__(
+        self, item: tuple[SingleIndexSelector, SingleColSelector]
+    ) -> Any: ...
 
-        All other forms of subscripting are currently unsupported here; use `select`,
-        `filter`, or other standard methods instead.
+    @overload
+    def __getitem__(  # type: ignore[overload-overlap]
+        self, item: str | tuple[MultiIndexSelector, SingleColSelector]
+    ) -> Series: ...
+
+    @overload
+    def __getitem__(
+        self,
+        item: SingleIndexSelector
+        | MultiIndexSelector
+        | MultiColSelector
+        | tuple[SingleIndexSelector, MultiColSelector]
+        | tuple[MultiIndexSelector, MultiColSelector],
+    ) -> LazyFrame: ...
+
+    def __getitem__(
+        self,
+        item: (
+            SingleIndexSelector
+            | SingleColSelector
+            | MultiColSelector
+            | MultiIndexSelector
+            | tuple[SingleIndexSelector, SingleColSelector]
+            | tuple[SingleIndexSelector, MultiColSelector]
+            | tuple[MultiIndexSelector, SingleColSelector]
+            | tuple[MultiIndexSelector, MultiColSelector]
+        ),
+    ) -> LazyFrame | Series | Any:
+        """
+        Get part of the LazyFrame as a new LazyFrame, Series, or scalar.
+
+        This takes the same keys as a DataFrame. What is a DataFrame there is a
+        LazyFrame here, so that nothing runs yet. A single column or value is the same
+        as there, and runs the query for it.
 
         Notes
         -----
-        LazyFrame is designed primarily for efficient computation and does not know
-        its own length so, unlike DataFrame, certain slice patterns (such as those
-        requiring negative stop/step) may not be supported.
+        A LazyFrame does not know its own length. Slices that depend on it, such as
+        `lf[:-1]`, first run the query up to here when the result is collected.
 
         Examples
         --------
@@ -802,13 +840,7 @@ class LazyFrame(PolarsObject):
         │ 3   ┆ 6   │
         └─────┴─────┘
         """
-        if not isinstance(item, slice):
-            msg = (
-                "LazyFrame is not subscriptable (aside from slicing)"
-                "\n\nUse `select()` or `filter()` instead."
-            )
-            raise TypeError(msg)
-        return LazyPolarsSlice(self).apply(item)
+        return self._item(item)
 
     def __str__(self) -> str:
         return f"""\
@@ -1049,12 +1081,14 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         │ 2.0 ┆ 2.5 ┆ 3.0 │
         └─────┴─────┴─────┘
         """
+        # Not `self`, which would hold this function if it changes in place.
+        from_pyldf = self._from_pyldf
 
         def wrapper(lf_and_schema: Any) -> PyLazyFrame:
             # The last index is because we return a list for multiple inputs
             # to make `pipe_with_schemas` (plural) work, but we don't use that
             return function(
-                self._from_pyldf(lf_and_schema[0][0]),
+                from_pyldf(lf_and_schema[0][0]),
                 lf_and_schema[1][0],
             )._ldf
 
@@ -5186,9 +5220,15 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
                     f"    group_by({value!r})"
                 )
                 raise TypeError(msg)
+        # They are needed again when going through the groups.
+        by = tuple(list(b) if isinstance(b, Generator) else b for b in by)
         exprs = parse_into_list_of_expressions(*by, **named_by)
         lgb = self._ldf.group_by(exprs, maintain_order)
-        return LazyGroupBy(lgb)
+        return LazyGroupBy(
+            lgb,
+            snapshot(self),
+            lambda df: df.group_by(*by, maintain_order=maintain_order, **named_by),
+        )
 
     @removed_parameters(
         RenamedParameter(
@@ -5325,6 +5365,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         │ 2020-01-08 23:16:43 ┆ 1     ┆ 1     ┆ 1     │
         └─────────────────────┴───────┴───────┴───────┘
         """
+        if isinstance(group_by, Generator):
+            group_by = list(group_by)
         index_column_py = parse_into_expression(index_column)
         if offset is None:
             offset = negate_duration_string(parse_as_duration_string(period))
@@ -5336,7 +5378,17 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         offset = parse_as_duration_string(offset)
 
         lgb = self._ldf.rolling(index_column_py, period, offset, closed, pyexprs_by)
-        return LazyGroupBy(lgb)
+        return LazyGroupBy(
+            lgb,
+            snapshot(self),
+            lambda df: df.rolling(
+                index_column,
+                period=period,
+                offset=offset,
+                closed=closed,
+                group_by=group_by,
+            ),
+        )
 
     @removed_parameters(
         RenamedParameter(
@@ -5658,6 +5710,8 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
         │ 4               ┆ 7               ┆ 4   ┆ ["C"]           │
         └─────────────────┴─────────────────┴─────┴─────────────────┘
         """  # noqa: W505
+        if isinstance(group_by, Generator):
+            group_by = list(group_by)
         index_column_py = parse_into_expression(index_column)
         if offset is None:
             offset = "0ns"
@@ -5683,7 +5737,21 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             pyexprs_by,
             start_by,
         )
-        return LazyGroupBy(lgb)
+        return LazyGroupBy(
+            lgb,
+            snapshot(self),
+            lambda df: df.group_by_dynamic(
+                index_column,
+                every=every,
+                period=period,
+                offset=offset,
+                include_boundaries=include_boundaries,
+                closed=closed,
+                label=label,
+                group_by=group_by,
+                start_by=start_by,
+            ),
+        )
 
     def join_asof(
         self,
@@ -8266,12 +8334,13 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
     def pivot(
         self,
         on: ColumnNameOrSelector | Sequence[ColumnNameOrSelector],
-        on_columns: Sequence[Any] | pl.Series | pl.DataFrame,
+        on_columns: Sequence[Any] | pl.Series | pl.DataFrame | None = None,
         *,
         index: ColumnNameOrSelector | Sequence[ColumnNameOrSelector] | None = None,
         values: ColumnNameOrSelector | Sequence[ColumnNameOrSelector] | None = None,
         aggregate_function: PivotAgg | Expr | None = None,
-        maintain_order: bool = False,
+        maintain_order: bool | None = None,
+        sort_columns: bool = False,
         separator: str = "_",
         column_naming: Literal["auto", "combine"] = "auto",
     ) -> LazyFrame:
@@ -8286,7 +8355,9 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             The column(s) whose values will be used as the new columns of the output
             DataFrame.
         on_columns
-            What value combinations will be considered for the output table.
+            What value combinations will be considered for the output table. If None,
+            these are all that occur in the data. The query then has to run up to here
+            to find out the columns of the result.
         index
             The column(s) that remain from the input to the output. The output DataFrame will have one row
             for each unique combination of the `index`'s values.
@@ -8306,7 +8377,11 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             - An expression to do the aggregation. The expression can only access data from the respective
               'values' columns as generated by pivot, through `pl.element()`.
         maintain_order
-            Ensure the values of `index` are sorted by discovery order.
+            Ensure the values of `index` are sorted by discovery order. By default, this
+            is so without `on_columns`, as for a DataFrame, and not with them.
+        sort_columns
+            Sort the transposed columns by name. Default is by order of discovery.
+            With `on_columns`, this has no effect.
         separator
             Used as separator/delimiter in generated column names in case of multiple
             `values` columns.
@@ -8461,6 +8536,22 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
             msg = "`pivot` needs either `index or `values` needs to be specified"
             raise InvalidOperationError(msg)
 
+        if on_columns is None:
+            return on_whole_frame(
+                self.select(on_selector | index_selector | values_selector),
+                "PIVOT",
+                lambda df: df.pivot(
+                    on,
+                    index=index,
+                    values=values,
+                    aggregate_function=aggregate_function,
+                    maintain_order=maintain_order is not False,
+                    sort_columns=sort_columns,
+                    separator=separator,
+                    column_naming=column_naming,
+                ),
+            )
+
         agg = F.element()
         if isinstance(aggregate_function, str):
             if aggregate_function == "first":
@@ -8510,7 +8601,7 @@ naive plan: (run LazyFrame.explain(optimized=True) to see the optimized plan)
                 index=index_selector._pyselector,
                 values=values_selector._pyselector,
                 agg=agg._pyexpr,
-                maintain_order=maintain_order,
+                maintain_order=bool(maintain_order),
                 separator=separator,
                 column_naming=column_naming,
             )

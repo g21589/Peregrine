@@ -57,6 +57,15 @@ half as many as the system lets a process open (`ulimit -n`); more than that are
   that they hold little more than their result. `to_dicts()`, `rows()` and `to_list()` make Python
   objects, which take most of the memory in Polars too.
 
+## Lazy queries
+
+A lazy query runs on the same engine, and so do the operations that only Peregrine has for a
+`LazyFrame`. Those that go row by row or column by column, such as `lf * 2`, `hstack` with a column or
+`sum_horizontal`, are ordinary steps of the plan. Others need the whole table, such as `transpose`,
+`sample` or a `pivot` whose columns are not known. They are a step that runs the query up to there when
+`collect()` is called, and applies the operation of the DataFrame to the result. The result is kept
+compressed, and the rest of the query reads it a few rows at a time.
+
 ## Sorts and joins
 
 - Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
