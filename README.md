@@ -28,9 +28,15 @@ your computer. It is a fork of [Polars](https://github.com/pola-rs/polars) with 
 same results. Change one import, and a program that loads whole tables needs a fraction of the
 memory, without being rewritten.
 
-@@KEY@@
+- **Less memory.** Common operations on large files take 98% less memory than with a `DataFrame` of
+  Polars, and 75% less than with a `LazyFrame`, in the median of about 800.
+- **Fast.** They run 3.8 times as fast as with the `DataFrame`, and about as fast as with the
+  `LazyFrame`.
+- **No rewriting.** `read_parquet`, `filter`, `group_by`, `df["price"]`: the code stays as it is.
+- **No temporary files.** What has to be kept is compressed in memory, and never written to disk.
+- **No dependencies.** It is installed next to Polars, does not need it and does not change it.
 
-![@@ALT@@](docs/benchmarks/overview.svg)
+![Bars of the peak memory and the time of five operations with a Polars DataFrame, a Polars LazyFrame and Peregrine. Peregrine takes the least memory in all of them. The table under Performance has the numbers.](docs/benchmarks/overview.svg)
 
 ## Installation
 
@@ -99,27 +105,72 @@ operation at once. A `LazyFrame` collects the operations first, and then reads o
 but the program has to be written for that. Peregrine is compared with both. It runs the code for the
 `DataFrame`, unchanged.
 
-Each cell is the peak memory and the time of one operation on a Parquet file with 20 million rows,
-with reading the file and going through the whole result:
+Each cell is the peak memory and the time of one operation on a Parquet file with 20 million rows
+(10 million in the CSV file and the table of texts), with reading the file and going through the whole
+result:
 
 <!-- headlines: start -->
+
+| | Polars `DataFrame` | Polars `LazyFrame` | Peregrine |
+|---|--:|--:|--:|
+| Read a Parquet file | 1,894 MB · 0.97 s | 1,889 MB · 0.95 s | **111 MB · 0.67 s** |
+| Read a CSV file | 1,767 MB · 1.04 s | 1,770 MB · 1.05 s | **226 MB · 1.05 s** |
+| Filter rows | 2,118 MB · 0.90 s | 364 MB · 0.61 s | **54 MB · 0.59 s** |
+| Add a column | 2,045 MB · 1.10 s | 2,042 MB · 1.07 s | **156 MB · 0.80 s** |
+| Group by, 500 groups | 3,355 MB · 0.77 s | 55 MB · 0.18 s | **36 MB · 0.20 s** |
+| Group by, 5 million text keys | 4,489 MB · 2.66 s | 1,613 MB · 1.47 s | **225 MB · 1.06 s** |
+| Median of each group | 3,359 MB · 1.04 s | 680 MB · 0.42 s | **96 MB · 0.29 s** |
+| Join with 4 million rows | 3,568 MB · 2.62 s | 2,024 MB · 1.50 s | **225 MB · 1.27 s** |
+| Sort | 4,692 MB · 3.46 s | 3,795 MB · 2.37 s | **438 MB · 2.36 s** |
+| Remove duplicates | 4,461 MB · 2.51 s | 1,130 MB · 4.13 s | **189 MB · 1.35 s** |
+| Window function | 2,150 MB · 1.01 s | 489 MB · 0.28 s | **87 MB · 0.29 s** |
+| Moving average | 2,175 MB · 0.89 s | 188 MB · 0.18 s | **40 MB · 0.17 s** |
+| Search text with a regular expression | 2,185 MB · 0.78 s | 119 MB · 0.23 s | **43 MB · 0.23 s** |
+| Write a Parquet file | 1,899 MB · 2.53 s | 257 MB · 2.32 s | **70 MB · 2.24 s** |
+| Convert to pandas | 4,754 MB · 1.19 s | – | **2,024 MB · 1.23 s** |
+
 <!-- headlines: end -->
 
-@@BETWEEN@@
+In the median of all 797 operations that were measured, Peregrine takes 98% less memory than a
+`DataFrame` of Polars and is 3.8 times as fast. None of them takes noticeably longer, which means more
+than 10% and 50 ms.
 
-Whole queries with many joins gain most. These are the 22 queries of the TPC-H benchmark, with
-12 million order lines, written in both ways:
+A `LazyFrame` can do 685 of them. Compared with that, Peregrine takes 75% less memory in the median
+and about the same time: 131 are noticeably faster, 55 are slower, and 5 need more memory. It saves
+most if the result is large, or if rows have to be kept, as in a sort or a join. If the result is a few
+numbers, a `LazyFrame` needs little memory too.
+
+### Whole queries
+
+A `LazyFrame` is at its best when Polars can plan a whole query. These are the 22 queries of the TPC-H
+benchmark, with 12 million order lines. Both packages run them written for a `DataFrame`, and written
+for a `LazyFrame`:
 
 <!-- tpch: start -->
+
+| TPC-H | Polars `DataFrame` | Polars `LazyFrame` | Peregrine `DataFrame` | Peregrine `LazyFrame` |
+|---|--:|--:|--:|--:|
+| Queries that finish | 20 of 22 | 22 of 22 | 22 of 22 | 22 of 22 |
+| Largest peak memory | 13,282 MB | 489 MB | 443 MB | 236 MB |
+| Median peak memory | 4,057 MB | 84 MB | 160 MB | 59 MB |
+| Time of the 20 that finish everywhere | 27.5 s | 3.5 s | 6.9 s | 3.7 s |
+
 <!-- tpch: end -->
 
-@@AFTERTPCH@@
+With the code for a `DataFrame`, Peregrine needs 96% less memory than Polars in the median, a quarter of
+the time, and finishes all queries. Yet **a query that joins many tables is faster with a `LazyFrame`**,
+in both packages, as rows that are not needed can be left out before the joins. With the same lazy
+code, Peregrine takes about as long as Polars, and a quarter less memory.
 
 ### What to expect
 
 | Your program | With Peregrine |
 |---|---|
-@@EXPECT@@
+| Reads files and works with a `DataFrame` | 95% less memory and 2.4 times as fast, in the median of 36 programs |
+| Runs lazy queries on files | About the same speed and half the memory, in the median of 53 queries with the same code |
+| Makes its data itself, or gets it from NumPy or pandas | About half the memory, as this data is held as it is |
+| Turns whole tables into pandas, Arrow or Python objects | 30% to 70% less memory, as the result itself has to be in memory |
+| Works with tables of less than 64 MB | Little or no difference, as such files are read at once |
 
 [All results](docs/benchmarks.md) lists about 800 operations, 40 programs and the 22 queries one by
 one, also those in which Polars is as good or better.

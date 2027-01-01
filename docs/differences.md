@@ -48,8 +48,8 @@ change in most programs.
 
 ## Where Polars itself gives different results
 
-In these cases the engines of Polars disagree with each other or return a wrong result, and Peregrine
-returns the result that is right.
+In these cases the two engines of Polars disagree with each other, or a result of Polars is clearly an
+error. Peregrine gives the same result for a `DataFrame` and a `LazyFrame`.
 
 - `pl.scan_parquet(...).filter(-pl.col("a") > 0)` can lose rows in Polars, and so can filters on
   `pl.col("a") * 2`, `pl.col("a") + 100` and the like, and `top_k` of them, if some of the integers

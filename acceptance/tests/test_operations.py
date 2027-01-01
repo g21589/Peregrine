@@ -148,7 +148,9 @@ def test_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     report = tmp_path / "report.json"
     report.write_text(json.dumps({"outcomes": [asdict(o) for o in outcomes]}))
     (tmp_path / "docs" / "benchmarks").mkdir(parents=True)
+    (tmp_path / "py-polars").mkdir()
     marks = {"README.md": ("headlines", "tpch"), "docs/benchmarks.md": ("results",)}
+    marks["py-polars/PYPI.md"] = ("headlines",)
     for file, names in marks.items():
         text = "\n".join(f"<!-- {n}: start -->\nold\n<!-- {n}: end -->" for n in names)
         (tmp_path / file).write_text(text)
@@ -165,7 +167,7 @@ def test_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         f'| `({column}) \\| (pl.col("qty") > 50)` | 1,000 | 400 | 100 | 2.00 | 1.50 | 1.00 |'
         in text
     )
-    assert "| 1,000 | 250 | **500** | 2.00 | 2.00 | **4.00** |" in text
+    assert "| 1,000 | 250 | 500 ▲ | 2.00 | 2.00 | 4.00 ▲ |" in text
     assert "| `df.head(1_000_000).to_dicts()` | 1,000 | – | 800 | 2.00 | – | 1.00 |" in text
     assert "| failed | 400 | 100 | 400 | failed | 1.50 | 1.00 | 1.50 |" in text
     assert '| `pl.scan_parquet("fact.parquet").collect()` | 1,000 | 500 | 2.00 | 1.00 |' in text

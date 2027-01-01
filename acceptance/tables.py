@@ -1,4 +1,5 @@
-"""Write the results of `python -m acceptance bench --lazy` into README.md and docs/benchmarks.md.
+"""Write the results of `python -m acceptance bench --lazy` into the README, the page for PyPI and
+docs/benchmarks.md.
 
     python -m acceptance.tables REPORT...
 
@@ -43,6 +44,9 @@ HEADLINES = {
     "DataFrame.write_parquet": "Write a Parquet file",
     "DataFrame.to_pandas": "Convert to pandas",
 }
+# Marks a number that is worse than with Polars.
+WORSE = " ▲"
+
 PICTURE = ("DataFrame.filter", "GroupBy.agg:4", "DataFrame.join", "DataFrame.sort", "Expr.over:2")
 
 # More than this is not noise. The same as for lazy queries in `bench`.
@@ -94,7 +98,7 @@ def _number(value: float | None, digits: int) -> str:
 
 
 def _table(title: str, rows: dict[str, Outcome]) -> list[str]:
-    """Bold marks what takes more than a LazyFrame of Polars, or longer than either."""
+    """Marks what takes more memory than a LazyFrame of Polars, or longer than either."""
     if title == LAZY_SECTION:
         ways = [("Polars", "baseline"), ("Peregrine", "candidate")]
     else:
@@ -112,7 +116,7 @@ def _table(title: str, rows: dict[str, Outcome]) -> list[str]:
                 text = _number(getattr(o, f"{way}_{unit}"), digits)
                 worse = _more_memory(o) if unit == "mb" else _slower(o, o.baseline_s)
                 worse |= unit == "s" and _slower(o, o.lazy_s)
-                cells.append(_bold(text, way == "candidate" and worse))
+                cells.append(text + WORSE * (way == "candidate" and worse))
         lines.append(f"| {label} | {' | '.join(cells)} |")
     return lines
 
@@ -132,7 +136,9 @@ def _median(values: list[float], form: str) -> str:
     if not values:
         return "–"
     value = statistics.median(values)
-    return f"{round(value * 100)}%" if form == "%" else f"{value:.1f}×"  # Not `-0%`.
+    if form != "%":
+        return f"{value:.1f}×"
+    return f"{round(value * 100)}%" if value >= -0.005 else f"{round(-value * 100)}% more"
 
 
 def _summary_row(title: str, outcomes: list[Outcome]) -> str:
@@ -149,7 +155,8 @@ def _summary_row(title: str, outcomes: list[Outcome]) -> str:
 def _list(title: str, outcomes: list[Outcome]) -> list[str]:
     if not outcomes:
         return []
-    return ["", title, "", *(f"- {_cell(OPERATIONS[o.query].code)}" for o in outcomes)]
+    rows = (f"- {_cell(OPERATIONS[o.query].code)}" for o in outcomes)
+    return ["", "<details>", f"<summary>{title}</summary>", "", *rows, "", "</details>"]
 
 
 def results(outcomes: dict[str, Outcome]) -> str:
@@ -158,31 +165,37 @@ def results(outcomes: dict[str, Outcome]) -> str:
     single = [o for name, o in outcomes.items() if name in OPERATIONS and o.eager]
     lazy = [o for o in single if o.lazy_mb is not None]
     lines = [
-        "| | Number | Memory saved, DataFrame | Memory saved, LazyFrame | Speed, DataFrame "
-        "| Speed, LazyFrame |",
+        "| | Number | Less memory than DataFrame | Less memory than LazyFrame "
+        "| Speed, DataFrame = 1 | Speed, LazyFrame = 1 |",
         "|---|--:|--:|--:|--:|--:|",
         *(_summary_row(title, list(rows.values())) for title, rows in groups.items()),
         _summary_row("**All single operations, except lazy queries**", single),
     ]
     limit = 1 - EAGER_MEMORY_LIMIT
     reached = sum(o.saved >= limit for o in single)
+    slower = sum(_slower(o, o.baseline_s) for o in single)
+    factor, noise = TIME_LIMIT, TIME_NOISE_SECONDS
+    faster = sum(_greater(o.lazy_s, o.candidate_s, factor, noise) for o in lazy)
     lines += [
         "",
         f"Of the {len(single)} single operations, {reached} take at least {limit:.0%} less memory "
-        f"than with a DataFrame of Polars. {len(lazy)} of them can be written with a LazyFrame: "
-        f"{sum(map(_more_memory, lazy))} of these take more memory in Peregrine than that, and "
-        f"{sum(_slower(o, o.lazy_s) for o in lazy)} take longer.",
+        f"than with a DataFrame of Polars, and {slower or 'none'} take longer. {len(lazy)} of them "
+        f"can be written with a LazyFrame. Compared with that, {faster} are faster in Peregrine, "
+        f"{sum(_slower(o, o.lazy_s) for o in lazy)} take longer, and "
+        f"{sum(map(_more_memory, lazy))} take more memory, by more than what counts as noise.",
     ]
     lines += _list(
-        "These take more memory than with a LazyFrame of Polars, the largest difference first:",
+        f"The {sum(map(_more_memory, lazy))} that take more memory than with a LazyFrame of Polars, "
+        "the largest difference first",
         sorted(filter(_more_memory, lazy), key=lambda o: o.lazy_mb - o.candidate_mb),
     )
     lines += _list(
-        "These take longer than with a LazyFrame of Polars, the largest difference first:",
+        f"The {sum(_slower(o, o.lazy_s) for o in lazy)} that take longer than with a LazyFrame of "
+        "Polars, the largest difference first",
         sorted((o for o in lazy if _slower(o, o.lazy_s)), key=lambda o: o.lazy_s / o.candidate_s),
     )
     lines += _list(
-        "These take longer than with a DataFrame of Polars:",
+        "Those that take longer than with a DataFrame of Polars, the largest difference first",
         sorted(
             (o for o in single if _slower(o, o.baseline_s)),
             key=lambda o: o.baseline_s / o.candidate_s,
@@ -261,6 +274,7 @@ def main(reports: list[str]) -> None:
         for o in json.loads(Path(report).read_text())["outcomes"]:
             outcomes[o["query"]] = Outcome(**o)
     replace(ROOT / "README.md", "headlines", headlines(outcomes))
+    replace(ROOT / "py-polars" / "PYPI.md", "headlines", headlines(outcomes))
     replace(ROOT / "README.md", "tpch", tpch(outcomes))
     replace(ROOT / "docs" / "benchmarks.md", "results", results(outcomes))
     rows = [(HEADLINES[name], outcomes[name]) for name in PICTURE]

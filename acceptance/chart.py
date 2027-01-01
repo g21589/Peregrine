@@ -68,7 +68,7 @@ def draw(rows: list[tuple[str, Outcome]]) -> str:
         f'<desc id="desc">{escape(text)}.</desc>',
         f"<style>\n{STYLE}\n</style>",
         f'<rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{height - 1}" rx="10" class="page"/>',
-        f'<text x="{LABELS}" y="44" class="title">Less memory than either way to use Polars</text>',
+        f'<text x="{LABELS}" y="44" class="title">Common operations with Polars and with Peregrine</text>',
         f'<text x="{LABELS}" y="67" class="mut">A Parquet file with 20 million rows and 8 columns, '
         "on 4 cores. Shorter is better.</text>",
     ]
