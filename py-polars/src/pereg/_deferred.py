@@ -750,14 +750,6 @@ def collect(plan: LazyFrame) -> DataFrame | None:
     if (deferral := plan._ldf.deferral()) is None:
         return None
     height, can_defer, computed_columns = deferral
-    if can_defer and height is None:
-        try:
-            with_computed_predicate = plan._ldf.with_computed_predicate()
-        except PolarsError:
-            pass
-        else:
-            if with_computed_predicate is not None:
-                return collect(wrap_ldf(with_computed_predicate))
     if not can_defer:
         from pereg import _deferred_functions
 

@@ -1779,11 +1779,10 @@ impl LazyFrame {
     }
 
     /// If the last operation is a filter that compares rows with others, as in
-    /// `col("x") == col("x").max().over("y")`, or that takes much longer than to read the rows, finds
-    /// the rows to keep and returns a filter that reads these. Returns `None` for all other plans.
+    /// `col("x") == col("x").max().over("y")`, finds the rows to keep and returns a filter that
+    /// reads these. Returns `None` for all other plans.
     ///
-    /// The engine would hold all columns until it knows which rows to keep, or search the same text
-    /// for each operation on the result.
+    /// The engine would hold all columns until it knows which rows to keep.
     pub fn with_computed_predicate(&self) -> PolarsResult<Option<LazyFrame>> {
         if !matches!(self.logical_plan, DslPlan::Filter { .. }) {
             return Ok(None);
@@ -1794,9 +1793,8 @@ impl LazyFrame {
         let [predicate] = operation.exprs.as_slice() else {
             return Ok(None);
         };
-        let is_slow = is_elementwise_rec(predicate.node(), &operation.arena);
-        if !is_length_preserving_ae(predicate.node(), &operation.arena)
-            || (is_slow && !has_aexpr(predicate.node(), &operation.arena, is_slow_function))
+        if is_elementwise_rec(predicate.node(), &operation.arena)
+            || !is_length_preserving_ae(predicate.node(), &operation.arena)
         {
             return Ok(None);
         }
@@ -1815,24 +1813,8 @@ impl LazyFrame {
         };
         let columns: Vec<_> = input.collect_schema()?.iter_names_cloned().collect();
         if computed_columns.is_none_or(|c| !c.is_empty()) {
-            if is_slow {
-                // It can leave out rows before the predicate runs.
-                return Ok(None);
-            }
             input = input.into_derived(height)?;
         }
-        let predicate = if is_slow {
-            let plan = self.clone().with_optimizations(deferred_opt_flags(false));
-            let can_stream = matches!(engine_for(&plan)?, Some((Engine::Streaming, _)));
-            let Some(height) =
-                height.filter(|n| can_stream && *n > 0 && 64 * n >= min_compressed_bytes())
-            else {
-                return Ok(None);
-            };
-            lit(input.clone().rows_to_keep(predicate, height)?)
-        } else {
-            predicate
-        };
         let name = super::distinct_rows::unique_column_name();
         let input = (input.with_column(predicate.alias(name.clone())))
             .store_computed_columns(vec![name.clone()])?;
@@ -1840,34 +1822,6 @@ impl LazyFrame {
         Ok(Some(rows.select(
             columns.into_iter().map(column).collect::<Vec<_>>(),
         )))
-    }
-
-    /// Returns whether a filter keeps each of the `height` rows of this plan.
-    fn rows_to_keep(self, predicate: Expr, height: usize) -> PolarsResult<Series> {
-        // Unlike for the values of the predicate, the engine can skip parts of a file.
-        let index = super::distinct_rows::unique_column_name();
-        let bits = Arc::new(Mutex::new(vec![0_u8; height.div_ceil(8)]));
-        let set_bits = {
-            let bits = bits.clone();
-            PlanCallback::new(move |rows: DataFrame| {
-                let mut bits = bits.lock().unwrap();
-                for rows in rows.columns()[0].idx()?.downcast_iter() {
-                    for row in rows.values_iter() {
-                        bits[*row as usize / 8] |= 1 << (*row % 8);
-                    }
-                }
-                Ok(false)
-            })
-        };
-        (self.with_row_index(index.clone(), None))
-            .filter(predicate)
-            .select([column(index.clone())])
-            .with_optimizations(deferred_opt_flags(false))
-            .sink_batches(set_bits, false, None)?
-            .collect_with_engine(Engine::Streaming)?;
-        let bits = std::mem::take(&mut *bits.lock().unwrap());
-        let bits = Bitmap::try_new(bits, height)?;
-        Ok(BooleanChunked::from_bitmap(index, bits).into_series())
     }
 
     /// If the last operation is a join, leaves open which order its rows have, see
@@ -4290,24 +4244,6 @@ fn gathered_rows(new: &[ExprIR], exprs: &Arena<AExpr>) -> Option<(usize, usize)>
     };
     let first = rows(new.first()?)?;
     new.iter().all(|e| rows(e) == Some(first)).then_some(first)
-}
-
-/// Whether this searches text in a way that takes longer than to read it.
-fn is_slow_function(ae: &AExpr) -> bool {
-    match ae {
-        #[cfg(feature = "regex")]
-        AExpr::Function {
-            function: IRFunctionExpr::StringExpr(function),
-            ..
-        } => matches!(
-            function,
-            IRStringFunction::Contains { literal: false, .. }
-                | IRStringFunction::CountMatches(false)
-                | IRStringFunction::Extract(_)
-                | IRStringFunction::Replace { literal: false, .. }
-        ),
-        _ => false,
-    }
 }
 
 /// Whether this selects the same rows of some columns with `gather_every`.
