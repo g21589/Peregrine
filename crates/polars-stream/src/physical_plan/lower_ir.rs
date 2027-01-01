@@ -1453,12 +1453,15 @@ fn lower_ir_inner(
                     }
                 }
 
-                let intervals = if left_is_point {
-                    input_right
+                let (points, intervals) = if left_is_point {
+                    (input_left, input_right)
                 } else {
-                    input_left
+                    (input_right, input_left)
                 };
+                // Comparing the rows returns them in another order than sorting them, so it is only
+                // done if the order is open anyway.
                 has_few_intervals = range_point_descending.is_none()
+                    && is_read_in_any_order(points, ir_arena)
                     && max_height(intervals, ir_arena)
                         .is_some_and(|height| height <= range_join::MAX_FEW_INTERVALS);
 
@@ -2491,6 +2494,21 @@ fn max_height(mut node: Node, ir_arena: &Arena<IR>) -> Option<usize> {
             | IR::Slice { input, .. }
             | IR::Sort { input, .. } => *input,
             _ => return None,
+        }
+    }
+}
+
+/// Whether the rows come from files, after some simple operations, in an order that can be another
+/// one each time.
+#[cfg(feature = "iejoin")]
+fn is_read_in_any_order(mut node: Node, ir_arena: &Arena<IR>) -> bool {
+    loop {
+        node = match ir_arena.get(node) {
+            IR::Scan { maintain_order, .. } => return !maintain_order,
+            IR::HStack { input, .. }
+            | IR::SimpleProjection { input, .. }
+            | IR::Filter { input, .. } => *input,
+            _ => return false,
         }
     }
 }

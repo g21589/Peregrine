@@ -3443,6 +3443,16 @@ fn chunks_of_function(
         IRFunctionExpr::Diff(NullBehavior::Ignore) => shifted(),
         #[cfg(feature = "pct_change")]
         IRFunctionExpr::PctChange => shifted(),
+        IRFunctionExpr::GatherEvery { n: 1, offset } if *offset < height => {
+            let all_after = Slice::Positive {
+                offset: *offset,
+                len: usize::MAX,
+            };
+            Some(slice_chunks(&lengths, &all_after))
+        },
+        IRFunctionExpr::GatherEvery { n, offset } if *n > 0 => {
+            Some([height.saturating_sub(*offset).div_ceil(*n)].into())
+        },
         IRFunctionExpr::ExtendConstant => {
             let num_new = usize::try_from(number(2)?).ok()?;
             let new = (num_new > 0).then_some(num_new);

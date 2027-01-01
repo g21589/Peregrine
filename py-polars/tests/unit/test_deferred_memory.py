@@ -299,6 +299,25 @@ def test_join_where(
     assert_same(join, frames, sort=True)
 
 
+@pytest.mark.parametrize("n", [1, 4, 32, 40])
+def test_order_of_join_where(n: int) -> None:
+    # As in Polars. The rows are sorted, and equal ones keep their order.
+    df = pl.DataFrame({"key": [i * 7919 % 100 for i in range(150_000)]})
+    df = df.with_row_index("id")
+    ranges = pl.DataFrame({"low": range(n), "high": range(5, n + 5)})
+    joined = df.lazy().join_where(
+        ranges.lazy(), pl.col("key") >= pl.col("low"), pl.col("key") < pl.col("high")
+    )
+    rows = df.group_by("key").agg("id").sort("key")["id"].to_list()
+    expected = [
+        (key, i)
+        for low in range(n)
+        for key in range(low, min(low + 5, 100))
+        for i in rows[key]
+    ]
+    assert joined.select("key", "id").collect(engine="streaming").rows() == expected
+
+
 @pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
 @pytest.mark.parametrize("on", ["id", "many", "text", "ratio", ["key", "text"]])
 @pytest.mark.parametrize("descending", [False, True])

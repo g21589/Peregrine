@@ -231,6 +231,9 @@ class DeferredSeries:
                 return None
             _, can_defer, _ = deferral
             schema = plan.collect_schema()
+            meta, source_schema = expr.meta, self.source.schema
+            if not meta.is_length_preserving(schema=source_schema):
+                return None
             if can_defer:
                 return series(
                     DeferredSeries(
@@ -241,11 +244,7 @@ class DeferredSeries:
                         n_operations=n_operations,
                     )
                 )
-            meta, source_schema = expr.meta, self.source.schema
-            if not (
-                meta.is_row_separable(schema=source_schema)
-                and meta.is_length_preserving(schema=source_schema)
-            ):
+            if not meta.is_row_separable(schema=source_schema):
                 return None
             return _deferred.run_and_keep(self._plan().select(expr)).to_series()
         except PolarsError:

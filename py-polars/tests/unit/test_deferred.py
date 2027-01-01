@@ -1996,6 +1996,26 @@ def test_gather_every(any_path: Path, df: pl.DataFrame, n: int, offset: int) -> 
     assert_frame_equal(filtered, df.filter(pl.col("b") > 3).gather_every(n, offset))
 
 
+@pytest.mark.parametrize(("n", "offset"), [(1, 0), (1, 5), (1, 1000), (2, 0), (7, 3)])
+def test_gather_every_of_a_column(
+    any_path: Path, df: pl.DataFrame, n: int, offset: int
+) -> None:
+    operations: list[Callable[[pl.DataFrame], pl.Series]] = [
+        lambda df: df["d"].gather_every(n, offset),
+        lambda df: (df["d"] * 3).gather_every(n, offset),
+        lambda df: df.select(pl.col("a", "d").gather_every(n, offset))["d"],
+        lambda df: df.select(pl.col("d").gather_every(n, offset))["d"] * 2,
+        lambda df: df.filter(pl.col("b") > 3)["d"].gather_every(n, offset),
+    ]
+    for operation in operations:
+        actual, expected = operation(read_any(any_path)), operation(df)
+        assert len(actual) == len(expected)
+        assert actual.sum() == expected.sum()
+        assert actual.to_list() == expected.to_list()
+        assert_series_equal(operation(read_any(any_path)), expected)
+        assert_series_equal(actual[:10], expected[:10])
+
+
 def test_gather_every_is_deferred(path: Path, df: pl.DataFrame) -> None:
     deferred = pl.read_parquet(path).gather_every(3, 5)
     assert deferred._deferred is not None
