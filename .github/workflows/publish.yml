@@ -7,6 +7,9 @@ name: Publish
 # the repository, with a new tag, does the same and gets the wheels. Started without `release`, on
 # any branch, it only builds and tests.
 #
+# The wheels are built with `dist-release`, as those of Polars are, and as the one that the numbers in
+# README.md were measured with.
+#
 # PyPI trusts this workflow, by its file name and its environment, so there is no token.
 
 on:
@@ -66,6 +69,8 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/linux.yml
+    with:
+      profile: dist-release
 
   windows:
     needs: version
@@ -73,6 +78,8 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/windows.yml
+    with:
+      profile: dist-release
 
   collect:
     needs: [version, linux, windows]
