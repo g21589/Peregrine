@@ -131,7 +131,7 @@ def as_frame(pl: Any, result: Any, written: bool = False) -> Any:
     return pl.DataFrame({"hash": [hashlib.blake2b(repr(result).encode()).hexdigest()]})
 
 
-def main(module: str, name: str, data: str, save: str, compare: str) -> None:
+def main(module: str, name: str, data: str, save: str, compare: str, lazy: str) -> None:
     pl = importlib.import_module(module)
     from acceptance.operations import OPERATIONS
     from acceptance.queries import QUERIES
@@ -149,7 +149,7 @@ def main(module: str, name: str, data: str, save: str, compare: str) -> None:
     used_before, _ = _memory()
     written_before = _bytes_written()
     start = time.perf_counter()
-    df = q.run(pl, Path(data))
+    df = (q.run_lazy if lazy else q.run)(pl, Path(data))
     _use(pl, df)
     seconds = time.perf_counter() - start
     peak = _memory()[1] - used_before
@@ -176,4 +176,4 @@ def main(module: str, name: str, data: str, save: str, compare: str) -> None:
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:6])
+    main(*sys.argv[1:7])

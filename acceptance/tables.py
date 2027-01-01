@@ -1,8 +1,9 @@
-"""Write the results of `python -m acceptance bench` into the README, as tables.
+"""Write the results of `python -m acceptance bench --lazy` into README.md and docs/benchmarks.md.
 
     python -m acceptance.tables REPORT...
 
-Each report is a file that `--out` made. The tables replace what is between the two markers.
+Each report is a file that `--out` made. What is between two markers is replaced, and the picture in
+docs/benchmarks/ too.
 """
 
 from __future__ import annotations
@@ -14,23 +15,53 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from acceptance.bench import EAGER_MEMORY_LIMIT, ROOT, Outcome
+from acceptance import chart
+from acceptance.bench import EAGER_MEMORY_LIMIT, ROOT, TIME_LIMIT, TIME_NOISE_SECONDS, Outcome
 from acceptance.operations import OPERATIONS, SECTIONS
 from acceptance.queries import QUERIES
 from acceptance.tpch import TPCH_QUERIES
 
-START, END = "<!-- comparison: start -->", "<!-- comparison: end -->"
 PROGRAMS = "Whole programs"
 TPCH = "The 22 queries of TPC-H"
+LAZY_SECTION = "Lazy queries"
 
-SUMMARY = (
-    "| | Memory saved (median) | Save 80% or more | Speed (median) | Slower |\n"
-    "|---|--:|--:|--:|--:|"
-)
-HEADER = (
-    "| {} | Polars MB | Peregrine MB | Saved | Polars s | Peregrine s | Speed |\n"
-    "|---|--:|--:|--:|--:|--:|--:|"
-)
+# What the README shows: common operations of each kind, also some that save little.
+HEADLINES = {
+    "pl.read_parquet": "Read a Parquet file",
+    "pl.read_csv": "Read a CSV file",
+    "DataFrame.filter": "Filter rows",
+    "DataFrame.with_columns": "Add a column",
+    "GroupBy.agg": "Group by, 500 groups",
+    "GroupBy.agg:4": "Group by, 5 million text keys",
+    "few.agg:3": "Median of each group",
+    "DataFrame.join": "Join with 4 million rows",
+    "DataFrame.sort": "Sort",
+    "DataFrame.unique:2": "Remove duplicates",
+    "Expr.over:2": "Window function",
+    "Expr.rolling_mean": "Moving average",
+    "Expr.str.contains": "Search text with a regular expression",
+    "DataFrame.write_parquet": "Write a Parquet file",
+    "DataFrame.to_pandas": "Convert to pandas",
+}
+PICTURE = ("DataFrame.filter", "GroupBy.agg:4", "DataFrame.join", "DataFrame.sort", "Expr.over:2")
+
+# More than this is not noise. The same as for lazy queries in `bench`.
+MEMORY_LIMIT, MEMORY_NOISE_MB = 1.10, 32
+
+
+def _greater(a: float, b: float, factor: float, noise: float) -> bool:
+    return a > b * factor + noise
+
+
+def _more_memory(o: Outcome) -> bool:
+    """Whether Peregrine takes more memory than a LazyFrame of Polars."""
+    return o.lazy_mb is not None and _greater(
+        o.candidate_mb, o.lazy_mb, MEMORY_LIMIT, MEMORY_NOISE_MB
+    )
+
+
+def _slower(o: Outcome, than: float | None) -> bool:
+    return than is not None and _greater(o.candidate_s, than, TIME_LIMIT, TIME_NOISE_SECONDS)
 
 
 def _groups(outcomes: dict[str, Outcome]) -> dict[str, dict[str, Outcome]]:
@@ -51,72 +82,116 @@ def _cell(code: str) -> str:
     return f"`{code}`".replace("|", "\\|")  # It would end the cell, even in code.
 
 
-def _speed(o: Outcome) -> float:
-    return o.baseline_s / o.candidate_s
-
-
 def _bold(text: str, condition: bool) -> str:
     return f"**{text}**" if condition else text
 
 
-def _percent(share: float) -> str:
-    return f"{round(share * 100)}%"  # Not `-0%`.
+def _number(value: float | None, digits: int) -> str:
+    """A number of a table: a dash if there is no such way to write it."""
+    if value is None:
+        return "–"
+    return "failed" if math.isnan(value) else f"{value:,.{digits}f}"
 
 
-def _row(label: str, o: Outcome) -> str:
-    if math.isnan(o.baseline_mb):
-        return f"| {label} | out of memory | {o.candidate_mb:,.0f} | | | {o.candidate_s:.2f} | |"
-    return (
-        f"| {label} | {o.baseline_mb:,.0f} | {o.candidate_mb:,.0f} "
-        f"| {_bold(_percent(o.saved), 'memory' in o.failures)} "
-        f"| {o.baseline_s:.2f} | {o.candidate_s:.2f} "
-        f"| {_bold(f'{_speed(o):.1f}×', 'speed' in o.failures)} |"
-    )
+def _table(title: str, rows: dict[str, Outcome]) -> list[str]:
+    """Bold marks what takes more than a LazyFrame of Polars, or longer than either."""
+    if title == LAZY_SECTION:
+        ways = [("Polars", "baseline"), ("Peregrine", "candidate")]
+    else:
+        ways = [("DataFrame", "baseline"), ("LazyFrame", "lazy"), ("Peregrine", "candidate")]
+        if title in {PROGRAMS, TPCH}:
+            rows = {label: o for label, o in rows.items() if o.eager}
+            ways.append(("Peregrine, lazy", "candidate_lazy"))
+    kind = "Program" if title == PROGRAMS else "Query" if title == TPCH else "Operation"
+    heads = [f"{name} {unit}" for unit in ("MB", "s") for name, _ in ways]
+    lines = [f"| {kind} | {' | '.join(heads)} |", "|---|" + "--:|" * len(heads)]
+    for label, o in rows.items():
+        cells = []
+        for unit, digits in (("mb", 0), ("s", 2)):
+            for _, way in ways:
+                text = _number(getattr(o, f"{way}_{unit}"), digits)
+                worse = _more_memory(o) if unit == "mb" else _slower(o, o.baseline_s)
+                worse |= unit == "s" and _slower(o, o.lazy_s)
+                cells.append(_bold(text, way == "candidate" and worse))
+        lines.append(f"| {label} | {' | '.join(cells)} |")
+    return lines
 
 
-def _summary(title: str, outcomes: list[Outcome]) -> str:
-    rows = [o for o in outcomes if not math.isnan(o.baseline_mb)]
-    eager = [o for o in rows if o.eager]
-    # Lazy Polars does not hold the table in memory either, so there is no goal for it.
-    reached = sum(o.saved >= 1 - EAGER_MEMORY_LIMIT for o in eager)
-    return (
-        f"| {title} "
-        f"| {_percent(statistics.median(o.saved for o in eager or rows))} "
-        f"| {f'{reached} of {len(eager)}' if eager else 'no goal'} "
-        f"| {statistics.median(map(_speed, rows)):.1f}× "
-        f"| {sum('speed' in o.failures for o in rows)} of {len(rows)} |"
-    )
+def _saved(outcomes: Iterable[Outcome], than: str) -> list[float]:
+    """What Peregrine saves of the memory that Polars takes, for each operation that has both."""
+    pairs = [(o.candidate_mb, getattr(o, f"{than}_mb")) for o in outcomes]
+    return [1 - a / b for a, b in pairs if b is not None and not math.isnan(a + b)]
 
 
-def _list(outcomes: Iterable[Outcome]) -> list[str]:
-    return [f"- `{OPERATIONS[o.query].code}`" for o in outcomes]
+def _speed(outcomes: Iterable[Outcome], than: str) -> list[float]:
+    pairs = [(o.candidate_s, getattr(o, f"{than}_s")) for o in outcomes]
+    return [b / a for a, b in pairs if b is not None and not math.isnan(a + b)]
 
 
-def render(outcomes: dict[str, Outcome]) -> str:
+def _median(values: list[float], form: str) -> str:
+    if not values:
+        return "–"
+    value = statistics.median(values)
+    return f"{round(value * 100)}%" if form == "%" else f"{value:.1f}×"  # Not `-0%`.
+
+
+def _summary_row(title: str, outcomes: list[Outcome]) -> str:
+    if title == LAZY_SECTION:  # There, the baseline is a LazyFrame.
+        cells = ["–", _median(_saved(outcomes, "baseline"), "%")]
+        cells += ["–", _median(_speed(outcomes, "baseline"), "×")]
+    else:
+        outcomes = [o for o in outcomes if o.eager]
+        cells = [_median(_saved(outcomes, way), "%") for way in ("baseline", "lazy")]
+        cells += [_median(_speed(outcomes, way), "×") for way in ("baseline", "lazy")]
+    return f"| {title} | {len(outcomes)} | {' | '.join(cells)} |"
+
+
+def _list(title: str, outcomes: list[Outcome]) -> list[str]:
+    if not outcomes:
+        return []
+    return ["", title, "", *(f"- {_cell(OPERATIONS[o.query].code)}" for o in outcomes)]
+
+
+def results(outcomes: dict[str, Outcome]) -> str:
+    """All results, for docs/benchmarks.md."""
     groups = _groups(outcomes)
     single = [o for name, o in outcomes.items() if name in OPERATIONS and o.eager]
-    lines = [SUMMARY]
-    lines += [_summary(title, list(rows.values())) for title, rows in groups.items()]
-    lines += [_summary("**All single operations, except lazy queries**", single)]
-    # Those that take little themselves have nothing to save.
-    greedy = [o for o in single if o.saved < 0.5 and o.baseline_mb >= 500]
-    slow = [o for o in single if "speed" in o.failures and _speed(o) <= 1 / 1.5]
-    if greedy:
-        text = "operations save less than half of the memory that Polars takes, the least first:"
-        rows = _list(sorted(greedy, key=lambda o: o.saved))
-        lines += ["", f"{len(greedy)} {text}", "", *rows]
-    if slow:
-        text = "operations take at least 1.5 times as long as with Polars, the slowest first:"
-        lines += ["", f"{len(slow)} {text}", "", *_list(sorted(slow, key=_speed))]
-    else:
-        text = "No operation takes 1.5 times as long as with Polars, and more than 50 ms longer."
-        lines += ["", text]
-    lines += ["", "All results:"]
+    lazy = [o for o in single if o.lazy_mb is not None]
+    lines = [
+        "| | Number | Memory saved, DataFrame | Memory saved, LazyFrame | Speed, DataFrame "
+        "| Speed, LazyFrame |",
+        "|---|--:|--:|--:|--:|--:|",
+        *(_summary_row(title, list(rows.values())) for title, rows in groups.items()),
+        _summary_row("**All single operations, except lazy queries**", single),
+    ]
+    limit = 1 - EAGER_MEMORY_LIMIT
+    reached = sum(o.saved >= limit for o in single)
+    lines += [
+        "",
+        f"Of the {len(single)} single operations, {reached} take at least {limit:.0%} less memory "
+        f"than with a DataFrame of Polars. {len(lazy)} of them can be written with a LazyFrame: "
+        f"{sum(map(_more_memory, lazy))} of these take more memory in Peregrine than that, and "
+        f"{sum(_slower(o, o.lazy_s) for o in lazy)} take longer.",
+    ]
+    lines += _list(
+        "These take more memory than with a LazyFrame of Polars, the largest difference first:",
+        sorted(filter(_more_memory, lazy), key=lambda o: o.lazy_mb - o.candidate_mb),
+    )
+    lines += _list(
+        "These take longer than with a LazyFrame of Polars, the largest difference first:",
+        sorted((o for o in lazy if _slower(o, o.lazy_s)), key=lambda o: o.lazy_s / o.candidate_s),
+    )
+    lines += _list(
+        "These take longer than with a DataFrame of Polars:",
+        sorted(
+            (o for o in single if _slower(o, o.baseline_s)),
+            key=lambda o: o.baseline_s / o.candidate_s,
+        ),
+    )
     for title, rows in groups.items():
-        kind = "Program" if title in {PROGRAMS, TPCH} else "Operation"
-        lines += ["", "<details>", f"<summary><b>{_html(title)}</b> ({len(rows)})</summary>", ""]
-        lines += [HEADER.format(kind), *(_row(label, o) for label, o in rows.items())]
-        lines += ["", "</details>"]
+        count = sum(o.eager or title == LAZY_SECTION for o in rows.values())
+        lines += ["", "<details>", f"<summary><b>{_html(title)}</b> ({count})</summary>", ""]
+        lines += [*_table(title, rows), "", "</details>"]
     return "\n".join(lines)
 
 
@@ -126,15 +201,70 @@ def _html(title: str) -> str:
     return "".join(f"<code>{part}</code>" if i % 2 else part for i, part in enumerate(parts))
 
 
+def _both(mb: float | None, seconds: float | None, bold: bool = False) -> str:
+    if mb is None:
+        return "–"
+    return _bold(f"{mb:,.0f} MB · {seconds:.2f} s", bold)
+
+
+def headlines(outcomes: dict[str, Outcome]) -> str:
+    """A few results, for the README."""
+    lines = [
+        "| | Polars `DataFrame` | Polars `LazyFrame` | Peregrine |",
+        "|---|--:|--:|--:|",
+    ]
+    for name, text in HEADLINES.items():
+        o = outcomes[name]
+        cells = [
+            _both(o.baseline_mb, o.baseline_s),
+            _both(o.lazy_mb, o.lazy_s),
+            _both(o.candidate_mb, o.candidate_s, bold=True),
+        ]
+        lines.append(f"| {text} | {' | '.join(cells)} |")
+    return "\n".join(lines)
+
+
+def tpch(outcomes: dict[str, Outcome]) -> str:
+    """All queries of TPC-H together, for the README."""
+    rows = [outcomes[name] for name in TPCH_QUERIES]
+    ways = ("baseline", "lazy", "candidate", "candidate_lazy")
+    peaks = {way: [getattr(o, f"{way}_mb") for o in rows] for way in ways}
+    done = {way: [mb for mb in peaks[way] if not math.isnan(mb)] for way in ways}
+    all_done = [o for o in rows if not any(math.isnan(getattr(o, f"{way}_mb")) for way in ways)]
+    table = {
+        "Queries that finish": [f"{len(done[way])} of {len(rows)}" for way in ways],
+        "Largest peak memory": [f"{max(done[way]):,.0f} MB" for way in ways],
+        "Median peak memory": [f"{statistics.median(done[way]):,.0f} MB" for way in ways],
+        f"Time of the {len(all_done)} that finish everywhere": [
+            f"{sum(getattr(o, f'{way}_s') for o in all_done):.1f} s" for way in ways
+        ],
+    }
+    lines = [
+        "| TPC-H | Polars `DataFrame` | Polars `LazyFrame` | Peregrine `DataFrame` "
+        "| Peregrine `LazyFrame` |",
+        "|---|--:|--:|--:|--:|",
+        *(f"| {label} | {' | '.join(cells)} |" for label, cells in table.items()),
+    ]
+    return "\n".join(lines)
+
+
+def replace(file: Path, name: str, text: str) -> None:
+    start, end = f"<!-- {name}: start -->", f"<!-- {name}: end -->"
+    before, rest = file.read_text().split(start)
+    _, after = rest.split(end)
+    file.write_text(f"{before}{start}\n\n{text}\n\n{end}{after}")
+
+
 def main(reports: list[str]) -> None:
     outcomes = {}
     for report in reports:
         for o in json.loads(Path(report).read_text())["outcomes"]:
             outcomes[o["query"]] = Outcome(**o)
-    readme = ROOT / "README.md"
-    before, rest = readme.read_text().split(START)
-    _, after = rest.split(END)
-    readme.write_text(f"{before}{START}\n\n{render(outcomes)}\n\n{END}{after}")
+    replace(ROOT / "README.md", "headlines", headlines(outcomes))
+    replace(ROOT / "README.md", "tpch", tpch(outcomes))
+    replace(ROOT / "docs" / "benchmarks.md", "results", results(outcomes))
+    rows = [(HEADLINES[name], outcomes[name]) for name in PICTURE]
+    (ROOT / "docs" / "benchmarks" / "overview.svg").write_text(chart.draw(rows))
 
 
 if __name__ == "__main__":

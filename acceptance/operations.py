@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from acceptance.queries import Query
+from acceptance.queries import Lazy, Query
 
 TABLES = {
     "df": "fact.parquet",
@@ -1189,12 +1189,66 @@ NOT_MEASURED = {
 }
 
 
-def _tables(pl: Any, code: str) -> dict[str, Any]:
-    """Read the tables that the code uses."""
+# What a LazyFrame has under another name or with other arguments.
+LAZY_CODE = {
+    'pl.read_parquet("fact.parquet", columns=["id", "price"])': (
+        'pl.scan_parquet("fact.parquet").select("id", "price")'
+    ),
+    'pl.read_csv("fact.csv", columns=["id", "price"])': (
+        'pl.scan_csv("fact.csv").select("id", "price")'
+    ),
+    "df.slice(df.height // 4, df.height // 2)": (
+        "df.slice(*(df.select(pl.len() // 4, n=pl.len() // 2).collect().row(0)))"
+    ),
+    'df.group_by("key_low").map_groups(lambda group: group.head(1))': (
+        'df.group_by("key_low").map_groups(lambda group: group.head(1), df.collect_schema())'
+    ),
+}
+
+# Operations that a LazyFrame does not have. A program has to collect the data for them, and then
+# takes as much memory as with a DataFrame. So do all operations of single columns, `df["price"]`.
+# `serialize` writes the plan instead of the data, and `scan_database` needs another package.
+EAGER_ONLY = frozenset(
+    f"{owner}.{name}"
+    for owner, names in {
+        "DataFrame": """corr deserialize drop_in_place equals estimated_size extend filter:5 fold
+            gather get_column get_columns glimpse hash_rows hstack insert_column is_duplicated
+            is_sorted is_unique item iter_columns iter_rows iter_slices map_columns map_rows
+            max_horizontal mean_horizontal min_horizontal n_unique n_unique:2 partition_by pivot
+            product rechunk replace_column row row:2 rows rows_by_key sample sample:2 serialize
+            shrink_to_fit sum_horizontal to_arrow to_dict to_dicts to_dummies to_init_repr to_numpy
+            to_pandas to_series to_struct transpose unstack upsample vstack write_avro
+            write_ipc_stream write_json""",
+        "GroupBy": "__iter__",
+        "pl": """from_arrow from_dataframe from_dict from_dicts from_numpy from_pandas from_records
+            json_normalize read_avro read_database read_ipc_stream read_json""",
+    }.items()
+    for name in names.split()
+)
+
+
+def _table_names(code: str) -> set[str]:
     names = set(re.findall(r"\w+", re.sub(r'"[^"]*"', "", code)))
     if "sql(" in code and "FROM df" in code:
         names.add("df")
-    return {name: pl.read_parquet(file) for name, file in TABLES.items() if name in names}
+    return names & set(TABLES)
+
+
+def _tables(pl: Any, code: str) -> dict[str, Any]:
+    """Read the tables that the code uses."""
+    return {name: pl.read_parquet(TABLES[name]) for name in sorted(_table_names(code))}
+
+
+def _can_be_lazy(name: str, code: str) -> bool:
+    reads = _table_names(code) or "read_" in code  # Others make their data themselves.
+    return bool(reads) and name not in EAGER_ONLY and not re.search(r'\b(df|types)\["', code)
+
+
+def _lazy(code: str) -> str:
+    """The code of an operation for LazyFrames."""
+    code = LAZY_CODE.get(code, code)
+    code = code.replace("join_where(pl.DataFrame(", "join_where(pl.LazyFrame(")
+    return re.sub(r"\bwrite_(?=(csv|ipc|ndjson|parquet)\()", "sink_", code)
 
 
 def _runner(code: str) -> Any:
@@ -1203,7 +1257,7 @@ def _runner(code: str) -> Any:
 
         os.chdir(data)
         scope = {"pl": pl, "np": np, "io": io, "dt": dt, "sqlite3": sqlite3, **_tables(pl, code)}
-        return eval(code, scope)
+        return eval(_lazy(code) if isinstance(pl, Lazy) else code, scope)
 
     return run
 
@@ -1219,6 +1273,7 @@ OPERATIONS: dict[str, Query] = {
         float_sum=True,
         code=section.full(code),
         writes='"out.' in code,
+        can_be_lazy=section.title != "Lazy queries" and _can_be_lazy(name, section.full(code)),
     )
     for section in SECTIONS
     for name, code, ordered in section

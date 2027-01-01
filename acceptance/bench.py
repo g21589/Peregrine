@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
+import math
 import os
 import shutil
 import statistics
 import subprocess
 import tempfile
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from acceptance import POLARS_VERSION
@@ -57,8 +57,15 @@ class Outcome:
     candidate_s: float
     result_mb: float
     output: str
-    """`identical`, `float noise` or `different`."""
+    """`identical`, `float noise`, `different` or `not compared`."""
     failures: list[str]
+    lazy_mb: float | None = None
+    """The same query with a LazyFrame of Polars. Not a number if it failed, and None if it was not
+    run."""
+    lazy_s: float | None = None
+    candidate_lazy_mb: float | None = None
+    """The same query with a LazyFrame of the candidate."""
+    candidate_lazy_s: float | None = None
 
     @property
     def saved(self) -> float:
@@ -99,10 +106,16 @@ def _env() -> dict[str, str]:
 
 
 def run_worker(
-    target: Target, query: Query, data: Path, save: Path | None = None, compare: bool = True
+    target: Target,
+    query: Query,
+    data: Path,
+    save: Path | None = None,
+    compare: bool = True,
+    lazy: bool = False,
 ) -> Sample:
     """Run a query once. Without `compare`, this leaves out the digest, which can take longer."""
-    args = [target.module, query.name, str(data), str(save or ""), "compare" if compare else ""]
+    flags = ["compare" if compare else "", "lazy" if lazy else ""]
+    args = [target.module, query.name, str(data), str(save or ""), *flags]
     proc = subprocess.run(
         [target.python, "-m", "acceptance.worker", *args],
         env=_env(),
@@ -166,6 +179,8 @@ def _compare_output(
     expected: set[str],
     actual: set[str],
 ) -> str:
+    if not expected and not actual:
+        return "not compared"
     if len(expected) == 1 and actual == expected:
         return "identical"
     if query.float_sum and _close_enough(baseline, candidate, query, data):
@@ -173,11 +188,17 @@ def _compare_output(
     return "different"
 
 
-def judge(query: Query, base: list[Sample], cand: list[Sample], output: str) -> Outcome:
-    base_mb = statistics.median(s.peak_mb for s in base)
-    cand_mb = statistics.median(s.peak_mb for s in cand)
+def _median_and_fastest(samples: list[Sample]) -> tuple[float, float]:
+    """The memory and the time of a query, not numbers if it failed."""
+    if not samples:
+        return math.nan, math.nan
     # The fastest run is the one that other work on the machine disturbed the least.
-    base_s, cand_s = min(s.seconds for s in base), min(s.seconds for s in cand)
+    return statistics.median(s.peak_mb for s in samples), min(s.seconds for s in samples)
+
+
+def judge(query: Query, base: list[Sample], cand: list[Sample], output: str) -> Outcome:
+    base_mb, base_s = _median_and_fastest(base)
+    cand_mb, cand_s = _median_and_fastest(cand)
     if query.eager:
         limit_mb = base_mb * EAGER_MEMORY_LIMIT
     else:
@@ -190,7 +211,7 @@ def judge(query: Query, base: list[Sample], cand: list[Sample], output: str) -> 
         failures.append("memory")
     if cand_s > base_s * TIME_LIMIT + TIME_NOISE_SECONDS:
         failures.append("speed")
-    if not query.writes and max(s.written_mb for s in cand) > WRITE_LIMIT_MB:
+    if not query.writes and max((s.written_mb for s in cand), default=0) > WRITE_LIMIT_MB:
         failures.append("disk")
     return Outcome(
         query=query.name,
@@ -199,24 +220,49 @@ def judge(query: Query, base: list[Sample], cand: list[Sample], output: str) -> 
         candidate_mb=cand_mb,
         baseline_s=base_s,
         candidate_s=cand_s,
-        result_mb=base[0].result_mb,
+        result_mb=base[0].result_mb if base else math.nan,
         output=output,
         failures=failures,
     )
 
 
 def bench(
-    baseline: Target, candidate: Target, queries: Iterable[Query], data: Path, repeats: int
+    baseline: Target,
+    candidate: Target,
+    queries: Iterable[Query],
+    data: Path,
+    repeats: int,
+    lazy: bool = False,
+    compare: bool = True,
 ) -> Iterable[Outcome]:
+    """Run each query with both. With `lazy`, run it with LazyFrames too, if it can be."""
     for query in queries:
-        base, cand = [], []
-        try:
-            # Alternate, so that a slow spell on the machine affects both sides.
-            for i in range(repeats):
-                # Hundreds of single operations: compare the results of each once.
-                compare = i == 0 or not query.code
-                base.append(run_worker(baseline, query, data, compare=compare))
-                cand.append(run_worker(candidate, query, data, compare=compare))
+        ways = {"base": (baseline, False), "cand": (candidate, False)}
+        if lazy and query.eager and query.can_be_lazy:
+            ways["lazy"] = (baseline, True)
+            if not query.code:  # Of hundreds of single operations, this would say the same.
+                ways["cand lazy"] = (candidate, True)
+        samples: dict[str, list[Sample]] = {way: [] for way in ways}
+        errors: dict[str, WorkerError] = {}
+        # Alternate, so that a slow spell on the machine affects all of them.
+        for i in range(repeats):
+            # Hundreds of single operations: compare the results of each once.
+            digest = compare and (i == 0 or not query.code)
+            for way, (target, is_lazy) in ways.items():
+                if way in errors:
+                    continue
+                try:
+                    sample = run_worker(
+                        target, query, data, compare=digest and not is_lazy, lazy=is_lazy
+                    )
+                    samples[way].append(sample)
+                except WorkerError as exc:
+                    # Polars runs out of memory in some queries. See what the others need.
+                    errors[way] = exc
+                    samples[way].clear()
+        base, cand = samples["base"], samples["cand"]
+        output = "error"
+        if base and cand:
             output = _compare_output(
                 baseline,
                 candidate,
@@ -225,32 +271,21 @@ def bench(
                 {s.digest for s in base} - {""},
                 {s.digest for s in cand} - {""},
             )
-        except WorkerError as exc:
-            nan = float("nan")
-            alone = Sample(nan, nan, nan, nan, 0, "")
-            if not base:
-                # Polars runs out of memory in some queries. See what the candidate needs.
-                with contextlib.suppress(WorkerError):
-                    alone = run_worker(candidate, query, data, compare=False)
-            yield Outcome(
-                query=query.name,
-                eager=query.eager,
-                baseline_mb=nan,
-                candidate_mb=alone.peak_mb,
-                baseline_s=nan,
-                candidate_s=alone.seconds,
-                result_mb=nan,
-                output="error",
-                failures=[f"error: {exc}"],
-            )
-            continue
-        yield judge(query, base, cand, output)
+        outcome = judge(query, base, cand, output)
+        if not (base and cand):
+            error = errors.get("cand") or errors["base"]
+            outcome = replace(outcome, failures=[f"error: {error}"])
+        for way, name in (("lazy", "lazy"), ("cand lazy", "candidate_lazy")):
+            if way in ways:
+                mb, seconds = _median_and_fastest(samples[way])
+                outcome = replace(outcome, **{f"{name}_mb": mb, f"{name}_s": seconds})
+        yield outcome
 
 
 HEADER = (
-    "| Query | Style | Baseline MB | Candidate MB | Saved | Most possible* "
-    "| Baseline s | Candidate s | Output | Fails |\n"
-    "|---|---|---|---|---|---|---|---|---|---|"
+    "| Query | Style | Baseline MB | Lazy MB | Candidate MB | Saved | Most possible* "
+    "| Baseline s | Lazy s | Candidate s | Output | Fails |\n"
+    "|---|---|---|---|---|---|---|---|---|---|---|---|"
 )
 FOOTNOTE = (
     "\\* The saving if everything except the uncompressed result took no memory. "
@@ -260,9 +295,12 @@ FOOTNOTE = (
 
 def row(o: Outcome) -> str:
     style = "eager" if o.eager else "lazy"
+    lazy_mb = "" if o.lazy_mb is None else f"{o.lazy_mb:.0f}"
+    lazy_s = "" if o.lazy_s is None else f"{o.lazy_s:.2f}"
     return (
-        f"| {o.query} | {style} | {o.baseline_mb:.0f} | {o.candidate_mb:.0f} "
-        f"| {o.saved:.0%} | {o.ceiling:.0%} | {o.baseline_s:.2f} | {o.candidate_s:.2f} "
+        f"| {o.query} | {style} | {o.baseline_mb:.0f} | {lazy_mb} | {o.candidate_mb:.0f} "
+        f"| {o.saved:.0%} | {o.ceiling:.0%} "
+        f"| {o.baseline_s:.2f} | {lazy_s} | {o.candidate_s:.2f} "
         f"| {o.output} | {', '.join(o.failures) or '-'} |"
     )
 
@@ -275,6 +313,8 @@ def run(
     repeats: int,
     out: Path | None,
     resume: bool = False,
+    lazy: bool = False,
+    compare: bool = True,
 ) -> bool:
     """Run the queries. With `resume`, leave out those that the report in `out` has already."""
     outcomes = []
@@ -284,7 +324,7 @@ def run(
         queries = [q for q in queries if q.name not in done]
     _warm_page_cache(data)
     print(HEADER)
-    for outcome in bench(baseline, candidate, queries, data, repeats):
+    for outcome in bench(baseline, candidate, queries, data, repeats, lazy, compare):
         print(row(outcome), flush=True)
         outcomes.append(outcome)
         if out:

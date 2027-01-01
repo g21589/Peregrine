@@ -11,13 +11,17 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from acceptance.lazy_queries import LAZY
 from acceptance.queries import Query
 
 TPCH_QUERIES: dict[str, Query] = {}
 
 
 def query(fn: Callable[[Any, Path], Any]) -> Callable[[Any, Path], Any]:
-    TPCH_QUERIES[fn.__name__] = Query(fn.__name__, fn, eager=True, ordered=True, float_sum=False)
+    name = fn.__name__
+    TPCH_QUERIES[name] = Query(
+        name, fn, eager=True, ordered=True, float_sum=False, lazy=LAZY.get(name)
+    )
     return fn
 
 

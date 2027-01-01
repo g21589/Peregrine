@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pereg"
-description = "A fork of Polars that uses less memory"
+description = "The DataFrames of Polars, in a fraction of the memory"
 readme = "PYPI.md"
 # Polars is by Ritchie Vink and others, see LICENSE. They do not support this package.
 authors = [{ name = "The contributors of Peregrine and Polars" }]
@@ -13,7 +13,7 @@ version = "0.0.7"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 
-keywords = ["dataframe", "arrow", "out-of-core"]
+keywords = ["dataframe", "polars", "arrow", "parquet", "memory"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
@@ -37,6 +37,7 @@ classifiers = [
 dependencies = []
 
 [project.urls]
+Documentation = "https://github.com/g21589/Peregrine#documentation"
 Repository = "https://github.com/g21589/Peregrine"
 Issues = "https://github.com/g21589/Peregrine/issues"
 "Reference of Polars" = "https://docs.pola.rs/api/python/stable/reference/index.html"

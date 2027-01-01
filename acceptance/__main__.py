@@ -36,6 +36,12 @@ def main() -> int:
         "--resume", action="store_true", help="leave out the queries that are in the report"
     )
     b.add_argument(
+        "--lazy", action="store_true", help="run the queries with LazyFrames too, if they can be"
+    )
+    b.add_argument(
+        "--no-compare", action="store_true", help="only measure, and do not compare the results"
+    )
+    b.add_argument(
         "--operations", action="store_true", help="run every operation of the API on its own"
     )
     b.add_argument(
@@ -72,7 +78,17 @@ def main() -> int:
             data = args.tpch.resolve()
         else:
             data = bench.ensure_data(baseline, args.rows, cache, operations=args.operations)
-        ok = bench.run(baseline, candidate, queries, data, args.repeats, args.out, args.resume)
+        ok = bench.run(
+            baseline,
+            candidate,
+            queries,
+            data,
+            args.repeats,
+            args.out,
+            args.resume,
+            args.lazy,
+            not args.no_compare,
+        )
     elif args.command == "group-by":
         ok = group_by.run(baseline, candidate, args.modes or list(MODES))
     else:
