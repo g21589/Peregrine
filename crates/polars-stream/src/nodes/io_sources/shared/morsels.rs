@@ -22,7 +22,7 @@ pub(crate) fn split_to_morsels(
         let rows = (WIDE_MORSEL_BYTES / row_bytes).max(MIN_WIDE_MORSEL_ROWS);
         ideal_morsel_size = ideal_morsel_size.min(rows);
     }
-    let mut n_morsels = if df.height() > 3 * ideal_morsel_size / 2 {
+    let mut n_morsels = if df.height() > ideal_morsel_size.saturating_mul(3) / 2 {
         // num_rows > (1.5 * ideal_morsel_size)
         (df.height() / ideal_morsel_size).max(2)
     } else {
