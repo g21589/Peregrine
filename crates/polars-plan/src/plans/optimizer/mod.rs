@@ -111,6 +111,63 @@ pub struct ExecutionHooks {
     pub hive_join: HiveJoinFn,
 }
 
+/// Lets operations return their rows in any order if nothing after them depends on it. Returns the
+/// top of the plan.
+pub fn drop_unobserved_orders(
+    mut root: Node,
+    ir_arena: &mut Arena<IR>,
+    expr_arena: &mut Arena<AExpr>,
+) -> Node {
+    match ir_arena.get(root) {
+        IR::SinkMultiple { inputs } => {
+            let inputs = inputs.clone();
+            let mut roots = inputs.clone();
+            for root in &mut roots {
+                if !matches!(ir_arena.get(*root), IR::Sink { .. }) {
+                    *root = ir_arena.add(IR::Sink {
+                        input: *root,
+                        payload: SinkTypeIR::Memory,
+                    });
+                }
+            }
+            simplify_ordering::simplify_and_fetch_orderings(&roots, ir_arena, expr_arena);
+            // The pass may have unlinked the input of a temporary sink.
+            let new_inputs = roots
+                .iter()
+                .zip(inputs)
+                .map(|(&tmp_top, input)| match ir_arena.get(tmp_top) {
+                    IR::Sink {
+                        input: new_input, ..
+                    } if tmp_top != input => *new_input,
+                    _ => input,
+                })
+                .collect();
+            let IR::SinkMultiple { inputs } = ir_arena.get_mut(root) else {
+                unreachable!()
+            };
+            *inputs = new_inputs;
+        },
+        ir => {
+            let mut tmp_top = root;
+            if !matches!(ir, IR::Sink { .. }) {
+                tmp_top = ir_arena.add(IR::Sink {
+                    input: root,
+                    payload: SinkTypeIR::Memory,
+                });
+            }
+            simplify_ordering::simplify_and_fetch_orderings(&[tmp_top], ir_arena, expr_arena);
+            // The pass may have unlinked the input of the temporary sink.
+            if tmp_top != root {
+                let IR::Sink { input, .. } = ir_arena.get(tmp_top) else {
+                    unreachable!()
+                };
+                root = *input;
+            }
+        },
+    }
+    root
+}
+
 #[recursive::recursive]
 pub fn optimize(
     mut root: Node,
@@ -368,53 +425,7 @@ pub fn optimize(
         && extract_window::extract_windows(root, ir_arena, expr_arena);
 
     if opt_flags.contains(OptFlags::CHECK_ORDER_OBSERVE) {
-        match ir_arena.get(root) {
-            IR::SinkMultiple { inputs } => {
-                let inputs = inputs.clone();
-                let mut roots = inputs.clone();
-                for root in &mut roots {
-                    if !matches!(ir_arena.get(*root), IR::Sink { .. }) {
-                        *root = ir_arena.add(IR::Sink {
-                            input: *root,
-                            payload: SinkTypeIR::Memory,
-                        });
-                    }
-                }
-                simplify_ordering::simplify_and_fetch_orderings(&roots, ir_arena, expr_arena);
-                // The pass may have unlinked the input of a temporary sink.
-                let new_inputs = roots
-                    .iter()
-                    .zip(inputs)
-                    .map(|(&tmp_top, input)| match ir_arena.get(tmp_top) {
-                        IR::Sink {
-                            input: new_input, ..
-                        } if tmp_top != input => *new_input,
-                        _ => input,
-                    })
-                    .collect();
-                let IR::SinkMultiple { inputs } = ir_arena.get_mut(root) else {
-                    unreachable!()
-                };
-                *inputs = new_inputs;
-            },
-            ir => {
-                let mut tmp_top = root;
-                if !matches!(ir, IR::Sink { .. }) {
-                    tmp_top = ir_arena.add(IR::Sink {
-                        input: root,
-                        payload: SinkTypeIR::Memory,
-                    });
-                }
-                simplify_ordering::simplify_and_fetch_orderings(&[tmp_top], ir_arena, expr_arena);
-                // The pass may have unlinked the input of the temporary sink.
-                if tmp_top != root {
-                    let IR::Sink { input, .. } = ir_arena.get(tmp_top) else {
-                        unreachable!()
-                    };
-                    root = *input;
-                }
-            },
-        }
+        root = drop_unobserved_orders(root, ir_arena, expr_arena);
     }
 
     if has_windows {

@@ -38,6 +38,8 @@ pub(crate) struct StatsCache {
     #[expect(clippy::disallowed_types)]
     nodes: PlHashMap<Node, Option<NodeStats>>,
     key_columns: SharedKeyColumns,
+    /// Whether joins count the values of full ranges, see [`full_range`].
+    counts_full_ranges: bool,
 }
 
 /// Names of the columns of in-memory frames worth counting, see
@@ -67,6 +69,15 @@ impl StatsCache {
         let names = key_column_names(more_key_columns, ir_arena, expr_arena);
         Self {
             key_columns: Rc::new(OnceCell::from(names)),
+            ..Self::default()
+        }
+    }
+
+    /// A cache for joins whose inputs were partly computed before, like those of a
+    /// `DataFrame`, see [`full_range`].
+    pub(crate) fn with_full_ranges() -> Self {
+        Self {
+            counts_full_ranges: true,
             ..Self::default()
         }
     }
@@ -370,7 +381,11 @@ pub(crate) fn node_stats_with_cache(
                 on.iter().map(|(left_key, right_key)| {
                     let left_key = left_key.plain_column(expr_arena);
                     let right_key = right_key.plain_column(expr_arena);
-                    let domain = key_domain(&left, left_key, &right, right_key);
+                    let mut domain = key_domain(&left, left_key, &right, right_key);
+                    if cache.counts_full_ranges {
+                        let ranges = [full_range(&left, left_key), full_range(&right, right_key)];
+                        domain = ranges.into_iter().flatten().fold(domain, f64::max);
+                    }
                     let domain = own_domain(left_key).map_or(domain, |own| domain.max(own));
                     let unique_rows = unique_side_rows(&left, left_key, &right, domain)
                         .or_else(|| unique_side_rows(&right, right_key, &left, domain));
@@ -1189,6 +1204,20 @@ pub fn unique_side_rows(
     (rows <= other.unfiltered && distinct >= rows).then_some(rows)
 }
 
+/// How many times more rows than values in its range does a column need to have nearly all
+/// of them. If each value is as likely, 98% occur.
+const FULL_RANGE_FACTOR: f64 = 4.0;
+
+/// The values in the range of `key`, if `side` has so many rows that nearly all of them occur.
+///
+/// [`key_domain`] takes the smaller side to hold all values of the key. That is wrong if it is
+/// an in-memory frame with the rows of a filter: joined with the one nation left of 25, a
+/// large table of customers would seem to keep all rows instead of one in 25.
+fn full_range(side: &NodeStats, key: Option<&PlSmallStr>) -> Option<f64> {
+    let range = side.column(key?)?.int_domain()?;
+    (range * FULL_RANGE_FACTOR <= side.unfiltered).then_some(range)
+}
+
 /// Domain size of the key joining two leaves.
 ///
 /// With distinct counts on both sides the domain is the larger of the two: every
@@ -1538,6 +1567,20 @@ mod tests {
         // fact table whole.
         assert!((out - 1608.0).abs() < 5.0, "got {out}");
         assert!(out < inventory.filtered);
+    }
+
+    /// One nation that was filtered before does not match all customers.
+    #[test]
+    fn full_range_needs_many_rows() {
+        let nation = leaf_with_ndv(1.0, 1.0, "k", 1);
+        let customer = leaf_with_range(300_000.0, (0, 24));
+        let k = key("k");
+        assert_eq!(key_domain(&customer, Some(&k), &nation, Some(&k)), 1.0);
+        assert_eq!(full_range(&customer, Some(&k)), Some(25.0));
+        assert_eq!(full_range(&nation, Some(&k)), None);
+        assert_eq!(full_range(&customer, None), None);
+        // Most values of this range may be missing.
+        assert_eq!(full_range(&leaf_with_range(99.0, (0, 24)), Some(&k)), None);
     }
 
     /// With distinct counts on both sides the domain is the larger of them, not the

@@ -10,6 +10,8 @@ import pereg as pl
 from pereg.testing import assert_frame_equal
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from tests.conftest import PlMonkeyPatch
 
 # Every side below has more rows than this, so both fill the sample.
@@ -144,6 +146,46 @@ def test_null_keys_are_not_counted_as_keys(
     )
     out = q.collect(engine="streaming")
     assert_matches_in_memory(q, out)
+
+
+def test_inputs_filtered_before_need_no_sample(
+    tmp_path: Path, plmonkeypatch: PlMonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # One nation of 25, selected before, leaves few customers with few orders. The plan
+    # knows that from the ranges of the keys, so no sample of the items is read.
+    tables = {
+        "customers": pl.select(c=pl.int_range(2000) * 37 % 2000).with_columns(
+            n=pl.col("c") % 25
+        ),
+        "orders": pl.select(o=pl.int_range(20_000) * 7919 % 20_000).with_columns(
+            c=pl.col("o") % 2000
+        ),
+        "items": pl.select(i=pl.int_range(30_000) * 7919 % 30_000).with_columns(
+            o=pl.col("i") % 20_000
+        ),
+    }
+    for name, df in tables.items():
+        df.write_parquet(tmp_path / f"{name}.parquet")
+    nation = pl.LazyFrame({"n": [3]})
+    customers, orders, items = (
+        pl.scan_parquet(tmp_path / f"{name}.parquet") for name in tables
+    )
+    q = (
+        customers.join(nation, on="n")
+        .join(orders, on="c")
+        .join(items, on="o")
+        .select(pl.len(), pl.col("i").sum())
+    )
+    flags = pl.QueryOptFlags(join_order=False)
+    plmonkeypatch.setenv("POLARS_VERBOSE", "1")
+    capfd.readouterr()
+    out = q.collect(engine="streaming", optimizations=flags)
+    lines = capfd.readouterr().err.splitlines()
+    assert any("build side chosen: left" in line for line in lines), lines
+    assert not any("sample lengths" in line for line in lines), lines
+    assert out.to_dicts() == [
+        {"len": 1200, "i": tables["items"].filter(pl.col("i") % 25 == 3)["i"].sum()}
+    ]
 
 
 @pytest.mark.parametrize("small_left", [False, True])

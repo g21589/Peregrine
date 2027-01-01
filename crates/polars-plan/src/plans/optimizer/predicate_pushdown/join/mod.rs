@@ -583,6 +583,7 @@ pub(super) fn process_join(
                 duplicate_check: false,
                 should_broadcast: false,
                 maintain_dataframe_height: false,
+                is_verified: false,
             },
         }
     } else {
@@ -744,6 +745,7 @@ fn apply_join_key_reduction_select(
                 duplicate_check: false,
                 should_broadcast: false,
                 maintain_dataframe_height: false,
+                is_verified: false,
             },
         }
     } else {

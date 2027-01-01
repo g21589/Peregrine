@@ -25,7 +25,7 @@ pub(super) fn set_join_build_sides(
     ir_arena: &mut Arena<IR>,
     expr_arena: &Arena<AExpr>,
 ) {
-    let mut stats = StatsCache::default();
+    let mut stats = StatsCache::with_full_ranges();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let ir = ir_arena.get(node);

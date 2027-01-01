@@ -15,6 +15,8 @@ use polars_arrow::bitmap::{Bitmap, MutableBitmap};
 use polars_arrow::legacy::kernels::take_agg::*;
 use polars_arrow::legacy::trusted_len::TrustedLenPush;
 use polars_arrow::types::NativeType;
+#[cfg(feature = "bitwise")]
+use polars_compute::bitwise::BitwiseKernel;
 use polars_compute::rolling::no_nulls::{MomentWindow, QuantileWindow, RollingAggWindowNoNulls};
 use polars_compute::rolling::nulls::{RollingAggWindowNulls, VarianceMoment};
 use polars_compute::rolling::{
@@ -504,10 +506,8 @@ unsafe fn bitwise_agg<T: PolarsNumericType>(
     ca: &ChunkedArray<T>,
     groups: &GroupsType,
     f: fn(&ChunkedArray<T>) -> Option<T::Native>,
-) -> Series
-where
-    ChunkedArray<T>: ChunkTakeUnchecked<[IdxSize]> + ChunkBitwiseReduce<Physical = T::Native>,
-{
+    combine: impl Fn(T::Native, T::Native) -> T::Native + Send + Sync,
+) -> Series {
     // Prevent a rechunk for every individual group.
 
     let s = if groups.len() > 1 {
@@ -517,22 +517,25 @@ where
     };
 
     match groups {
-        GroupsType::Idx(groups) => agg_helper_idx_on_all::<T, _>(groups, |idx| {
-            debug_assert!(_idx_in_bounds(idx, s.len()));
-            if idx.is_empty() {
-                None
-            } else {
-                let take = unsafe { s.take_unchecked(idx) };
-                f(&take)
-            }
-        }),
+        GroupsType::Idx(groups) => {
+            let s = s.rechunk();
+            let arr = s.downcast_as_array();
+            let no_nulls = arr.null_count() == 0;
+            agg_helper_idx_on_all::<T, _>(groups, |idx| {
+                debug_assert!(_idx_in_bounds(idx, arr.len()));
+                if no_nulls {
+                    take_agg_no_null_primitive_iter_unchecked(arr, idx2usize(idx)).reduce(&combine)
+                } else {
+                    take_agg_primitive_iter_unchecked(arr, idx2usize(idx)).reduce(&combine)
+                }
+            })
+        },
         GroupsType::Slice { groups, .. } => _agg_helper_slice::<T, _>(groups, |[first, len]| {
             debug_assert!(len <= s.len() as IdxSize);
-            if len == 0 {
-                None
-            } else {
-                let take = _slice_from_offsets(&s, first, len);
-                f(&take)
+            match len {
+                0 => None,
+                1 => s.get(first as usize),
+                _ => f(&_slice_from_offsets(&s, first, len)),
             }
         }),
     }
@@ -542,27 +545,49 @@ where
 impl<T> ChunkedArray<T>
 where
     T: PolarsNumericType,
-    ChunkedArray<T>: ChunkTakeUnchecked<[IdxSize]> + ChunkBitwiseReduce<Physical = T::Native>,
+    ChunkedArray<T>: ChunkBitwiseReduce<Physical = T::Native>,
+    PrimitiveArray<T::Native>: BitwiseKernel<Scalar = T::Native>,
 {
     /// # Safety
     ///
     /// No bounds checks on `groups`.
     pub(crate) unsafe fn agg_and(&self, groups: &GroupsType) -> Series {
-        unsafe { bitwise_agg(self, groups, ChunkBitwiseReduce::and_reduce) }
+        unsafe {
+            bitwise_agg(
+                self,
+                groups,
+                ChunkBitwiseReduce::and_reduce,
+                <PrimitiveArray<T::Native> as BitwiseKernel>::bit_and,
+            )
+        }
     }
 
     /// # Safety
     ///
     /// No bounds checks on `groups`.
     pub(crate) unsafe fn agg_or(&self, groups: &GroupsType) -> Series {
-        unsafe { bitwise_agg(self, groups, ChunkBitwiseReduce::or_reduce) }
+        unsafe {
+            bitwise_agg(
+                self,
+                groups,
+                ChunkBitwiseReduce::or_reduce,
+                <PrimitiveArray<T::Native> as BitwiseKernel>::bit_or,
+            )
+        }
     }
 
     /// # Safety
     ///
     /// No bounds checks on `groups`.
     pub(crate) unsafe fn agg_xor(&self, groups: &GroupsType) -> Series {
-        unsafe { bitwise_agg(self, groups, ChunkBitwiseReduce::xor_reduce) }
+        unsafe {
+            bitwise_agg(
+                self,
+                groups,
+                ChunkBitwiseReduce::xor_reduce,
+                <PrimitiveArray<T::Native> as BitwiseKernel>::bit_xor,
+            )
+        }
     }
 }
 

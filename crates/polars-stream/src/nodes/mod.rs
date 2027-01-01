@@ -44,6 +44,7 @@ pub mod recursive;
 pub mod reduce;
 pub mod repeat;
 pub mod reverse;
+pub mod reversed_blocks;
 pub mod rle;
 pub mod rle_id;
 pub mod rolling_fixed_window;

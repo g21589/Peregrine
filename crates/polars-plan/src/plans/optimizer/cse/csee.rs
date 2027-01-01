@@ -565,6 +565,7 @@ impl RewritingVisitor for CommonSubExprOptimizer {
                                 // projection.
                                 should_broadcast: false,
                                 maintain_dataframe_height: false,
+                                is_verified: false,
                             },
                         )
                         .build();
@@ -607,6 +608,7 @@ impl RewritingVisitor for CommonSubExprOptimizer {
                                 duplicate_check: options.duplicate_check,
                                 should_broadcast: false,
                                 maintain_dataframe_height: false,
+                                is_verified: false,
                             },
                         )
                         .with_columns(exprs.default_exprs().to_vec(), options)

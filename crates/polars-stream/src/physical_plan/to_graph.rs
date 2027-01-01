@@ -1192,6 +1192,23 @@ fn to_graph_rec<'a>(
             )
         },
 
+        OrderedUnion { inputs }
+            if inputs.len() > 1
+                && (inputs.iter()).all(|i| matches!(ctx.phys_sm[i.node].kind, Reverse { .. })) =>
+        {
+            let blocks = inputs.iter().map(|i| match ctx.phys_sm[i.node].kind {
+                Reverse { input } => input,
+                _ => unreachable!(),
+            });
+            let input_keys = blocks
+                .map(|i| PolarsResult::Ok((to_graph_rec(i.node, ctx)?, i.port)))
+                .try_collect_vec()?;
+            ctx.graph.add_node(
+                nodes::reversed_blocks::ReversedBlocksNode::new(node.output_schema(0).clone()),
+                input_keys,
+            )
+        },
+
         OrderedUnion { inputs } => {
             let input_keys = inputs
                 .iter()
@@ -1663,6 +1680,7 @@ fn to_graph_rec<'a>(
                     options: options.clone(),
                     runtime_filters: Vec::new(),
                     estimated_rows: None,
+                    order_of_longer: None,
                 }),
             });
 

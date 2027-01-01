@@ -791,6 +791,13 @@ def merge_sorted(
         msg = f"merge_sorted is not supported for {qualified_type_name(elems[0])!r}"
         raise TypeError(msg)
 
+    if (
+        isinstance(key, str)
+        and isinstance(elems[0], pl.DataFrame)
+        and (df := _deferred.merge_sorted(elems, key)) is not None
+    ):
+        return df
+
     frames = [df.lazy() for df in elems]
 
     def reduce_fn(x: pl.LazyFrame, y: pl.LazyFrame) -> pl.LazyFrame:

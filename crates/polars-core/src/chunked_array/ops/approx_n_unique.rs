@@ -1,14 +1,11 @@
 use std::hash::Hash;
 
-use polars_compute::hyperloglogplus::{HyperLogLog, count_few};
+use polars_compute::hyperloglogplus::{HyperLogLog, MAX_FEW_VALUES, count_few};
 use polars_utils::IdxSize;
 use polars_utils::total_ord::{ToTotalOrd, TotalEq, TotalHash};
 
 use super::{ChunkApproxNUnique, ChunkedArray, PolarsDataType};
 use crate::prelude::*;
-
-/// Up to this many values are counted without a table of all registers.
-const MAX_FEW_VALUES: usize = 512;
 
 impl<T> ChunkApproxNUnique for ChunkedArray<T>
 where

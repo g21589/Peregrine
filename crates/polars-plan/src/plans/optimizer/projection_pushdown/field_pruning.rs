@@ -1464,6 +1464,7 @@ pub(super) fn pruning_select(
             duplicate_check: false,
             should_broadcast: false,
             maintain_dataframe_height: false,
+            is_verified: false,
         },
     }
 }

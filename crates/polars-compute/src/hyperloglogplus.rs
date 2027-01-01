@@ -127,6 +127,9 @@ fn register_of<T: Hash + ?Sized>(value: &T) -> (usize, u8) {
     (index, p as u8)
 }
 
+/// Up to this many values are counted without a table of all registers, see [`count_few`].
+pub const MAX_FEW_VALUES: usize = 512;
+
 /// As [`HyperLogLog::count`] of one with these values, but faster if there are only a few hundred.
 pub fn count_few<T: Hash>(values: impl Iterator<Item = T>) -> usize {
     // The registers that are not empty, each with the largest value first.

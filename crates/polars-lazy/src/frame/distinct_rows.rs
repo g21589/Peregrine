@@ -41,6 +41,12 @@ const SORTED_SAMPLE_ROWS: usize = 1 << 14;
 /// The number of rows from which the number of duplicates is estimated.
 const SAMPLE_ROWS: usize = 1 << 20;
 
+/// The number of rows from which the number of different rows is estimated.
+const KEYS_SAMPLE_ROWS: usize = 1 << 17;
+
+/// Up to this many keys, grouping the rows takes less time than to compare them one after another.
+const MAX_FEW_KEYS: f64 = (1 << 20) as f64;
+
 /// The hashes are of no use if there are more rows per distinct key than this. For keys that all
 /// appear equally often, a quarter of the rows has no duplicate then.
 const MAX_ROWS_PER_KEY: f64 = 1.4;
@@ -58,7 +64,100 @@ pub struct DistinctRows {
     pub mask: Option<Column>,
 }
 
+/// How many of `n_keys` keys `n_rows` rows have, if each of these has a random one.
+fn distinct_keys(n_rows: f64, n_keys: f64) -> f64 {
+    -n_keys * (-n_rows / n_keys).exp_m1()
+}
+
+/// How many keys there are if `n_rows` rows with random ones have `n_distinct` of them.
+fn num_random_keys(n_rows: f64, n_distinct: f64) -> f64 {
+    let (mut low, mut high) = (n_distinct, n_distinct.max(1.0));
+    while distinct_keys(n_rows, high) < n_distinct && high < 1e15 {
+        high *= 2.0;
+    }
+    for _ in 0..50 {
+        let middle = (low + high) / 2.0;
+        if distinct_keys(n_rows, middle) < n_distinct {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    high
+}
+
 impl LazyFrame {
+    /// Returns a plan for the rows that `unique` keeps if it compares all columns, in the order of
+    /// this plan if `maintain_order` is set. It holds the rows that it returns in memory.
+    ///
+    /// Returns `None` if most rows are kept, or if the streaming engine cannot run it. Then
+    /// [`LazyFrame::distinct_rows`] needs less memory.
+    pub fn with_distinct_keys(
+        mut self,
+        keep: UniqueKeepStrategy,
+        maintain_order: bool,
+        height: Option<usize>,
+    ) -> PolarsResult<Option<LazyFrame>> {
+        let schema = self.collect_schema()?;
+        let names: Vec<PlSmallStr> = schema.iter_names_cloned().collect();
+        if schema.is_empty()
+            || (schema.iter_values()).any(|dtype| dtype.contains_objects() || dtype.is_nested())
+            || !self.set_flags_for_engine()?
+        {
+            return Ok(None);
+        }
+        let sample = (self.clone().slice(0..KEYS_SAMPLE_ROWS))
+            .with_optimizations(self.get_opt_state())
+            .collect_with_engine(Engine::Streaming)?
+            .unwrap_single();
+        if sample.height() < KEYS_SAMPLE_ROWS {
+            return Ok(Some(sample.unique_impl(true, None, keep, None)?.lazy()));
+        }
+
+        let count = |df: DataFrame| {
+            let keys = df.unique_impl(false, None, UniqueKeepStrategy::Any, None)?;
+            PolarsResult::Ok(keys.height() as f64)
+        };
+        let n_rows = KEYS_SAMPLE_ROWS as f64;
+        // Without a height, as for a large number of rows.
+        let height = height.map_or(1e8, |height| height as f64);
+        let n_before = count(sample.head(Some(KEYS_SAMPLE_ROWS / 2)))?;
+        let n_distinct = count(sample)?;
+        // If all keys appear equally often and in random order.
+        let n_random = (n_distinct < n_rows).then(|| num_random_keys(n_rows, n_distinct));
+        let n_random = n_random.filter(|n_keys| {
+            let expected = distinct_keys(n_rows / 2.0, *n_keys);
+            (expected - n_before).abs() <= 0.05 * n_before
+        });
+        // Otherwise as if the other rows have new keys as often as the second half of these.
+        let growth = (n_distinct - n_before) / (n_rows / 2.0);
+        let max_keys = n_random.unwrap_or(n_distinct + growth * (height - n_rows).max(0.0));
+        // A key for -0.0 is that for 0.0.
+        let has_floats = schema.iter_values().any(|dtype| dtype.is_float());
+        let has_few_keys = max_keys <= MAX_FEW_KEYS && !has_floats;
+        if has_few_keys && !matches!(keep, UniqueKeepStrategy::None) {
+            if !maintain_order {
+                return Ok(Some(self.unique(None, UniqueKeepStrategy::Any)));
+            }
+            let index = unique_column_name();
+            let row = match keep {
+                UniqueKeepStrategy::Last => column(index.clone()).last(),
+                _ => column(index.clone()).first(),
+            };
+            let keys: Vec<_> = names.into_iter().map(column).collect();
+            let plan = (self.with_row_index(index.clone(), None))
+                .group_by(keys.clone())
+                .agg([row])
+                .sort([index], Default::default())
+                .select(keys);
+            return Ok(Some(plan));
+        }
+        if n_random.is_none_or(|n_keys| height / n_keys <= MAX_ROWS_PER_KEY) {
+            return Ok(None);
+        }
+        Ok(kept_rows(&names, keep).map(|is_kept| self.filter(is_kept)))
+    }
+
     /// Finds the rows that `unique` with the columns `keys` keeps. This plan has `height` rows. Of
     /// several rows, `UniqueKeepStrategy::Any` keeps the first.
     ///

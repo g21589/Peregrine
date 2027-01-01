@@ -10,6 +10,7 @@ use rayon::prelude::*;
 
 use super::*;
 use crate::dispatch::GroupsUdf;
+use crate::dispatch::group_kernels::GroupKernel;
 use crate::expressions::{AggState, AggregationContext, PhysicalExpr, UpdateGroups};
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub struct ApplyExpr {
     inputs: Vec<Arc<dyn PhysicalExpr>>,
     function: SpecialEq<Arc<dyn ColumnsUdf>>,
     groups_function: Option<SpecialEq<Arc<dyn GroupsUdf>>>,
+    group_kernel: Option<GroupKernel>,
     expr: Expr,
     flags: FunctionFlags,
     function_operates_on_scalar: bool,
@@ -45,6 +47,7 @@ impl ApplyExpr {
         function_operates_on_scalar: bool,
         is_fallible: bool,
         row_wise_inputs: bool,
+        group_kernel: Option<GroupKernel>,
     ) -> Self {
         debug_assert!(
             !options.is_length_preserving()
@@ -56,6 +59,7 @@ impl ApplyExpr {
             inputs,
             function,
             groups_function,
+            group_kernel,
             expr,
             flags: options.flags,
             function_operates_on_scalar,
@@ -109,6 +113,16 @@ impl ApplyExpr {
         Ok(ac)
     }
 
+    /// Returns one value for each group.
+    fn finish_group_kernel(
+        mut ac: AggregationContext<'_>,
+        out: Column,
+    ) -> PolarsResult<AggregationContext<'_>> {
+        ac.update_groups = UpdateGroups::No;
+        ac.with_values_and_args(out, true, None, false, true)?;
+        Ok(ac)
+    }
+
     fn get_input_schema(&self, _df: &DataFrame) -> Cow<'_, Schema> {
         Cow::Borrowed(self.input_schema.as_ref())
     }
@@ -126,6 +140,11 @@ impl ApplyExpr {
         ac.set_groups_for_undefined_agg_states();
 
         let name = ac.get_values().name().clone();
+        if let Some(out) =
+            (self.group_kernel).and_then(|k| k.aggregate(std::slice::from_ref(&ac), name.clone()))
+        {
+            return Self::finish_group_kernel(ac, out);
+        }
         let f = |opt_s: Option<Series>| match opt_s {
             None => Ok(None),
             Some(mut s) => {
@@ -354,6 +373,17 @@ impl ApplyExpr {
         let field = self.to_field(&schema)?;
         // Without groups there is no output to take the dtype of a dynamic literal from.
         let dtype = field.dtype.clone().materialize_unknown(true)?;
+
+        if let Some(kernel) = self.group_kernel {
+            if let Some(out) = kernel.aggregate(&acs, field.name.clone()) {
+                return Self::finish_group_kernel(acs.swap_remove(0), out);
+            }
+            if let Some(out) = kernel.map_rows(&acs, field.name.clone()) {
+                let mut ac = acs.swap_remove(0);
+                ac.with_values_and_args(out, false, Some(&self.expr), false, false)?;
+                return Ok(ac);
+            }
+        }
 
         // Aggregate representation of the aggregation contexts,
         // then unpack the lists and finally create iterators from this list chunked arrays.

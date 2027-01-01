@@ -1,8 +1,10 @@
 use std::borrow::Cow;
+use std::fmt;
 
 use jsonpath_lib::PathCompiled;
 use polars_arrow::array::ValueSize;
 use polars_core::prelude::arity::{broadcast_try_binary_elementwise, unary_elementwise};
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use super::*;
@@ -12,13 +14,192 @@ pub fn extract_json(expr: &PathCompiled, json_str: &str) -> Option<String> {
         // TODO: a lot of heap allocations here. Improve json path by adding a take?
         let result = expr.select(&value).ok()?;
         let first = *result.first()?;
-
-        match first {
-            Value::String(s) => Some(s.clone()),
-            Value::Null => None,
-            v => Some(v.to_string()),
-        }
+        to_text(first.clone())
     })
+}
+
+fn to_text(value: Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s),
+        Value::Null => None,
+        v => Some(v.to_string()),
+    }
+}
+
+/// A path of names only, such as `$.a.b`. This finds the value in objects without keeping the
+/// others.
+struct FieldPath<'a>(Vec<&'a str>);
+
+impl<'a> FieldPath<'a> {
+    fn new(path: &'a str) -> Option<Self> {
+        let is_name = |name: &&str| {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        let names: Vec<_> = path.strip_prefix("$.")?.split('.').collect();
+        names.iter().all(is_name).then_some(Self(names))
+    }
+
+    /// Does the same as [`extract_json`].
+    fn extract(&self, expr: &PathCompiled, json_str: &str) -> Option<String> {
+        let mut deserializer = serde_json::Deserializer::from_str(json_str);
+        let found = FieldSeed(&self.0).deserialize(&mut deserializer).ok()?;
+        deserializer.end().ok()?;
+        match found {
+            Found::Value(value) => to_text(value),
+            Found::Missing => None,
+            Found::NotAnObject => extract_json(expr, json_str),
+        }
+    }
+}
+
+enum Found {
+    Value(Value),
+    Missing,
+    /// The path has a meaning for arrays too.
+    NotAnObject,
+}
+
+struct FieldSeed<'a>(&'a [&'a str]);
+
+impl<'de> DeserializeSeed<'de> for FieldSeed<'_> {
+    type Value = Found;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Found, D::Error> {
+        if self.0.is_empty() {
+            return Value::deserialize(deserializer).map(Found::Value);
+        }
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FieldSeed<'_> {
+    type Value = Found;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Found, A::Error> {
+        let (name, path) = self.0.split_first().unwrap();
+        let mut found = Found::Missing;
+        while let Some(is_found) = map.next_key_seed(Name(name))? {
+            if is_found {
+                // The last one of several fields with the same name counts.
+                found = map.next_value_seed(FieldSeed(path))?;
+            } else {
+                map.next_value::<Skipped>()?;
+            }
+        }
+        Ok(found)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Found, A::Error> {
+        Skipped.visit_seq(seq)?;
+        Ok(Found::NotAnObject)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Found, E> {
+        Ok(Found::NotAnObject)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Found, E> {
+        Ok(Found::NotAnObject)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Found, E> {
+        Ok(Found::NotAnObject)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Found, E> {
+        Ok(Found::NotAnObject)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Found, E> {
+        Ok(Found::NotAnObject)
+    }
+
+    fn visit_unit<E>(self) -> Result<Found, E> {
+        Ok(Found::NotAnObject)
+    }
+}
+
+/// Whether the name of a field is this one.
+struct Name<'a>(&'a str);
+
+impl<'de> DeserializeSeed<'de> for Name<'_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Name<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("the name of a field")
+    }
+
+    fn visit_str<E>(self, name: &str) -> Result<bool, E> {
+        Ok(name == self.0)
+    }
+}
+
+/// A value that is checked like a [`Value`], but not kept. `IgnoredAny` accepts numbers that are too
+/// large and text that is not valid.
+struct Skipped;
+
+impl<'de> Deserialize<'de> for Skipped {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Skipped)
+    }
+}
+
+impl<'de> Visitor<'de> for Skipped {
+    type Value = Skipped;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Skipped, A::Error> {
+        while map.next_entry::<Skipped, Skipped>()?.is_some() {}
+        Ok(Skipped)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Skipped, A::Error> {
+        while seq.next_element::<Skipped>()?.is_some() {}
+        Ok(Skipped)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
+
+    fn visit_unit<E>(self) -> Result<Skipped, E> {
+        Ok(Skipped)
+    }
 }
 
 /// Returns a string of the most specific value given the compiled JSON path expression.
@@ -52,7 +233,11 @@ pub trait Utf8JsonPathImpl: AsString {
                     let pat = PathCompiled::compile(path).map_err(
                         |e| polars_err!(ComputeError: "error compiling JSON path expression {}", e),
                     )?;
-                    unary_elementwise(ca, |opt_s| opt_s.and_then(|s| extract_json(&pat, s)))
+                    let fields = FieldPath::new(path);
+                    unary_elementwise(ca, |opt_s| match &fields {
+                        Some(fields) => fields.extract(&pat, opt_s?),
+                        None => extract_json(&pat, opt_s?),
+                    })
                 } else {
                     StringChunked::full_null(ca.name().clone(), ca.len())
                 };
@@ -178,6 +363,40 @@ mod tests {
             select_json(&compile("$.d[:].e"), json_str),
             some_cow("[0,2,null]")
         );
+    }
+
+    #[test]
+    fn test_json_field_path() {
+        let rows = [
+            r#"{"a":1,"b":{"c":"hello"},"d":[{"e":0},{"e":2},{"e":null}]}"#,
+            r#"{"b":{"c":1.50,"c":[1, 2.0,{"x":null}]},"a":"\u00e9\n"}"#,
+            r#"{"b":{"c":1},"b":{"d":2}}"#,
+            r#"{"b":[{"c":3}],"a":1e5}"#,
+            r#"{"b":null,"a":null}"#,
+            r#"{"b":1,"a":true}"#,
+            r#" {"a" : 12345678901234567890123 } "#,
+            r#"{"a":1,"z":1e999}"#,
+            r#"{"a":1,"z":"\ud800"}"#,
+            r#"{"a":1} x"#,
+            r#"{"a":1,}"#,
+            r#"[{"a":1,"b":{"c":2}},{"a":3}]"#,
+            r#""text""#,
+            "12",
+            "null",
+            "true",
+            "",
+        ];
+        for path in ["$.a", "$.b", "$.b.c", "$.b.c.x", "$.z"] {
+            let fields = FieldPath::new(path).unwrap();
+            let compiled = PathCompiled::compile(path).unwrap();
+            for row in rows {
+                let actual = fields.extract(&compiled, row);
+                assert_eq!(actual, extract_json(&compiled, row), "{path} {row}");
+            }
+        }
+        for path in ["$", "a", "$.a[0]", "$..a", "$.*", "$.a.", "$.a b", "$.1"] {
+            assert!(FieldPath::new(path).is_none());
+        }
     }
 
     #[test]

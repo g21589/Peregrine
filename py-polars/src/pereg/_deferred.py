@@ -38,6 +38,7 @@ from pereg._utils.parse.expr import (
     parse_into_list_of_expressions_require_selectors,
     parse_list_into_selector,
 )
+from pereg._utils.reduce_balanced import reduce_balanced
 from pereg._utils.wrap import wrap_df, wrap_expr, wrap_ldf, wrap_s
 from pereg.datatypes import (
     Array,
@@ -153,6 +154,7 @@ class Deferred:
         *,
         inputs: list[tuple[LazyFrame, int | None]] | None = None,
         rechunk: bool = False,
+        is_small: bool = False,
     ) -> None:
         self._plan = plan
         self._height = height
@@ -163,6 +165,9 @@ class Deferred:
         self._inputs = inputs
         # Whether the columns have a single chunk once they are read.
         self._rechunk = rechunk
+        # Whether this is a file that is small enough to keep in memory. A program that
+        # uses it once needs not read all columns.
+        self._is_small = is_small
         self._schema: Schema | None = None
         self._contents: PyDataFrame | None = None
         self._is_used = False
@@ -273,6 +278,8 @@ class Deferred:
             if self._contents is not None:
                 return wrap_ldf(self._contents.lazy())
             if self._is_used:
+                if self._is_small:
+                    return wrap_ldf(self.contents().lazy())
                 if self._computed_columns is None:
                     if not self.is_cheap():
                         self._derive()
@@ -339,7 +346,8 @@ class Deferred:
                 ):
                     plan = self.plan()
         n_rows = self.height if length is None else length
-        if -self.height <= offset < 0:
+        # Finding out the height can take as long as the operation.
+        if offset < 0 and offset >= -self.height:
             offset += self.height
         part = self._slice_inputs(offset, n_rows) if plan is self._plan else None
         plan = plan.slice(offset, length) if part is None else part
@@ -348,11 +356,17 @@ class Deferred:
         if (
             part is None
             and self._contents is None
-            and 0 <= offset < self.height <= 2 * n_rows
+            and 0 <= offset < self.height
+            and (self.height <= 2 * n_rows or self._reads_file())
         ):
-            # Storing these rows would take about as much memory as this DataFrame.
+            # Storing these rows would take about as much memory as this DataFrame, or
+            # take longer than to read them from the file.
             return frame(Deferred(plan, min(n_rows, self.height - offset), None))
         return run_and_keep(plan)
+
+    def _reads_file(self) -> bool:
+        """Return whether these are the rows of a file, and no others are in memory."""
+        return self._computed_columns is not None and not self._plan._ldf.holds_rows()
 
     def _slice_inputs(self, offset: int, length: int) -> LazyFrame | None:
         """Return a plan that reads only the concatenated inputs with these rows."""
@@ -451,7 +465,10 @@ class Deferred:
                 self._contents is None
                 and self._computed_columns is not None
                 and not any(name in self._computed_columns for name in names)
+                and not (self._is_small and self._is_used)
             ):
+                if self._is_small:
+                    self._is_used = True
                 return self._plan
             return self.plan()
 
@@ -744,9 +761,13 @@ def collect(plan: LazyFrame) -> DataFrame | None:
                 or plan._ldf.with_computed_scalars()
                 or plan._ldf.with_distinct_rows()
                 or plan._ldf.with_computed_predicate()
+                or plan._ldf.with_distinct_top_k()
+                or plan._ldf.with_simpler_rows()
+                or plan._ldf.with_verified_operation()
             )
             if simpler is not None:
-                return collect(wrap_ldf(simpler))
+                simpler = wrap_ldf(simpler)
+                return run(simpler) if (df := collect(simpler)) is None else df
         except PolarsError:
             # Running the plan as it is raises the usual error.
             pass
@@ -923,6 +944,81 @@ def reverse(df: DataFrame) -> DataFrame | None:
         parts.append((plan.slice(end, length).reverse(), length))
     plan = _concat_plans([part for part, _ in parts])
     return frame(Deferred(plan, df.height, None, inputs=[*parts]))
+
+
+def merge_sorted(dfs: Sequence[DataFrame], key: str) -> DataFrame | None:
+    """
+    Merge DataFrames that are sorted by a column.
+
+    Rows with the same key are in the order of the DataFrames.
+
+    Returns `None` if the caller has to do this.
+    """
+    if (
+        any(df.schema != dfs[0].schema for df in dfs)
+        or (dtype := dfs[0].schema.get(key)) is None
+        or not (dtype.is_numeric() or dtype.is_temporal())
+    ):
+        return None
+    is_float = dtype.is_float()
+    is_deferred = [
+        df._deferred is not None and df._deferred._contents is None for df in dfs
+    ]
+    if not any(is_deferred) and not (
+        is_float and sum(df._df.estimated_size() for df in dfs) >= min_size()
+    ):
+        # The caller does not read these in parts.
+        return None
+    plans = []
+    heights = []
+    for i, df in enumerate(dfs):
+        deferred = df._deferred
+        if is_deferred[i] and deferred._plan._ldf.height_if_cheap() is None:  # type: ignore[union-attr]
+            # This would have to run twice.
+            if not is_float:
+                return None
+            is_deferred[i] = False
+        if is_deferred[i]:
+            plans.append(deferred._plan)  # type: ignore[union-attr]
+            heights.append(deferred._height)  # type: ignore[union-attr]
+        else:
+            plans.append(wrap_ldf(df._df.lazy()))
+            heights.append(df.height)
+    for plan in plans:
+        keys = _column(key)
+        has_nan = keys.is_nan().any() if is_float else F.lit(False)
+        in_order = keys.is_sorted() & (keys.null_count() == 0)
+        has_nan, in_order = run(plan.select(a=has_nan, b=in_order)).row(0)
+        if has_nan:
+            return _merge_sorted_in_memory(dfs, key)
+        if not in_order:
+            return None
+    if not any(is_deferred):
+        return None
+    plans = [
+        df._deferred.plan() if is_deferred[i] else plan  # type: ignore[union-attr]
+        for i, (plan, df) in enumerate(zip(plans, dfs, strict=True))
+    ]
+    plan = reduce_balanced(
+        lambda x, y: x.merge_sorted(y, key, maintain_order=True), plans
+    )
+    height = None if None in heights else sum(heights)
+    return frame(Deferred(plan, height, None))
+
+
+def _merge_sorted_in_memory(dfs: Sequence[DataFrame], key: str) -> DataFrame:
+    """
+    Merge DataFrames with the in-memory engine.
+
+    NaN is neither smaller nor larger than other keys there. For the streaming engine it
+    is the largest one, and the order of the rows depends on how it reads them.
+    """
+    from pereg.lazyframe.opt_flags import QueryOptFlags
+
+    plan = reduce_balanced(
+        lambda x, y: x.merge_sorted(y, key), [wrap_ldf(df._df.lazy()) for df in dfs]
+    )
+    return plan.collect(engine="in-memory", optimizations=QueryOptFlags._eager())
 
 
 def equals(df: DataFrame, other: DataFrame, *, null_equal: bool) -> bool | None:
@@ -1274,16 +1370,49 @@ def _distinct_rows(
     return count, None if mask is None else wrap_s(mask)
 
 
+def _distinct_keys(
+    df: DataFrame, keep: UniqueKeepStrategy, *, maintain_order: bool
+) -> DataFrame | None:
+    """
+    Return the rows that are left without duplicates if these are not too many.
+
+    Returns `None` if the caller has to find them.
+    """
+    if (deferred := df._deferred) is None or deferred._contents is not None:
+        return None
+    try:
+        if deferred._plan._ldf.height_if_cheap() is None:
+            # This can read all rows twice.
+            deferred._is_used = True
+            plan = deferred.plan()
+        else:
+            plan = deferred._plan
+            deferred._is_used = True
+        result = plan._ldf.with_distinct_keys(keep, maintain_order, deferred._height)
+    except PolarsError:
+        # The caller raises the usual error.
+        return None
+    return None if result is None else run_and_keep(wrap_ldf(result))
+
+
 def unique(
     df: DataFrame,
     subset: IntoExpr | Collection[IntoExpr] | None,
     keep: UniqueKeepStrategy,
+    *,
+    maintain_order: bool,
 ) -> DataFrame | None:
     """
     Drop duplicate rows of a deferred DataFrame, storing only which rows are kept.
 
-    The rows stay in order. Returns `None` if the caller has to do this.
+    Returns `None` if the caller has to do this.
     """
+    if (
+        subset is None
+        and (result := _distinct_keys(df, keep, maintain_order=maintain_order))
+        is not None
+    ):
+        return result
     if (rows := _distinct_rows(df, subset, keep)) is None:
         return None
     count, mask = rows
@@ -1490,25 +1619,36 @@ def join_order(
     The engine that runs deferred operations, and those on large DataFrames, returns the
     rows in any order. The engine for other DataFrames has a fixed order. This is not
     documented, but programs can rely on it.
+
+    The order of an inner join depends on which DataFrame has more rows, see
+    :func:`in_order_of_longer`.
     """
     if how == "cross":
         # The result can be large even if the DataFrames are not.
         return "left_right"
     if all(df._deferred is None and not _is_large(df) for df in (left, right)):
         return None
-    if how == "left":
-        return "left_right"
     if how == "right":
         return "right_left"
     if how in ("semi", "anti"):
         return "left"
-    if how == "inner":
-        if right._deferred is not None and right._deferred._height is None:
-            is_shorter = _has_rows(right, left.height + 1)
-        else:
-            is_shorter = not _has_rows(left, right.height)
-        return "right_left" if is_shorter else "left_right"
+    if how in ("left", "inner"):
+        return "left_right"
     return None
+
+
+def in_order_of_longer(joined: LazyFrame, left: DataFrame, right: DataFrame) -> None:
+    """
+    Let an inner join return its rows in the order of the DataFrame that has more.
+
+    If it is not known which one that is, it is found out once the order of the rows
+    turns out to matter.
+    """
+    heights = [
+        df.height if df._deferred is None else df._deferred._height
+        for df in (left, right)
+    ]
+    joined._ldf = joined._ldf.in_order_of_longer_input(*heights)
 
 
 def has_sortable_keys(dfs: Sequence[DataFrame], keys: Sequence[str]) -> bool:
@@ -1606,9 +1746,10 @@ def read_files(
         # Reading the files raises the right error.
         return None
     if size < min_bytes and (size < MIN_SMALL_SIZE or _small_files_size < min_bytes):
-        if size >= MIN_SMALL_SIZE:
-            _small_files_size += size
-        return _read_now(select(scan), policy)
+        if size < MIN_SMALL_SIZE or policy != "auto":
+            return _read_now(select(scan), policy)
+        _small_files_size += size
+        deferred._is_small = True
     return frame(deferred)
 
 

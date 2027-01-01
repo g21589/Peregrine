@@ -11,6 +11,7 @@ use super::*;
 use crate::chunked_array::array::count::array_count_matches;
 use crate::chunked_array::array::count::count_boolean_bits;
 use crate::chunked_array::array::sum_mean::sum_with_nulls;
+use crate::chunked_array::shift_rows::{can_shift_rows, shift_rows};
 use crate::prelude::array::get::array_get;
 use crate::prelude::array::join::array_join;
 use crate::prelude::array::sum_mean::sum_array_numerical;
@@ -132,6 +133,12 @@ pub trait ArrayNameSpace: AsArray {
             },
             (_, 1) => {
                 if let Some(n) = n.get(0) {
+                    if !ca.is_empty() && ca.width() > 0 && can_shift_rows(ca.inner_dtype()) {
+                        let width = ca.width();
+                        let rows = (0..ca.len()).map(|i| i * width..(i + 1) * width);
+                        let out = ca.apply_to_inner(&|s| Ok(shift_rows(&s, rows.clone(), n)))?;
+                        return Ok(out.into_series());
+                    }
                     // SAFETY: Shift does not change the dtype and number of elements of sub-array.
                     unsafe { ca.apply_amortized_same_type(|s| s.as_ref().shift(n)) }
                 } else {

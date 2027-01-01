@@ -5,6 +5,7 @@ use polars_plan::prelude::expr_ir::ExprIR;
 use polars_plan::prelude::*;
 use recursive::recursive;
 
+use crate::dispatch::group_kernels::GroupKernel;
 use crate::dispatch::{explode_groups_udf, function_expr_to_groups_udf, function_expr_to_udf};
 use crate::expressions as phys_expr;
 use crate::expressions::*;
@@ -600,6 +601,7 @@ fn create_physical_expr_inner(
                 is_scalar,
                 true,
                 false,
+                None,
             )))
         },
         Eval {
@@ -729,6 +731,7 @@ fn create_physical_expr_inner(
                 is_scalar,
                 is_fallible,
                 inputs_are_row_wise(&function),
+                GroupKernel::new(&function),
             )))
         },
 
@@ -769,6 +772,7 @@ fn create_physical_expr_inner(
                 false,
                 false,
                 false,
+                None,
             )))
         },
     }

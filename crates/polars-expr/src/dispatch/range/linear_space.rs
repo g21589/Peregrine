@@ -1,7 +1,7 @@
 use polars_arrow::temporal_conversions::MICROSECONDS_IN_DAY;
 use polars_core::prelude::*;
 use polars_defs::expr::ClosedInterval;
-use polars_ops::series::{new_linear_space_f32, new_linear_space_f64};
+use polars_ops::series::{extend_with_linear_space, new_linear_space_f32, new_linear_space_f64};
 
 use super::utils::{build_nulls, ensure_items_contain_exactly_one_value};
 
@@ -98,14 +98,15 @@ pub(super) fn linear_spaces(
                 DataType::Float32,
             );
 
+            let mut values = Vec::new();
             let linspace_impl =
                 |start,
                  end,
                  num_samples,
                  builder: &mut ListPrimitiveChunkedBuilder<Float32Type>| {
-                    let ls =
-                        new_linear_space_f32(start, end, num_samples, closed, PlSmallStr::EMPTY)?;
-                    builder.append_slice(ls.cont_slice().unwrap());
+                    values.clear();
+                    extend_with_linear_space(&mut values, start, end, num_samples, closed);
+                    builder.append_slice(&values);
                     Ok(())
                 };
 
@@ -143,14 +144,15 @@ pub(super) fn linear_spaces(
                 DataType::Float64,
             );
 
+            let mut values = Vec::new();
             let linspace_impl =
                 |start,
                  end,
                  num_samples,
                  builder: &mut ListPrimitiveChunkedBuilder<Float64Type>| {
-                    let ls =
-                        new_linear_space_f64(start, end, num_samples, closed, PlSmallStr::EMPTY)?;
-                    builder.append_slice(ls.cont_slice().unwrap());
+                    values.clear();
+                    extend_with_linear_space(&mut values, start, end, num_samples, closed);
+                    builder.append_slice(&values);
                     Ok(())
                 };
             let out =
@@ -181,14 +183,15 @@ pub(super) fn linear_spaces(
                 DataType::Float64,
             );
 
+            let mut values = Vec::new();
             let linspace_impl =
                 |start,
                  end,
                  num_samples,
                  builder: &mut ListPrimitiveChunkedBuilder<Float64Type>| {
-                    let ls =
-                        new_linear_space_f64(start, end, num_samples, closed, PlSmallStr::EMPTY)?;
-                    builder.append_slice(ls.cont_slice().unwrap());
+                    values.clear();
+                    extend_with_linear_space(&mut values, start, end, num_samples, closed);
+                    builder.append_slice(&values);
                     Ok(())
                 };
             let out =
@@ -213,7 +216,7 @@ pub(super) fn linear_spaces_impl_broadcast<T, F>(
 ) -> PolarsResult<Column>
 where
     T: PolarsFloatType,
-    F: Fn(T::Native, T::Native, u64, &mut ListPrimitiveChunkedBuilder<T>) -> PolarsResult<()>,
+    F: FnMut(T::Native, T::Native, u64, &mut ListPrimitiveChunkedBuilder<T>) -> PolarsResult<()>,
     ListPrimitiveChunkedBuilder<T>: ListBuilderTrait,
 {
     match (start.len(), end.len(), num_samples.len()) {
@@ -334,7 +337,7 @@ fn build_linear_spaces<I, J, K, T, F>(
     start: I,
     end: J,
     num_samples: K,
-    linear_space_impl: F,
+    mut linear_space_impl: F,
     builder: &mut ListPrimitiveChunkedBuilder<T>,
 ) -> PolarsResult<()>
 where
@@ -342,7 +345,7 @@ where
     J: Iterator<Item = Option<T::Native>>,
     K: Iterator<Item = Option<u64>>,
     T: PolarsFloatType,
-    F: Fn(T::Native, T::Native, u64, &mut ListPrimitiveChunkedBuilder<T>) -> PolarsResult<()>,
+    F: FnMut(T::Native, T::Native, u64, &mut ListPrimitiveChunkedBuilder<T>) -> PolarsResult<()>,
     ListPrimitiveChunkedBuilder<T>: ListBuilderTrait,
 {
     for ((start, end), num_samples) in start.zip(end).zip(num_samples) {

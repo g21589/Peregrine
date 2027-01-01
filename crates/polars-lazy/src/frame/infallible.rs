@@ -92,7 +92,10 @@ pub(super) fn fails_only_by_parameters(
                 // Values become lists of one value.
                 let inner = |dtype: &DataType| dtype.inner_dtype().unwrap_or(dtype).clone();
                 let first = inner(&inputs[0]);
-                return is_plain(&first) && inputs.iter().all(|dtype| inner(dtype) == first);
+                // Numbers become numbers of the same type.
+                let is_number = |dtype| inner(dtype).is_primitive_numeric();
+                return is_plain(&first) && inputs.iter().all(|dtype| inner(dtype) == first)
+                    || inputs.iter().all(is_number);
             }
             if !inputs[0].is_list() || !is_plain_list(&inputs[0]) {
                 return false;
@@ -126,6 +129,15 @@ pub(super) fn fails_only_by_parameters(
         #[cfg(feature = "dtype-array")]
         IRFunctionExpr::ArrayExpr(f) => {
             use IRArrayFunction as F;
+            if matches!(f, F::Concat) {
+                // Values become arrays of one value.
+                let inner = |dtype: &DataType| match dtype {
+                    DataType::Array(inner, _) => inner.as_ref().clone(),
+                    dtype => dtype.clone(),
+                };
+                let first = inner(&inputs[0]);
+                return is_plain(&first) && inputs.iter().all(|dtype| inner(dtype) == first);
+            }
             if !inputs[0].is_array() || !is_plain_list(&inputs[0]) {
                 return false;
             }
@@ -233,6 +245,75 @@ pub(super) fn fails_only_by_parameters(
                 },
                 _ => false,
             }
+        },
+        #[cfg(feature = "repeat_by")]
+        IRFunctionExpr::RepeatBy => {
+            // All lists together can have too many values.
+            let n = literals[1].and_then(|n| n.extract_i64().ok());
+            is_plain(&inputs[0]) && n.is_some_and(|n| (0..=16).contains(&n))
+        },
+        IRFunctionExpr::AsList => {
+            is_plain(&inputs[0])
+                && (inputs.iter().all(is_like_first)
+                    || inputs.iter().all(DataType::is_primitive_numeric))
+        },
+        #[cfg(feature = "cutqcut")]
+        IRFunctionExpr::Bin(options) => {
+            // The other bins depend on all values.
+            let has_breaks = matches!(
+                options.method,
+                IRBinMethod::Intervals {
+                    spec: IntervalSpec::Breaks(_),
+                    ..
+                }
+            );
+            has_breaks && inputs[0].is_primitive_numeric()
+        },
+        #[cfg(feature = "range")]
+        IRFunctionExpr::Range(f) => {
+            use IRRangeFunction as F;
+            // Lists of constants alone are repeated for each chunk.
+            let has_rows = literals.iter().any(Option::is_none);
+            let has_numbers = || inputs.iter().all(|dtype| dtype.is_primitive_numeric());
+            // Some calendar dates do not exist, and local times can be ambiguous.
+            #[cfg(any(
+                feature = "dtype-date",
+                feature = "dtype-datetime",
+                feature = "dtype-time"
+            ))]
+            let is_constant = |interval: &Duration| interval.months() == 0;
+            has_rows
+                && match f {
+                    F::IntRanges { dtype } => {
+                        dtype.is_integer()
+                            && inputs.iter().all(DataType::is_integer)
+                            && is_parameter(&literals[2])
+                    },
+                    F::LinearSpaces { array_width, .. } => {
+                        array_width.is_none() && has_numbers() && is_parameter(&literals[2])
+                    },
+                    #[cfg(feature = "dtype-date")]
+                    F::DateRanges {
+                        interval: Some(interval),
+                        arg_type: DateRangeArgs::StartEndInterval,
+                        ..
+                    } => is_constant(interval) && inputs.iter().all(DataType::is_date),
+                    #[cfg(feature = "dtype-datetime")]
+                    F::DatetimeRanges {
+                        interval: Some(interval),
+                        arg_type: DateRangeArgs::StartEndInterval,
+                        ..
+                    } => {
+                        is_constant(interval)
+                            && inputs.iter().all(is_like_first)
+                            && matches!(inputs[0], DataType::Datetime(_, None))
+                    },
+                    #[cfg(feature = "dtype-time")]
+                    F::TimeRanges { interval, .. } => {
+                        is_constant(interval) && inputs.iter().all(|dtype| *dtype == DataType::Time)
+                    },
+                    _ => false,
+                }
         },
         #[cfg(feature = "reinterpret")]
         IRFunctionExpr::Reinterpret(_) => inputs[0].is_primitive_numeric(),

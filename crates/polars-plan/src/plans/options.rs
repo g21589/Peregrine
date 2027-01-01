@@ -17,7 +17,7 @@ use polars_utils::slice_enum::Slice;
 use serde::{Deserialize, Serialize};
 use strum_macros::IntoStaticStr;
 
-use crate::dsl::{GroupbyOptions, JoinOptions};
+use crate::dsl::{GroupbyOptions, JoinOptions, OrderOfLonger};
 #[cfg(feature = "cse")]
 use crate::plans::ExpressionHasher;
 use crate::plans::ir::inputs::{ExprSchema, Exprs, ExprsMut};
@@ -315,6 +315,9 @@ pub struct ProjectionOptions {
     pub should_broadcast: bool,
     // Maintain the input height on empty select(). Used by drop().
     pub maintain_dataframe_height: bool,
+    /// Whether the expressions are known to not fail on this input, as they have run on it.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub is_verified: bool,
 }
 
 impl Default for ProjectionOptions {
@@ -324,6 +327,7 @@ impl Default for ProjectionOptions {
             duplicate_check: true,
             should_broadcast: true,
             maintain_dataframe_height: false,
+            is_verified: false,
         }
     }
 }
@@ -337,6 +341,7 @@ impl ProjectionOptions {
             should_broadcast: self.should_broadcast | other.should_broadcast,
             maintain_dataframe_height: self.maintain_dataframe_height
                 & other.maintain_dataframe_height,
+            is_verified: self.is_verified & other.is_verified,
         }
     }
 }
@@ -420,6 +425,9 @@ pub struct JoinOptionsIR {
     /// `args.build_side`.
     #[cfg_attr(feature = "ir_serde", serde(default))]
     pub estimated_rows: Option<[u64; 2]>,
+    /// Only until the optimizer has found out whether the order of the rows is observed.
+    #[cfg_attr(feature = "ir_serde", serde(skip))]
+    pub order_of_longer: Option<OrderOfLonger>,
 }
 
 /// Largest ratio of distinct build keys to distinct probe keys for which a
@@ -507,6 +515,7 @@ impl JoinOptionsIR {
             options,
             runtime_filters,
             estimated_rows,
+            order_of_longer,
         } = self;
 
         *allow_parallel == other.allow_parallel
@@ -515,6 +524,7 @@ impl JoinOptionsIR {
             && options.shallow_eq(&other.options, expr_cmp)
             && *runtime_filters == other.runtime_filters
             && *estimated_rows == other.estimated_rows
+            && *order_of_longer == other.order_of_longer
     }
 
     #[cfg(feature = "cse")]
@@ -530,6 +540,7 @@ impl JoinOptionsIR {
             options,
             runtime_filters,
             estimated_rows,
+            order_of_longer,
         } = self;
 
         allow_parallel.hash(state);
@@ -538,6 +549,7 @@ impl JoinOptionsIR {
         options.shallow_hash(state, expr_hash);
         runtime_filters.hash(state);
         estimated_rows.hash(state);
+        order_of_longer.hash(state);
     }
 }
 
@@ -924,6 +936,7 @@ impl From<JoinOptions> for JoinOptionsIR {
             options: Default::default(),
             runtime_filters: Vec::new(),
             estimated_rows: None,
+            order_of_longer: opts.order_of_longer,
         }
     }
 }
@@ -934,6 +947,7 @@ impl From<JoinOptionsIR> for JoinOptions {
             allow_parallel: opts.allow_parallel,
             force_parallel: opts.force_parallel,
             args: opts.args,
+            order_of_longer: opts.order_of_longer,
         }
     }
 }

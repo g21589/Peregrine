@@ -944,6 +944,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                     duplicate_check: false,
                     should_broadcast: true,
                     maintain_dataframe_height: false,
+                    is_verified: false,
                 },
             };
             return run_conversion(lp, ctxt, "match_to_schema");
@@ -1196,6 +1197,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                             duplicate_check: false,
                             should_broadcast: true,
                             maintain_dataframe_height: false,
+                            is_verified: false,
                         },
                     };
                     let input_with_exprs = run_conversion(lp, ctxt, "unique")?;
@@ -1440,6 +1442,7 @@ pub fn to_alp_impl(lp: DslPlan, ctxt: &mut DslConversionContext) -> PolarsResult
                             duplicate_check: false,
                             should_broadcast: false,
                             maintain_dataframe_height: false,
+                            is_verified: false,
                         },
                     }
                 },

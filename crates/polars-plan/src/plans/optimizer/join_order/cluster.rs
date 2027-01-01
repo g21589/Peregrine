@@ -806,6 +806,7 @@ fn rename_leaf(
             duplicate_check: false,
             should_broadcast: false,
             maintain_dataframe_height: false,
+            is_verified: false,
         },
     });
     Some((node, schema))
