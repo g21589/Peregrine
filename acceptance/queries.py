@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from acceptance.lazy_queries import LAZY
+
 
 @dataclass(frozen=True)
 class Query:
@@ -29,14 +31,45 @@ class Query:
     """What a single operation runs, see `operations.py`."""
     writes: bool = False
     """Whether the query writes files itself, called `out.*`."""
+    can_be_lazy: bool = True
+    """Whether the query also runs if it scans the files instead of reading them."""
+    lazy: Callable[[Any, Path], Any] | None = None
+    """How to write the query with a LazyFrame, if it is not enough to scan the files."""
+
+    def run_lazy(self, pl: Any, data: Path) -> Any:
+        """Run the query with LazyFrames, and collect the result once at the end."""
+        result = (self.lazy or self.run)(Lazy(pl), data)
+        if isinstance(result, pl.LazyFrame):
+            return result.collect()
+        if isinstance(result, list) and result and isinstance(result[0], pl.LazyFrame):
+            return pl.collect_all(result)
+        return result
+
+
+class Lazy:
+    """Polars, or the module under test, with functions that scan files instead of reading them."""
+
+    def __init__(self, pl: Any) -> None:
+        self._pl = pl
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._pl, name.replace("read_", "scan_"))
 
 
 QUERIES: dict[str, Query] = {}
 
+# They make their own data, go through parts of a DataFrame, or do what a LazyFrame cannot do
+# without knowing the values, such as making a column of each.
+EAGER_ONLY = {"chunks", "groups", "in_memory", "pivot", "reshape"}
+
 
 def query(*, eager: bool = True, ordered: bool = True, float_sum: bool = False):
     def register(fn: Callable[[Any, Path], Any]) -> Callable[[Any, Path], Any]:
-        QUERIES[fn.__name__] = Query(fn.__name__, fn, eager, ordered, float_sum)
+        name = fn.__name__
+        can_be_lazy = eager and name not in EAGER_ONLY
+        QUERIES[name] = Query(
+            name, fn, eager, ordered, float_sum, can_be_lazy=can_be_lazy, lazy=LAZY.get(name)
+        )
         return fn
 
     return register

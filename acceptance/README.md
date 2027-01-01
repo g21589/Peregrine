@@ -39,7 +39,10 @@ Memory, speed and output. `pereg` is the module to import from the candidate int
 ```
 
 The default of 20 million rows needs about 8 GB of free RAM. Use `--rows` for a smaller
-run, and name queries to run only those.
+run, and name queries to run only those. With `--lazy`, each query also runs with a `LazyFrame`, if it
+can be written with one: the same code, which scans the files instead of reading them, or that in
+[`lazy_queries.py`](lazy_queries.py). This only measures them, and does not change what the candidate
+has to achieve.
 
 Every operation of the API on its own, about 800 lines of code. This takes more than two hours. If it
 stops, `--resume` leaves out what the report has already:
@@ -49,10 +52,13 @@ stops, `--resume` leaves out what the report has already:
   --out operations.json --resume
 ```
 
+`--no-compare` leaves out the comparison of the results, which takes about a third of the time. Use it
+only if the results of this engine have been compared before.
+
 [`operations.py`](operations.py) lists them, and those that are left out, with the reason. A test
 fails if a method or function of Polars is in neither list. Here, the results are only compared in
-the first of the runs. This writes the tables in the [README](../README.md) from the reports of
-`--out`:
+the first of the runs. This writes the tables in the [README](../README.md) and in
+[Benchmarks](../docs/benchmarks.md) from the reports of `--out`, which need `--lazy`:
 
 ```sh
 .venv/bin/python -m acceptance.tables operations.json queries.json tpch.json

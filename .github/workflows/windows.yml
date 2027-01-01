@@ -4,6 +4,10 @@ name: Windows
 
 on:
   workflow_call:
+    inputs:
+      profile:
+        type: string
+        default: fast-release
   workflow_dispatch:
     inputs:
       profile:

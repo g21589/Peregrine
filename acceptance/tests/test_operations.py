@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import inspect
+import json
+import math
+import xml.etree.ElementTree as ET
 from collections.abc import Iterator
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import polars as pl
 import pytest
 from polars.dataframe.group_by import GroupBy
+from polars.testing import assert_frame_equal
 
 from acceptance import bench, tables, worker
 from acceptance.digest import digest
-from acceptance.operations import NOT_MEASURED, OPERATIONS
+from acceptance.operations import EAGER_ONLY, NOT_MEASURED, OPERATIONS
+from acceptance.queries import QUERIES
 from acceptance.tests.test_acceptance import BASELINE
+from acceptance.tpch import TPCH_QUERIES
 
 
 def _public(owner: object) -> set[str]:
@@ -73,29 +80,96 @@ def test_operation_runs(name: str, data: Path, monkeypatch: pytest.MonkeyPatch) 
 
 def test_operation_is_measured(data: Path) -> None:
     names = ["DataFrame.sort", "DataFrame.write_parquet", "DataFrame.partition_by"]
-    outcomes = bench.bench(BASELINE, BASELINE, [OPERATIONS[n] for n in names], data, repeats=2)
+    queries = [OPERATIONS[n] for n in names]
+    outcomes = list(bench.bench(BASELINE, BASELINE, queries, data, repeats=2, lazy=True))
     assert [o.output for o in outcomes] == ["identical"] * 3
+    assert [o.lazy_mb is not None for o in outcomes] == [True, True, False]
     assert not list(data.glob("out.*"))
 
 
-def test_tables() -> None:
-    def outcome(query: str, candidate_mb: float, candidate_s: float) -> bench.Outcome:
-        samples = [
-            bench.Sample(seconds, mb, 0.0, 1.0, 1, "x")
-            for seconds, mb in ((2.0, 1000.0), (candidate_s, candidate_mb))
-        ]
-        return bench.judge(OPERATIONS[query], samples[:1], samples[1:], "identical")
+# Estimates of the two engines differ, and so does the order of equal keys.
+DIFFERENT_IF_LAZY = {
+    "DataFrame.sort:4",
+    "Expr.approx_n_unique",
+    "few.agg:16",
+    "many.agg:16",
+}
 
-    text = tables.render(
-        {
-            "Expr.or_": outcome("Expr.or_", 100.0, 1.0),
-            "Expr.xor": outcome("Expr.xor", 500.0, 4.0),
-        }
-    )
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("name", [name for name, query in OPERATIONS.items() if query.can_be_lazy])
+def test_lazy_operation_gives_the_same(
+    name: str, data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(data)
+    query = OPERATIONS[name]
+    frames = []
+    for run in (query.run, query.run_lazy):
+        frames.append(worker.as_frame(pl, run(pl, data), query.writes))
+        for file in data.glob("out.*"):
+            file.unlink()
+    if name in DIFFERENT_IF_LAZY:
+        assert frames[0].schema == frames[1].schema
+    else:
+        assert_frame_equal(*frames, check_row_order=query.ordered, rel_tol=1e-9, abs_tol=1e-9)
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("name", sorted(EAGER_ONLY - {"DataFrame.serialize", "pl.read_database"}))
+def test_eager_operation_has_no_lazy_version(
+    name: str, data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(data)
+    with pytest.raises((AttributeError, TypeError, pl.exceptions.ComputeError)):
+        OPERATIONS[name].run_lazy(pl, data)
+
+
+def test_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def outcome(name: str, mb: float, seconds: float, lazy: tuple | None) -> bench.Outcome:
+        samples = [bench.Sample(s, m, 0.0, 1.0, 1, "x") for s, m in ((2.0, 1000.0), (seconds, mb))]
+        query = (OPERATIONS | QUERIES | TPCH_QUERIES)[name]
+        o = bench.judge(query, samples[:1], samples[1:], "identical")
+        if lazy:
+            o = replace(o, lazy_mb=lazy[0], lazy_s=lazy[1])
+            if not query.code:
+                o = replace(o, candidate_lazy_mb=lazy[0], candidate_lazy_s=lazy[1])
+        return o
+
+    outcomes = [
+        outcome("Expr.or_", 100.0, 1.0, (400.0, 1.5)),
+        outcome("Expr.xor", 500.0, 4.0, (250.0, 2.0)),
+        outcome("DataFrame.to_dicts", 800.0, 1.0, None),
+        outcome("pl.scan_parquet", 500.0, 1.0, None),
+        *(outcome(name, 100.0, 1.0, (400.0, 1.5)) for name in tables.HEADLINES),
+        *(outcome(name, 100.0, 1.0, (400.0, 1.5)) for name in TPCH_QUERIES),
+    ]
+    failed = {f"{way}_{unit}": math.nan for way in ("baseline",) for unit in ("mb", "s")}
+    outcomes[-1] = replace(outcomes[-1], **failed)
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps({"outcomes": [asdict(o) for o in outcomes]}))
+    (tmp_path / "docs" / "benchmarks").mkdir(parents=True)
+    (tmp_path / "py-polars").mkdir()
+    marks = {"README.md": ("headlines", "tpch"), "docs/benchmarks.md": ("results",)}
+    marks["py-polars/PYPI.md"] = ("headlines",)
+    for file, names in marks.items():
+        text = "\n".join(f"<!-- {n}: start -->\nold\n<!-- {n}: end -->" for n in names)
+        (tmp_path / file).write_text(text)
+    monkeypatch.setattr(tables, "ROOT", tmp_path)
+    tables.main([str(report)])
+
+    readme = (tmp_path / "README.md").read_text()
+    assert "| Sort | 1,000 MB · 2.00 s | 400 MB · 1.50 s | **100 MB · 1.00 s** |" in readme
+    assert "| Queries that finish | 21 of 22 | 22 of 22 | 22 of 22 | 22 of 22 |" in readme
+    assert "old" not in readme
+    text = (tmp_path / "docs" / "benchmarks.md").read_text()
     column = 'pl.col("price") > 50'
-    assert "| 70% | 1 of 2 | 1.2× | 1 of 2 |" in text
     assert (
-        f'| `({column}) \\| (pl.col("qty") > 50)` | 1,000 | 100 | 90% | 2.00 | 1.00 | 2.0× |'
+        f'| `({column}) \\| (pl.col("qty") > 50)` | 1,000 | 400 | 100 | 2.00 | 1.50 | 1.00 |'
         in text
     )
-    assert "| 1,000 | 500 | **50%** | 2.00 | 4.00 | **0.5×** |" in text
+    assert "| 1,000 | 250 | 500 ▲ | 2.00 | 2.00 | 4.00 ▲ |" in text
+    assert "| `df.head(1_000_000).to_dicts()` | 1,000 | – | 800 | 2.00 | – | 1.00 |" in text
+    assert "| failed | 400 | 100 | 400 | failed | 1.50 | 1.00 | 1.50 |" in text
+    assert '| `pl.scan_parquet("fact.parquet").collect()` | 1,000 | 500 | 2.00 | 1.00 |' in text
+    picture = ET.parse(tmp_path / "docs" / "benchmarks" / "overview.svg").getroot()
+    assert len(picture.findall("{*}path")) == 3 * 2 * len(tables.PICTURE) + 2
