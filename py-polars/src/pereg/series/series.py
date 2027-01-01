@@ -1074,6 +1074,14 @@ class Series(PolarsObject, metaclass=_Meta):
         """Method equivalent of operator expression `series > other`."""
         return self.__gt__(other)
 
+    def _apply(self, operator: Callable[[Expr], Expr]) -> Series:
+        """Apply an operator to the values as an expression."""
+        if (deferred := self._deferred) is not None and (
+            result := deferred.dispatch(operator)
+        ) is not None:
+            return result
+        return self.to_frame().select(operator(F.col(self.name))).to_series()
+
     def _arithmetic(self, other: Any, op_s: str_, op_ffi: str_) -> Self:
         if isinstance(other, pl.Expr):
             # expand pl.lit, pl.datetime, pl.duration Exprs to compatible Series
@@ -1150,7 +1158,7 @@ class Series(PolarsObject, metaclass=_Meta):
         elif isinstance(other, pl.Expr):
             return F.lit(self) + other
         if self.dtype.is_decimal() and isinstance(other, (float, int)):
-            return self.to_frame().select(F.col(self.name) + other).to_series()
+            return self._apply(lambda values: values + other)
         return self._arithmetic(other, "add", "add_<>")
 
     @overload
@@ -1163,7 +1171,7 @@ class Series(PolarsObject, metaclass=_Meta):
         if isinstance(other, pl.Expr):
             return F.lit(self) - other
         if self.dtype.is_decimal() and isinstance(other, (float, int)):
-            return self.to_frame().select(F.col(self.name) - other).to_series()
+            return self._apply(lambda values: values - other)
         return self._arithmetic(other, "sub", "sub_<>")
 
     def _recursive_cast_to_dtype(self, leaf_dtype: PolarsDataType) -> Series:
@@ -1197,7 +1205,7 @@ class Series(PolarsObject, metaclass=_Meta):
         if isinstance(other, (int, float)) and (
             self.dtype.is_decimal() or isinstance(self.dtype, Duration)
         ):
-            return self.to_frame().select(F.col(self.name) / other).to_series()
+            return self._apply(lambda values: values / other)
 
         self = (
             self
@@ -1228,7 +1236,7 @@ class Series(PolarsObject, metaclass=_Meta):
             msg = "first cast to integer before dividing datelike dtypes"
             raise TypeError(msg)
         if self.dtype.is_decimal() and isinstance(other, (float, int)):
-            return self.to_frame().select(F.col(self.name) // other).to_series()
+            return self._apply(lambda values: values // other)
 
         if not isinstance(other, pl.Expr):
             other = F.lit(other)
@@ -1255,7 +1263,7 @@ class Series(PolarsObject, metaclass=_Meta):
         if isinstance(other, (int, float)) and (
             self.dtype.is_decimal() or isinstance(self.dtype, Duration)
         ):
-            return self.to_frame().select(F.col(self.name) * other).to_series()
+            return self._apply(lambda values: values * other)
         elif isinstance(other, pl.DataFrame):
             return other * self
         else:
@@ -1274,7 +1282,7 @@ class Series(PolarsObject, metaclass=_Meta):
             msg = "first cast to integer before applying modulo on datelike dtypes"
             raise TypeError(msg)
         if self.dtype.is_decimal() and isinstance(other, (float, int)):
-            return self.to_frame().select(F.col(self.name) % other).to_series()
+            return self._apply(lambda values: values % other)
         return self._arithmetic(other, "rem", "rem_<>")
 
     def __rmod__(self, other: Any) -> Series:
@@ -1287,12 +1295,12 @@ class Series(PolarsObject, metaclass=_Meta):
         if isinstance(other, str) or (
             isinstance(other, (int, float)) and self.dtype.is_decimal()
         ):
-            return self.to_frame().select(other + F.col(self.name)).to_series()
+            return self._apply(lambda values: other + values)
         return self._arithmetic(other, "add", "add_<>_rhs")
 
     def __rsub__(self, other: Any) -> Series:
         if isinstance(other, (int, float)) and self.dtype.is_decimal():
-            return self.to_frame().select(other - F.col(self.name)).to_series()
+            return self._apply(lambda values: other - values)
         return self._arithmetic(other, "sub", "sub_<>_rhs")
 
     def __rtruediv__(self, other: Any) -> Series:
@@ -1300,7 +1308,7 @@ class Series(PolarsObject, metaclass=_Meta):
             msg = "first cast to integer before dividing datelike dtypes"
             raise TypeError(msg)
         if isinstance(other, (int, float)) and self.dtype.is_decimal():
-            return self.to_frame().select(other / F.col(self.name)).to_series()
+            return self._apply(lambda values: other / values)
 
         if isinstance(other, int):
             other = float(other)
@@ -1327,7 +1335,7 @@ class Series(PolarsObject, metaclass=_Meta):
         if isinstance(other, (int, float)) and (
             self.dtype.is_decimal() or isinstance(self.dtype, Duration)
         ):
-            return self.to_frame().select(other * F.col(self.name)).to_series()
+            return self._apply(lambda values: other * values)
         return self._arithmetic(other, "mul", "mul_<>")
 
     def __pow__(self, exponent: int | float | Series) -> Series:

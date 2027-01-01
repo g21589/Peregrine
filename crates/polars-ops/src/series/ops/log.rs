@@ -1,4 +1,5 @@
 use num_traits::{Float, NumCast, One, ToPrimitive, Zero};
+use polars_compute::float_sum::FloatSum;
 use polars_core::prelude::arity::broadcast_binary_elementwise_values;
 use polars_core::prelude::*;
 use polars_core::{with_match_physical_float_polars_type, with_match_physical_integer_polars_type};
@@ -265,6 +266,29 @@ where
         }
     });
     -plogp.sum().map_or(0.0, |t| t.to_f64().unwrap())
+}
+
+/// The entropy of a column with these values and without nulls, which are replaced.
+pub fn entropy_of_values<T>(values: &mut [T], base: f64, normalize: bool) -> f64
+where
+    T: Float + FloatSum<T>,
+{
+    let zero = T::zero();
+    let sum = |values: &[T]| zero + <T as FloatSum<T>>::sum(values);
+    let total = if normalize { sum(values) } else { T::one() };
+    if total == zero {
+        return f64::NAN;
+    }
+    let base: T = NumCast::from(base).unwrap();
+    for x in &mut *values {
+        *x = if *x < zero {
+            T::nan()
+        } else {
+            let p = *x / total;
+            x_log_y(p, p, base)
+        };
+    }
+    -sum(values).to_f64().unwrap()
 }
 
 impl LogSeries for Series {}

@@ -9,6 +9,8 @@ pub mod nan_propagating_aggregate;
 #[cfg(feature = "peaks")]
 pub mod peaks;
 mod scatter;
+#[cfg(any(feature = "diff", feature = "dtype-array"))]
+mod shift_rows;
 pub mod strings;
 mod sum;
 #[cfg(feature = "top_k")]

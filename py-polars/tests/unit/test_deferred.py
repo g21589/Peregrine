@@ -2616,15 +2616,20 @@ def test_concat_of_single_rows_counts_as_sorted(
         assert_frame_equal(df.sort("a", descending=descending), expected)
 
 
-def test_small_files_are_deferred_once_there_are_many(
+def test_small_files_are_kept_in_memory_until_there_are_many(
     paths: list[Path], plmonkeypatch: pytest.MonkeyPatch
 ) -> None:
     size = 300 * (3 * 8 + 16)
     plmonkeypatch.setattr(_deferred, "MIN_SMALL_SIZE", size // 2)
     plmonkeypatch.setattr(_deferred, "_small_files_size", 0)
     plmonkeypatch.setenv("PEREG_DEFER_MIN_MB", str(1.5 * size / 1024 / 1024))
-    actual = [is_deferred(pl.read_parquet(paths[0])) for _ in range(4)]
-    assert actual == [False, False, True, True]
+    dfs = [pl.read_parquet(paths[0]) for _ in range(4)]
+    assert all(is_deferred(df) for df in dfs)
+    for df in dfs:
+        for _ in range(3):
+            assert df.select(pl.col("a").sum()).item() == sum(df["a"])
+    are_read = [df._deferred._contents is not None for df in dfs]  # type: ignore[union-attr]
+    assert are_read == [True, True, False, False]
     # This one is too small.
     assert not is_deferred(pl.read_parquet(paths[1]))
 

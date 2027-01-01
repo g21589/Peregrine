@@ -19,7 +19,11 @@ mod infallible;
 #[cfg(feature = "streaming")]
 mod reduce;
 #[cfg(feature = "streaming")]
+mod simpler_rows;
+#[cfg(feature = "streaming")]
 mod streamable;
+#[cfg(feature = "streaming")]
+mod verified;
 
 use std::num::NonZeroUsize;
 use std::sync::mpsc::{Receiver, sync_channel};
@@ -587,7 +591,8 @@ impl LazyFrame {
         if opt_flags.contains(OptFlags::EAGER) && !is_deferred {
             opt_flags &= !(OptFlags::COMM_SUBEXPR_ELIM | OptFlags::COMM_SUBEXPR_ELIM);
         }
-        let root = to_alp(self.logical_plan, expr_arena, ir_arena, &mut opt_flags)?;
+        #[allow(unused_mut)]
+        let mut root = to_alp(self.logical_plan, expr_arena, ir_arena, &mut opt_flags)?;
         #[cfg(feature = "streaming")]
         if is_deferred {
             opt_flags -= OptFlags::EAGER;
@@ -598,6 +603,16 @@ impl LazyFrame {
             deferred::mark_in_memory_ties(root, ir_arena, expr_arena);
         } else {
             deferred::keep_order_of_frames(root, ir_arena, expr_arena);
+        }
+        #[cfg(feature = "streaming")]
+        {
+            root = deferred::find_join_orders(
+                root,
+                &mut opt_flags,
+                is_deferred,
+                ir_arena,
+                expr_arena,
+            )?;
         }
 
         let lp_top = optimize(
@@ -708,6 +723,12 @@ impl LazyFrame {
             },
             None => engine,
         };
+        #[cfg(feature = "streaming")]
+        while engine != Engine::Gpu
+            && let Some(ldf) = self.with_stored_joins()?
+        {
+            self = ldf;
+        }
         let engine = match engine {
             Engine::Streaming => Engine::Streaming,
             _ if std::env::var("POLARS_FORCE_STREAMING").as_deref() == Ok("1") => Engine::Streaming,
@@ -1063,6 +1084,7 @@ impl LazyFrame {
                 duplicate_check: true,
                 should_broadcast: true,
                 maintain_dataframe_height: false,
+                is_verified: false,
             },
         )
     }
@@ -1076,6 +1098,7 @@ impl LazyFrame {
                 duplicate_check: true,
                 should_broadcast: true,
                 maintain_dataframe_height: false,
+                is_verified: false,
             },
         )
     }
@@ -1530,6 +1553,7 @@ impl LazyFrame {
                     duplicate_check: true,
                     should_broadcast: true,
                     maintain_dataframe_height: false,
+                    is_verified: false,
                 },
             )
             .build();
@@ -1559,6 +1583,7 @@ impl LazyFrame {
                 duplicate_check: true,
                 should_broadcast: true,
                 maintain_dataframe_height: false,
+                is_verified: false,
             },
         )
     }
@@ -1573,6 +1598,7 @@ impl LazyFrame {
                 duplicate_check: true,
                 should_broadcast: true,
                 maintain_dataframe_height: false,
+                is_verified: false,
             },
         )
     }
@@ -2364,6 +2390,7 @@ impl JoinBuilder {
                     allow_parallel: self.allow_parallel,
                     force_parallel: self.force_parallel,
                     args,
+                    order_of_longer: None,
                 }
                 .into(),
             )?
@@ -2448,6 +2475,7 @@ impl JoinBuilder {
             allow_parallel: self.allow_parallel,
             force_parallel: self.force_parallel,
             args,
+            order_of_longer: None,
         };
 
         let lp = DslPlan::Join {

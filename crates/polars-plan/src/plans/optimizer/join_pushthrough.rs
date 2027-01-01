@@ -861,6 +861,7 @@ fn filter_to_anti(node: Node, ir_arena: &mut Arena<IR>, expr_arena: &mut Arena<A
             duplicate_check: false,
             should_broadcast: true,
             maintain_dataframe_height: true,
+            is_verified: false,
         },
     })
 }

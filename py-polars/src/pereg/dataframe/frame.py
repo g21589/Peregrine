@@ -8747,29 +8747,29 @@ class DataFrame(PolarsObject):
 
         from pereg.lazyframe.opt_flags import QueryOptFlags
 
+        is_open = maintain_order is None and how == "inner"
         if maintain_order is None:
             maintain_order = _deferred.join_order(self, other, how)
         left, right = self, other
         if how == "cross":
             left, right = _deferred.with_stored_inputs(self, other)
 
-        return (
-            left._lazy()
-            .join(
-                other=right._lazy(),
-                left_on=left_on,
-                right_on=right_on,
-                on=on,
-                how=how,
-                suffix=suffix,
-                validate=validate,
-                nulls_equal=nulls_equal,
-                coalesce=coalesce,
-                maintain_order=maintain_order,
-                build_side=build_side,
-            )
-            ._collect_eager(optimizations=QueryOptFlags._eager())
+        joined = left._lazy().join(
+            other=right._lazy(),
+            left_on=left_on,
+            right_on=right_on,
+            on=on,
+            how=how,
+            suffix=suffix,
+            validate=validate,
+            nulls_equal=nulls_equal,
+            coalesce=coalesce,
+            maintain_order=maintain_order,
+            build_side=build_side,
         )
+        if is_open and maintain_order is not None:
+            _deferred.in_order_of_longer(joined, left, right)
+        return joined._collect_eager(optimizations=QueryOptFlags._eager())
 
     @unstable()
     def join_where(
@@ -11851,7 +11851,8 @@ class DataFrame(PolarsObject):
         """
         from pereg.lazyframe.opt_flags import QueryOptFlags
 
-        if (df := _deferred.unique(self, subset, keep)) is not None:
+        df = _deferred.unique(self, subset, keep, maintain_order=maintain_order)
+        if df is not None:
             return df
         return (
             self._lazy()
@@ -13181,6 +13182,11 @@ class DataFrame(PolarsObject):
 
         require_same_type(self, other)
 
+        if (
+            isinstance(key, str)
+            and (df := _deferred.merge_sorted([self, other], key)) is not None
+        ):
+            return df
         return (
             self._lazy()
             .merge_sorted(other._lazy(), key, maintain_order=maintain_order)

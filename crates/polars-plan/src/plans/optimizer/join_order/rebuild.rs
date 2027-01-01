@@ -48,6 +48,7 @@ pub(super) fn rebuild(
             force_parallel: cluster.options.force_parallel,
             runtime_filters: Vec::new(),
             estimated_rows: None,
+            order_of_longer: None,
         });
 
         let schema = det_join_schema(&acc_schema, &leaf.schema, &options)?;
@@ -85,6 +86,7 @@ pub(super) fn rebuild(
                 duplicate_check: false,
                 should_broadcast: false,
                 maintain_dataframe_height: false,
+                is_verified: false,
             },
         });
     } else if acc_schema != cluster.output_schema {

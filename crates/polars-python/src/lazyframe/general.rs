@@ -798,6 +798,46 @@ impl PyLazyFrame {
         Ok(ldf.map(Into::into))
     }
 
+    /// See [`LazyFrame::holds_rows`].
+    #[cfg(feature = "streaming")]
+    fn holds_rows(&self) -> bool {
+        self.ldf.read().holds_rows()
+    }
+
+    /// See [`LazyFrame::with_distinct_top_k`].
+    #[cfg(all(feature = "streaming", feature = "top_k"))]
+    fn with_distinct_top_k(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_distinct_top_k())?;
+        Ok(ldf.map(Into::into))
+    }
+
+    /// See [`LazyFrame::with_simpler_rows`].
+    #[cfg(feature = "streaming")]
+    fn with_simpler_rows(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_simpler_rows())?;
+        Ok(ldf.map(Into::into))
+    }
+
+    /// See [`LazyFrame::with_verified_operation`].
+    #[cfg(feature = "streaming")]
+    fn with_verified_operation(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        let ldf = py.enter_polars(|| self.ldf.read().with_verified_operation())?;
+        Ok(ldf.map(Into::into))
+    }
+
+    /// See [`LazyFrame::in_order_of_longer_input`].
+    #[cfg(feature = "streaming")]
+    #[pyo3(signature = (left_height, right_height))]
+    fn in_order_of_longer_input(
+        &self,
+        left_height: Option<usize>,
+        right_height: Option<usize>,
+    ) -> Self {
+        let ldf = self.ldf.read().clone();
+        ldf.in_order_of_longer_input([left_height, right_height])
+            .into()
+    }
+
     /// See [`LazyFrame::height_if_cheap`].
     #[cfg(feature = "streaming")]
     fn height_if_cheap(&self, py: Python<'_>) -> PyResult<Option<usize>> {
@@ -953,6 +993,21 @@ impl PyLazyFrame {
     fn with_parts_in_memory(&self, py: Python<'_>) -> PyResult<Option<Self>> {
         let ldf = self.ldf.read().clone();
         let ldf = py.enter_polars(|| ldf.with_parts_in_memory())?;
+        Ok(ldf.map(Into::into))
+    }
+
+    /// See [`LazyFrame::with_distinct_keys`].
+    #[cfg(feature = "streaming")]
+    #[pyo3(signature = (keep, maintain_order, height))]
+    fn with_distinct_keys(
+        &self,
+        py: Python<'_>,
+        keep: Wrap<UniqueKeepStrategy>,
+        maintain_order: bool,
+        height: Option<usize>,
+    ) -> PyResult<Option<Self>> {
+        let ldf = self.ldf.read().clone();
+        let ldf = py.enter_polars(|| ldf.with_distinct_keys(keep.0, maintain_order, height))?;
         Ok(ldf.map(Into::into))
     }
 

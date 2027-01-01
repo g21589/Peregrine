@@ -1261,6 +1261,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
                                     duplicate_check: false,
                                     should_broadcast: false,
                                     maintain_dataframe_height: false,
+                                    is_verified: false,
                                 },
                             )
                             .node();
@@ -1642,6 +1643,7 @@ impl ProjectionPushdownVisitor<'_, '_> {
                                 duplicate_check: false,
                                 should_broadcast: false,
                                 maintain_dataframe_height: false,
+                                is_verified: false,
                             },
                         });
 

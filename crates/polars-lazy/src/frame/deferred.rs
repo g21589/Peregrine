@@ -61,7 +61,7 @@ use crate::prelude::*;
 ///
 /// Set `sees_input_order` if the order in which rows with equal keys are returned depends on the
 /// order of the input, though the plan says that it does not matter.
-fn deferred_opt_flags(sees_input_order: bool) -> OptFlags {
+pub(super) fn deferred_opt_flags(sees_input_order: bool) -> OptFlags {
     // Reordered joins return their rows in another order.
     let flags = (OptFlags::default() | OptFlags::EAGER) - OptFlags::JOIN_ORDER;
     if sees_input_order {
@@ -88,6 +88,53 @@ pub(super) fn make_sorts_stable(top: Node, flags: OptFlags, ir: &mut Arena<IR>) 
             _ => {},
         }
     }
+}
+
+/// Leaves the order of the rows open where nothing depends on it, before all other optimizations. Then
+/// the optimizer can reorder joins. Finds the order of the joins where it does matter, see
+/// [`OrderOfLonger`]. Returns the top of the plan.
+pub(super) fn find_join_orders(
+    mut root: Node,
+    flags: &mut OptFlags,
+    is_deferred: bool,
+    ir: &mut Arena<IR>,
+    exprs: &mut Arena<AExpr>,
+) -> PolarsResult<Node> {
+    use polars_defs::join::MaintainOrderJoin as O;
+
+    let has_join = |f: &dyn Fn(&JoinOptionsIR) -> bool, root: Node, ir: &Arena<IR>| {
+        let mut nodes = ir.iter(root);
+        nodes.any(|(_, node)| matches!(node, IR::Join { options, .. } if f(options)))
+    };
+    let is_open = |options: &JoinOptionsIR| options.order_of_longer.is_some();
+    let has_open = has_join(&is_open, root, ir);
+    if !has_open && !(is_deferred && has_join(&|_| true, root, ir)) {
+        return Ok(root);
+    }
+    if flags.contains(OptFlags::CHECK_ORDER_OBSERVE) {
+        root = drop_unobserved_orders(root, ir, exprs);
+        if is_deferred {
+            // The joins that had to return their rows in some order still do.
+            *flags |= OptFlags::JOIN_ORDER;
+        }
+    }
+    if !has_open {
+        return Ok(root);
+    }
+    let nodes: Vec<Node> = ir.iter(root).map(|(node, _)| node).collect();
+    for node in nodes {
+        if let IR::Join { options, .. } = ir.get_mut(node)
+            && is_open(options)
+        {
+            let options = Arc::make_mut(options);
+            let order = options.order_of_longer.take().unwrap();
+            // If the order of one input does not matter, it is not the one that decides.
+            if options.args.maintain_order == O::LeftRight {
+                options.args.maintain_order = order.find()?;
+            }
+        }
+    }
+    Ok(root)
 }
 
 /// Tells the streaming engine for which windows the in-memory engine sorts each partition with an
@@ -1139,7 +1186,9 @@ const MAX_CONCATENATED: usize = 4096;
 const MAX_DEFERRED_NODES: usize = 32;
 
 /// Joins that keep the order of the rows hold one side in memory, and those of a plan do so at the
-/// same time. Plans with more joins with large sides are run, see [`large_joins`].
+/// same time. If there are more joins with large sides, see [`large_joins`], the result of the first
+/// ones is stored, see [`LazyFrame::with_stored_joins`]. Plans that keep more large tables in memory
+/// are run.
 const MAX_LARGE_JOINS: usize = 2;
 
 /// How often a plan that takes long runs for some of its columns before it runs for all others, if
@@ -1299,12 +1348,17 @@ impl LazyFrame {
         }
         let height = deferred_height(plan.lp_top, ir, exprs);
         let columns = stored_columns(plan.lp_top, ir, exprs);
+        #[cfg(feature = "merge_sorted")]
+        let is_checked = !matches!(ir.get(plan.lp_top), IR::MergeSorted { .. });
+        #[cfg(not(feature = "merge_sorted"))]
+        let is_checked = true;
         Ok(Some(Deferral {
             height: height.flatten(),
             can_defer: height.is_some()
+                && is_checked
                 && n_nodes <= MAX_DEFERRED_NODES
-                && has_valid_parameters(plan.lp_top, ir, exprs)
-                && large_joins(plan.lp_top, ir, exprs) <= MAX_LARGE_JOINS,
+                && large_joins(plan.lp_top, true, ir, exprs) <= MAX_LARGE_JOINS
+                && has_valid_parameters(plan.lp_top, ir, exprs),
             computed_columns: columns.map(|columns| {
                 let computed = columns.into_iter().filter(|c| c.1.is_none());
                 computed.map(|c| c.0).collect()
@@ -1725,10 +1779,11 @@ impl LazyFrame {
     }
 
     /// If the last operation is a filter that compares rows with others, as in
-    /// `col("x") == col("x").max().over("y")`, finds the rows to keep and returns a filter that
-    /// reads these. Returns `None` for all other plans.
+    /// `col("x") == col("x").max().over("y")`, or that takes much longer than to read the rows, finds
+    /// the rows to keep and returns a filter that reads these. Returns `None` for all other plans.
     ///
-    /// The engine would hold all columns until it knows which rows to keep.
+    /// The engine would hold all columns until it knows which rows to keep, or search the same text
+    /// for each operation on the result.
     pub fn with_computed_predicate(&self) -> PolarsResult<Option<LazyFrame>> {
         if !matches!(self.logical_plan, DslPlan::Filter { .. }) {
             return Ok(None);
@@ -1739,8 +1794,9 @@ impl LazyFrame {
         let [predicate] = operation.exprs.as_slice() else {
             return Ok(None);
         };
-        if is_elementwise_rec(predicate.node(), &operation.arena)
-            || !is_length_preserving_ae(predicate.node(), &operation.arena)
+        let is_slow = is_elementwise_rec(predicate.node(), &operation.arena);
+        if !is_length_preserving_ae(predicate.node(), &operation.arena)
+            || (is_slow && !has_aexpr(predicate.node(), &operation.arena, is_slow_function))
         {
             return Ok(None);
         }
@@ -1759,8 +1815,24 @@ impl LazyFrame {
         };
         let columns: Vec<_> = input.collect_schema()?.iter_names_cloned().collect();
         if computed_columns.is_none_or(|c| !c.is_empty()) {
+            if is_slow {
+                // It can leave out rows before the predicate runs.
+                return Ok(None);
+            }
             input = input.into_derived(height)?;
         }
+        let predicate = if is_slow {
+            let plan = self.clone().with_optimizations(deferred_opt_flags(false));
+            let can_stream = matches!(engine_for(&plan)?, Some((Engine::Streaming, _)));
+            let Some(height) =
+                height.filter(|n| can_stream && *n > 0 && 64 * n >= min_compressed_bytes())
+            else {
+                return Ok(None);
+            };
+            lit(input.clone().rows_to_keep(predicate, height)?)
+        } else {
+            predicate
+        };
         let name = super::distinct_rows::unique_column_name();
         let input = (input.with_column(predicate.alias(name.clone())))
             .store_computed_columns(vec![name.clone()])?;
@@ -1768,6 +1840,114 @@ impl LazyFrame {
         Ok(Some(rows.select(
             columns.into_iter().map(column).collect::<Vec<_>>(),
         )))
+    }
+
+    /// Returns whether a filter keeps each of the `height` rows of this plan.
+    fn rows_to_keep(self, predicate: Expr, height: usize) -> PolarsResult<Series> {
+        // Unlike for the values of the predicate, the engine can skip parts of a file.
+        let index = super::distinct_rows::unique_column_name();
+        let bits = Arc::new(Mutex::new(vec![0_u8; height.div_ceil(8)]));
+        let set_bits = {
+            let bits = bits.clone();
+            PlanCallback::new(move |rows: DataFrame| {
+                let mut bits = bits.lock().unwrap();
+                for rows in rows.columns()[0].idx()?.downcast_iter() {
+                    for row in rows.values_iter() {
+                        bits[*row as usize / 8] |= 1 << (*row % 8);
+                    }
+                }
+                Ok(false)
+            })
+        };
+        (self.with_row_index(index.clone(), None))
+            .filter(predicate)
+            .select([column(index.clone())])
+            .with_optimizations(deferred_opt_flags(false))
+            .sink_batches(set_bits, false, None)?
+            .collect_with_engine(Engine::Streaming)?;
+        let bits = std::mem::take(&mut *bits.lock().unwrap());
+        let bits = Bitmap::try_new(bits, height)?;
+        Ok(BooleanChunked::from_bitmap(index, bits).into_series())
+    }
+
+    /// If the last operation is a join, leaves open which order its rows have, see
+    /// [`OrderOfLonger`]. The heights of the inputs are given if they are known.
+    pub fn in_order_of_longer_input(mut self, heights: [Option<usize>; 2]) -> LazyFrame {
+        let DslPlan::Join {
+            input_left,
+            input_right,
+            options,
+            ..
+        } = &mut self.logical_plan
+        else {
+            return self;
+        };
+        if let [Some(left), Some(right)] = heights {
+            if left < right {
+                Arc::make_mut(options).args.maintain_order =
+                    polars_defs::join::MaintainOrderJoin::RightLeft;
+            }
+            return self;
+        }
+        let inputs = [&*input_left, &*input_right].map(|input| LazyFrame::from((**input).clone()));
+        let order = OrderOfLonger::new(move || {
+            let [left, right] = &inputs;
+            let height_of = |ldf: &LazyFrame, height: Option<usize>| match height {
+                Some(height) => PolarsResult::Ok(Some(height)),
+                None => Ok(known_height(&ldf.deferred_ir()?)),
+            };
+            let has_rows = |ldf: &LazyFrame, n: usize| {
+                let first = ldf.clone().limit(n as IdxSize);
+                PolarsResult::Ok(first.count_rows()? == n)
+            };
+            let left_height = height_of(left, heights[0])?;
+            let right_height = height_of(right, heights[1])?;
+            Ok(match (left_height, right_height) {
+                (Some(left), Some(right)) => left < right,
+                (None, Some(right)) => !has_rows(left, right)?,
+                (left_height, None) => {
+                    let left = match left_height {
+                        Some(height) => height,
+                        None => left.clone().count_rows()?,
+                    };
+                    has_rows(right, left + 1)?
+                },
+            })
+        });
+        Arc::make_mut(options).order_of_longer = Some(order);
+        self
+    }
+
+    /// Stores the result of some joins if this plan has too many that hold large tables, see
+    /// [`large_joins`]. Returns `None` if that is not so.
+    pub(super) fn with_stored_joins(&self) -> PolarsResult<Option<LazyFrame>> {
+        let plans = self.logical_plan.into_iter();
+        let n_joins = plans.filter(|plan| matches!(plan, DslPlan::Join { .. }));
+        if n_joins.count() <= MAX_LARGE_JOINS
+            || !self.has_source(|plan| is_pinned_file(plan) || is_derived_frame(plan))
+            || !self.has_many_large_joins()?
+        {
+            return Ok(None);
+        }
+        let mut plan = self.logical_plan.clone();
+        store_first_joins(&mut plan)?;
+        let mut new: LazyFrame = plan.into();
+        new.opt_state = self.opt_state;
+        Ok(Some(new))
+    }
+
+    /// Whether more than [`MAX_LARGE_JOINS`] joins hold a large table.
+    fn has_many_large_joins(&self) -> PolarsResult<bool> {
+        let IRPlan {
+            mut lp_arena,
+            mut expr_arena,
+            lp_top,
+        } = self.deferred_ir()?;
+        let mut top = lp_top;
+        if self.opt_state.contains(OptFlags::CHECK_ORDER_OBSERVE) {
+            top = drop_unobserved_orders(top, &mut lp_arena, &mut expr_arena);
+        }
+        Ok(large_joins(top, false, &lp_arena, &expr_arena) > MAX_LARGE_JOINS)
     }
 
     /// The last operation if it evaluates expressions on all rows.
@@ -1931,6 +2111,7 @@ impl LazyFrame {
                     slice: Slice::Positive { .. } | Slice::PositiveUnbounded { .. },
                     ..
                 } => {},
+                IR::Select { expr, .. } if gathers_columns(expr, exprs) => {},
                 IR::Select { .. } | IR::HStack { .. } | IR::Filter { .. } => {
                     let schema = ir.get(ir.get(node).inputs().next().unwrap()).schema(ir);
                     for e in input.exprs() {
@@ -2497,6 +2678,13 @@ impl LazyFrame {
         self.logical_plan.into_iter().any(f)
     }
 
+    /// Whether this plan reads rows that are in memory, and not only files.
+    pub fn holds_rows(&self) -> bool {
+        self.has_source(|plan| {
+            matches!(plan, DslPlan::DataFrameScan { .. }) || is_derived_frame(plan)
+        })
+    }
+
     fn deferred_ir(&self) -> PolarsResult<IRPlan> {
         self.clone()
             .with_optimizations(deferred_opt_flags(false))
@@ -2506,7 +2694,7 @@ impl LazyFrame {
 
 /// The last operation of a plan. A plan whose schema was asked for has a node on top that holds
 /// its conversion.
-fn last_node(plan: &DslPlan) -> &DslPlan {
+pub(super) fn last_node(plan: &DslPlan) -> &DslPlan {
     match plan {
         DslPlan::IR { dsl, .. } => last_node(dsl),
         plan => plan,
@@ -2514,7 +2702,7 @@ fn last_node(plan: &DslPlan) -> &DslPlan {
 }
 
 /// The bytes that a value takes, without data of variable size.
-fn width(dtype: &DataType) -> f64 {
+pub(super) fn width(dtype: &DataType) -> f64 {
     dtype.byte_width().unwrap_or(16.0)
 }
 
@@ -2977,6 +3165,7 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
         IR::Select { input, expr, .. } => {
             expr.len() == 1
                 || gathered_rows(expr, exprs).is_some()
+                || reshaped_rows(expr, exprs).is_some()
                 || is_broadcast_the_same(*input, expr)
         },
         IR::HStack {
@@ -3092,7 +3281,11 @@ fn stored_columns(
                 .map(|n| stored.swap_remove(&n).map(|c| (n, c)))
                 .collect()
         },
-        IR::Select { expr, .. } if gathered_rows(expr, exprs).is_some() => None,
+        IR::Select { expr, .. }
+            if gathered_rows(expr, exprs).is_some() || reshaped_rows(expr, exprs).is_some() =>
+        {
+            None
+        },
         IR::Select { input, expr, .. } => {
             let keeps_rows = |e: &ExprIR| is_length_preserving_ae(e.node(), exprs);
             if !expr.iter().all(keeps_rows) {
@@ -3784,7 +3977,9 @@ fn with_chunk_lengths(mut s: Series, lengths: &[usize]) -> PolarsResult<Series> 
 
 /// The number of joins that run at the same time and hold a side with at least half as many rows as
 /// the largest DataFrame that the plan reads. Tables that are small next to it take little memory.
-fn large_joins(top: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> usize {
+///
+/// If `only_in_memory`, these are the joins for which this side is in memory before they run.
+fn large_joins(top: Node, only_in_memory: bool, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> usize {
     use polars_defs::join::MaintainOrderJoin;
 
     fn count(node: Node, is_large: &dyn Fn(Node) -> bool, ir: &Arena<IR>) -> usize {
@@ -3802,7 +3997,8 @@ fn large_joins(top: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> usize {
                     MaintainOrderJoin::Right | MaintainOrderJoin::RightLeft => *input_left,
                     _ => *input_right,
                 };
-                inputs.sum::<usize>() + usize::from(is_large(held))
+                let is_ordered = options.args.maintain_order != MaintainOrderJoin::None;
+                inputs.sum::<usize>() + usize::from(is_ordered && is_large(held))
             },
             _ => inputs.sum(),
         }
@@ -3818,10 +4014,70 @@ fn large_joins(top: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> usize {
         .filter_map(|(node, _)| max_height(node, ir, exprs))
         .max()
         .unwrap_or(0);
-    let is_large = |node: Node| {
-        max_height(node, ir, exprs).is_some_and(|height| height >= largest.div_ceil(2))
+    let is_large = |height: usize| height >= largest.div_ceil(2);
+    let is_large_node = |node: Node| {
+        max_height(node, ir, exprs).is_some_and(is_large)
+            && (!only_in_memory
+                || ir.iter(node).any(|(_, node)| {
+                    matches!(node, IR::DataFrameScan { df, .. } if is_large(df.height()))
+                }))
     };
-    count(top, &is_large, ir)
+    count(top, &is_large_node, ir)
+}
+
+/// Replaces some of the first joins of a plan that has too many by their result, which is computed
+/// once it is known which of its columns are needed.
+fn store_first_joins(plan: &mut DslPlan) -> PolarsResult<()> {
+    if let DslPlan::IR { dsl, .. } = plan {
+        *plan = last_node(dsl).clone();
+    }
+    let inputs: Vec<&mut Arc<DslPlan>> = match plan {
+        DslPlan::Select { input, .. }
+        | DslPlan::Filter { input, .. }
+        | DslPlan::HStack { input, .. }
+        | DslPlan::GroupBy { input, .. }
+        | DslPlan::Distinct { input, .. }
+        | DslPlan::Sort { input, .. }
+        | DslPlan::Slice { input, .. }
+        | DslPlan::Sink { input, .. }
+        | DslPlan::MapFunction { input, .. } => vec![input],
+        DslPlan::Join {
+            input_left,
+            input_right,
+            ..
+        } => vec![input_left, input_right],
+        DslPlan::Union { inputs, .. } | DslPlan::HConcat { inputs, .. } => {
+            for input in inputs {
+                if LazyFrame::from(input.clone()).has_many_large_joins()? {
+                    return store_first_joins(input);
+                }
+            }
+            return Ok(());
+        },
+        _ => return Ok(()),
+    };
+    let n_joins = |plan: &DslPlan| {
+        let joins = plan.into_iter();
+        joins
+            .filter(|plan| matches!(plan, DslPlan::Join { .. }))
+            .count()
+    };
+    let mut last = None;
+    for input in inputs {
+        if LazyFrame::from(input.as_ref().clone()).has_many_large_joins()? {
+            return store_first_joins(Arc::make_mut(input));
+        }
+        let n = n_joins(input);
+        if last.as_ref().is_none_or(|(n_last, _)| n > *n_last) {
+            last = Some((n, input));
+        }
+    }
+    // This is the join that is one too many.
+    if let Some((1.., input)) = last {
+        let joined = LazyFrame::from(input.as_ref().clone()).into_derived(None)?;
+        *input = Arc::new(joined.logical_plan);
+    }
+    Ok(())
 }
 
 /// The height of a plan whose last operation can add columns that cannot be deferred.
@@ -3891,6 +4147,18 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
             }
             Some(height)
         },
+        // Python has checked that the keys are in order, see `merge_sorted` there.
+        #[cfg(feature = "merge_sorted")]
+        IR::MergeSorted {
+            input_left,
+            input_right,
+            maintain_order: true,
+            ..
+        } => {
+            let left = deferred_height(*input_left, ir, exprs)?;
+            let right = deferred_height(*input_right, ir, exprs)?;
+            Some(left.zip(right).map(|(left, right)| left + right))
+        },
         IR::SimpleProjection { input, .. } => deferred_height(*input, ir, exprs),
         IR::Slice { input, slice } => {
             let height = deferred_height(*input, ir, exprs)?;
@@ -3909,16 +4177,51 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
             let height = deferred_height(*input, ir, exprs)?;
             Some(height.map(|height| height.saturating_sub(offset).div_ceil(n)))
         },
-        IR::Select { input, expr, .. } => {
+        IR::Select { input, expr, .. } if let Some((names, dims)) = reshaped_rows(expr, exprs) => {
+            let schema = ir.get(*input).schema(ir);
+            let has_values = |name: &&PlSmallStr| schema.get(name).is_some_and(is_plain);
+            names.iter().all(has_values).then_some(())?;
+            // This fails if the number of values does not fit.
+            let n_values = deferred_height(*input, ir, exprs)?.filter(|n| *n > 0)?;
+            let mut width = 1_usize;
+            for dim in &dims[1..] {
+                width = width.checked_mul(usize::try_from(dim.get()?).ok()?)?;
+            }
+            (width > 0 && n_values.is_multiple_of(width)).then_some(())?;
+            let height = n_values / width;
+            let is_given = |n: u64| n == height as u64;
+            (dims[0].get()).is_none_or(is_given).then_some(Some(height))
+        },
+        IR::Select {
+            input,
+            expr,
+            options,
+            ..
+        } => {
             // Without a column, the result has one row.
             let has_column = expr
                 .iter()
                 .any(|e| aexpr_to_leaf_names_iter(e.node(), exprs).next().is_some());
-            (has_column && all_simple(expr, *input)).then(|| deferred_height(*input, ir, exprs))?
+            (has_column && (options.is_verified || all_simple(expr, *input)))
+                .then(|| deferred_height(*input, ir, exprs))?
         },
         IR::HStack {
-            input, exprs: e, ..
-        } => all_simple(e, *input).then(|| deferred_height(*input, ir, exprs))?,
+            input,
+            exprs: e,
+            options,
+            ..
+        } => (options.is_verified || all_simple(e, *input))
+            .then(|| deferred_height(*input, ir, exprs))?,
+        // Columns of lists can have other lengths than each other.
+        IR::MapFunction {
+            input,
+            function: FunctionIR::Explode { columns, .. },
+        } if columns.len() == 1 => deferred_height(*input, ir, exprs).map(|_| None),
+        #[cfg(feature = "dtype-struct")]
+        IR::MapFunction {
+            input,
+            function: FunctionIR::Unnest { .. },
+        } => deferred_height(*input, ir, exprs),
         IR::Sort {
             input,
             by_column,
@@ -3989,6 +4292,60 @@ fn gathered_rows(new: &[ExprIR], exprs: &Arena<AExpr>) -> Option<(usize, usize)>
     new.iter().all(|e| rows(e) == Some(first)).then_some(first)
 }
 
+/// Whether this searches text in a way that takes longer than to read it.
+fn is_slow_function(ae: &AExpr) -> bool {
+    match ae {
+        #[cfg(feature = "regex")]
+        AExpr::Function {
+            function: IRFunctionExpr::StringExpr(function),
+            ..
+        } => matches!(
+            function,
+            IRStringFunction::Contains { literal: false, .. }
+                | IRStringFunction::CountMatches(false)
+                | IRStringFunction::Extract(_)
+                | IRStringFunction::Replace { literal: false, .. }
+        ),
+        _ => false,
+    }
+}
+
+/// Whether this selects the same rows of some columns with `gather_every`.
+fn gathers_columns(new: &[ExprIR], exprs: &Arena<AExpr>) -> bool {
+    let is_of_column = |e: &ExprIR| match exprs.get(e.node()) {
+        AExpr::Function { input, .. } => matches!(exprs.get(input[0].node()), AExpr::Column(_)),
+        _ => false,
+    };
+    gathered_rows(new, exprs).is_some() && new.iter().all(is_of_column)
+}
+
+/// Returns the names and the new dimensions if this only gives columns another shape.
+fn reshaped_rows<'a>(
+    new: &[ExprIR],
+    exprs: &'a Arena<AExpr>,
+) -> Option<(Vec<&'a PlSmallStr>, &'a [ReshapeDimension])> {
+    let mut names = Vec::with_capacity(new.len());
+    let mut shape = None;
+    for e in new {
+        let AExpr::Function {
+            input,
+            function: IRFunctionExpr::Reshape(dims),
+            ..
+        } = exprs.get(e.node())
+        else {
+            return None;
+        };
+        let AExpr::Column(name) = exprs.get(input[0].node()) else {
+            return None;
+        };
+        names.push(name);
+        if dims.len() < 2 || *shape.get_or_insert(dims) != dims {
+            return None;
+        }
+    }
+    Some((names, shape?))
+}
+
 /// Whether the functions of the last operation of a plan accept their parameters. Those of the
 /// operations before have run or have been checked in the same way.
 fn has_valid_parameters(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> bool {
@@ -3996,6 +4353,8 @@ fn has_valid_parameters(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> boo
         IR::SimpleProjection { input, .. } | IR::Slice { input, .. } => {
             has_valid_parameters(*input, ir, exprs)
         },
+        IR::Select { options, .. } | IR::HStack { options, .. } if options.is_verified => true,
+        IR::Select { expr, .. } if reshaped_rows(expr, exprs).is_some() => true,
         IR::Select {
             input, expr: new, ..
         }
@@ -4018,11 +4377,37 @@ fn is_simple(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
 ///
 /// With `sees_rows`, a value can depend on other rows too. Then it must not depend on how the
 /// engine splits the rows, not even by a rounding error, and must not need all of them in memory.
-fn can_run_later(node: Node, schema: &Schema, exprs: &Arena<AExpr>, sees_rows: bool) -> bool {
+pub(super) fn can_run_later(
+    node: Node,
+    schema: &Schema,
+    exprs: &Arena<AExpr>,
+    sees_rows: bool,
+) -> bool {
+    all_nodes(node, exprs, |ae| {
+        is_simple_node(ae, schema, exprs, sees_rows)
+    })
+}
+
+/// Whether an expression gives one value per row, and only from this row, if `is_other` tells so
+/// for the functions that are not known.
+pub(super) fn runs_on_each_row(
+    node: Node,
+    schema: &Schema,
+    exprs: &Arena<AExpr>,
+    is_other: impl Fn(&AExpr) -> bool,
+) -> bool {
+    all_nodes(node, exprs, |ae| {
+        is_simple_node(ae, schema, exprs, false) || is_other(ae)
+    })
+}
+
+/// Whether all operations of an expression have some property. This asks for functions, but not for
+/// their parameters.
+fn all_nodes(node: Node, exprs: &Arena<AExpr>, f: impl Fn(&AExpr) -> bool) -> bool {
     let mut stack = unitvec![node];
     while let Some(node) = stack.pop() {
         let ae = exprs.get(node);
-        if !is_simple_node(ae, schema, exprs, sees_rows) {
+        if !f(ae) {
             return false;
         }
         match ae {
@@ -4065,6 +4450,8 @@ pub(super) fn is_simple_node(
             (left.is_primitive_numeric() && right.is_primitive_numeric())
                 || (!op.is_arithmetic() && left == right && !left.is_nested())
                 || (op.is_comparison() && left.is_decimal() && right.is_decimal())
+                || ((left.is_decimal() || right.is_decimal())
+                    && is_exact_decimal(ae, schema, exprs))
         },
         AExpr::Cast {
             expr,
@@ -4137,6 +4524,72 @@ pub(super) fn is_simple_node(
     }
 }
 
+/// Whether an operation on decimals gives a result for all values that its columns can have.
+#[cfg(feature = "dtype-decimal")]
+fn is_exact_decimal(ae: &AExpr, schema: &Schema, exprs: &Arena<AExpr>) -> bool {
+    /// Returns the most digits of the values, and how many of these are after the decimal point.
+    fn digits(ae: &AExpr, schema: &Schema, exprs: &Arena<AExpr>) -> Option<(usize, usize)> {
+        let of_dtype = |dtype: &DataType| {
+            Some(match dtype {
+                DataType::Decimal(precision, scale) => (*precision, *scale),
+                DataType::Int8 | DataType::UInt8 => (3, 0),
+                DataType::Int16 | DataType::UInt16 => (5, 0),
+                DataType::Int32 | DataType::UInt32 => (10, 0),
+                DataType::Int64 => (19, 0),
+                DataType::UInt64 => (20, 0),
+                _ => return None,
+            })
+        };
+        let (n_digits, scale) = match ae {
+            AExpr::Column(name) => of_dtype(schema.get(name)?)?,
+            AExpr::Literal(value) => match value.to_any_value()? {
+                AnyValue::Decimal(value, precision, scale) => {
+                    (precision.min(n_digits(value.unsigned_abs())), scale)
+                },
+                value => (n_digits(value.extract::<i128>()?.unsigned_abs()), 0),
+            },
+            AExpr::Cast { expr, dtype, .. } => {
+                let (n_digits, scale) = digits(exprs.get(*expr), schema, exprs)?;
+                let DataType::Decimal(precision, new_scale) = dtype else {
+                    return None;
+                };
+                // Values that do not fit raise an error or are null.
+                let new = (n_digits + new_scale).checked_sub(scale)? + 1;
+                (new.min(*precision), *new_scale)
+            },
+            AExpr::BinaryExpr { left, op, right } => {
+                let (left, left_scale) = digits(exprs.get(*left), schema, exprs)?;
+                let (right, right_scale) = digits(exprs.get(*right), schema, exprs)?;
+                let scale = left_scale.max(right_scale);
+                let n_digits = match op {
+                    Operator::Plus | Operator::Minus => {
+                        (left + scale - left_scale).max(right + scale - right_scale) + 1
+                    },
+                    // The last digits are rounded.
+                    Operator::Multiply => {
+                        (left + right).saturating_sub(left_scale.min(right_scale)) + 1
+                    },
+                    _ => return None,
+                };
+                (n_digits, scale)
+            },
+            _ => return None,
+        };
+        (n_digits <= polars_compute::decimal::DEC128_MAX_PREC).then_some((n_digits, scale))
+    }
+
+    fn n_digits(value: u128) -> usize {
+        value.checked_ilog10().map_or(1, |n| n as usize + 1)
+    }
+
+    digits(ae, schema, exprs).is_some()
+}
+
+#[cfg(not(feature = "dtype-decimal"))]
+fn is_exact_decimal(_ae: &AExpr, _schema: &Schema, _exprs: &Arena<AExpr>) -> bool {
+    false
+}
+
 /// The number of operations of a simple expression, or `None` if it can take much longer than
 /// reading its columns.
 fn cheap_operations(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> Option<usize> {
@@ -4147,7 +4600,10 @@ fn cheap_operations(node: Node, schema: &Schema, exprs: &Arena<AExpr>) -> Option
         dtype.is_ok_and(|dtype| {
             let dtype = dtype.materialize_unknown(true);
             dtype.is_ok_and(|dtype| {
-                dtype.is_primitive_numeric() || dtype.is_bool() || dtype.is_temporal()
+                dtype.is_primitive_numeric()
+                    || dtype.is_decimal()
+                    || dtype.is_bool()
+                    || dtype.is_temporal()
             })
         })
     };
@@ -4221,6 +4677,7 @@ fn keeps_all_values(from: &DataType, to: &DataType) -> bool {
             n_digits <= precision - scale
         },
         DataType::String => from.is_primitive_numeric() || from.is_bool() || from.is_string(),
+        DataType::Binary => from.is_string() || from.is_binary(),
         _ => from.is_bool() && to.is_integer(),
     }
 }
@@ -4468,6 +4925,8 @@ fn is_running_function(
                 F::Quantile | F::Var | F::Std | F::Rank => true,
                 #[cfg(feature = "moment")]
                 F::Skew | F::Kurtosis => true,
+                #[cfg(feature = "cov")]
+                F::CorrCov { .. } => inputs.iter().all(DataType::is_primitive_numeric),
                 _ => false,
             };
             let has_valid_parameters = match &options.fn_params {
@@ -4745,7 +5204,7 @@ impl Collected {
 }
 
 /// Results that take less memory than this are not compressed. `PEREG_COMPRESS_MIN_MB`.
-fn min_compressed_bytes() -> usize {
+pub(super) fn min_compressed_bytes() -> usize {
     match polars_core::error::env_var("POLARS_MEMORY_COMPRESSION").as_deref() {
         Ok("always") => return 0,
         Ok("never") => return usize::MAX,

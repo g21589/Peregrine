@@ -1,7 +1,7 @@
 use std::hash::Hash;
 #[cfg(feature = "json")]
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub mod delta_sink_state;
 pub mod file_provider;
@@ -10,7 +10,7 @@ pub mod iceberg_sink_state;
 pub mod sink;
 pub use polars_config::Engine;
 use polars_core::prelude::*;
-use polars_defs::join::{JoinArgs, JoinType};
+use polars_defs::join::{JoinArgs, JoinType, MaintainOrderJoin};
 #[cfg(feature = "dynamic_group_by")]
 use polars_defs::time::group_by::DynamicGroupOptions;
 #[cfg(feature = "dynamic_group_by")]
@@ -80,6 +80,68 @@ pub struct JoinOptions {
     pub allow_parallel: bool,
     pub force_parallel: bool,
     pub args: JoinArgs,
+    /// See [`OrderOfLonger`]. Without it, `args` has the order of the rows.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub order_of_longer: Option<OrderOfLonger>,
+}
+
+/// Tells that the rows of an inner join have the order of the input that has more rows, or of the
+/// left one if both have as many, as in the in-memory engine. The join has to maintain some order
+/// for this to have an effect.
+///
+/// Counting the rows can take as long as the query itself. So this only happens if the order is
+/// observed, when the plan runs.
+#[derive(Clone)]
+pub struct OrderOfLonger(Arc<LongerInput>);
+
+struct LongerInput {
+    is_right_longer: Box<dyn Fn() -> PolarsResult<bool> + Send + Sync>,
+    result: OnceLock<bool>,
+}
+
+impl OrderOfLonger {
+    /// `is_right_longer` counts the rows of both inputs, as they were when the join was made.
+    pub fn new(is_right_longer: impl Fn() -> PolarsResult<bool> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(LongerInput {
+            is_right_longer: Box::new(is_right_longer),
+            result: OnceLock::new(),
+        }))
+    }
+
+    pub fn find(&self) -> PolarsResult<MaintainOrderJoin> {
+        let is_right_longer = match self.0.result.get() {
+            Some(result) => *result,
+            None => {
+                let result = (self.0.is_right_longer)()?;
+                *self.0.result.get_or_init(|| result)
+            },
+        };
+        Ok(if is_right_longer {
+            MaintainOrderJoin::RightLeft
+        } else {
+            MaintainOrderJoin::LeftRight
+        })
+    }
+}
+
+impl std::fmt::Debug for OrderOfLonger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OrderOfLonger({:?})", self.0.result.get())
+    }
+}
+
+impl PartialEq for OrderOfLonger {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for OrderOfLonger {}
+
+impl Hash for OrderOfLonger {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).addr().hash(state)
+    }
 }
 
 impl Default for JoinOptions {
@@ -89,6 +151,7 @@ impl Default for JoinOptions {
             force_parallel: false,
             // Todo!: make default
             args: JoinArgs::new(JoinType::Left),
+            order_of_longer: None,
         }
     }
 }

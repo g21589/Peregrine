@@ -33,6 +33,7 @@ from pereg.datatypes import (
     Categorical,
     Date,
     Datetime,
+    Decimal,
     Duration,
     Enum,
     Float16,
@@ -84,6 +85,8 @@ _ARITHMETIC = {
     "div": "__truediv__",
     "rem": "__mod__",
 }
+# What works the same for decimals. Others can fail, or round.
+_EXACT = {"add", "sub", "mul", *_COMPARISONS}
 
 
 class DeferredSeries:
@@ -264,7 +267,7 @@ class DeferredSeries:
         Holds only a part of the values at a time, unless the result could differ.
         """
         expr, dtype = self.expr, self.dtype
-        is_plain = _is_number(dtype) or dtype.is_temporal() or dtype == Boolean
+        is_plain = dtype.is_numeric() or dtype.is_temporal() or dtype == Boolean
         aggregation: Expr | None = None
         if is_plain or self.is_text():
             if function in ("min", "max", "null_count", "n_unique"):
@@ -274,7 +277,10 @@ class DeferredSeries:
         if dtype == Boolean and function in ("any", "all"):
             aggregation = getattr(expr, function)(ignore_nulls=args[0])
         if function == "sum" and (
-            dtype.is_integer() or dtype == Boolean or isinstance(dtype, Duration)
+            dtype.is_integer()
+            or dtype.is_decimal()
+            or dtype == Boolean
+            or isinstance(dtype, Duration)
         ):
             aggregation = expr.sum()
         if (
@@ -689,6 +695,7 @@ def _combine(s: Series, other: Any, op: str, *, swap: bool = False) -> Series | 
             return None
         if not (
             (_is_number(dtype) and _is_number(other.dtype))
+            or (op in _EXACT and dtype.is_decimal() and other.dtype.is_decimal())
             or (
                 op in _COMPARISONS
                 and dtype == other.dtype
@@ -703,6 +710,10 @@ def _combine(s: Series, other: Any, op: str, *, swap: bool = False) -> Series | 
         if value is None:
             return None
         right_expr = value
+    elif dtype.is_decimal():
+        if op not in _EXACT or type(other) is not int or abs(other) >= 2**63:
+            return None
+        right_expr = F.lit(other, dtype=Int64).cast(Decimal(38, 0))
     else:
         if op in _ARITHMETIC and not _is_number(dtype):
             return None

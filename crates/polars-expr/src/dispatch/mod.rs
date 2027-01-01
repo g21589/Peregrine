@@ -111,6 +111,7 @@ mod cum;
 mod datetime;
 #[cfg(feature = "dtype-extension")]
 mod extension;
+pub(crate) mod group_kernels;
 mod groups_dispatch;
 mod horizontal;
 mod list;

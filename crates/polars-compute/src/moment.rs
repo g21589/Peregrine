@@ -649,20 +649,25 @@ where
     U: NativeType + AsPrimitive<f64>,
 {
     assert!(x.len() == y.len());
-    let mut out = CovState::default();
     if x.has_nulls() || y.has_nulls() {
-        chunk_as_float_binary(
+        cov_of_pairs(
             x.iter()
                 .zip(y.iter())
                 .filter_map(|(l, r)| l.copied().zip(r.copied())),
-            |l, r| out.combine(&CovState::new(l, r)),
-        );
+        )
     } else {
-        chunk_as_float_binary(
-            x.values().iter().copied().zip(y.values().iter().copied()),
-            |l, r| out.combine(&CovState::new(l, r)),
-        );
+        cov_of_pairs(x.values().iter().copied().zip(y.values().iter().copied()))
     }
+}
+
+/// As [`cov`], for the pairs without nulls.
+pub fn cov_of_pairs<T, U>(pairs: impl IntoIterator<Item = (T, U)>) -> CovState
+where
+    T: NativeType + AsPrimitive<f64>,
+    U: NativeType + AsPrimitive<f64>,
+{
+    let mut out = CovState::default();
+    chunk_as_float_binary(pairs, |l, r| out.combine(&CovState::new(l, r)));
     out
 }
 
@@ -672,20 +677,25 @@ where
     U: NativeType + AsPrimitive<f64>,
 {
     assert!(x.len() == y.len());
-    let mut out = PearsonState::default();
     if x.has_nulls() || y.has_nulls() {
-        chunk_as_float_binary(
+        pearson_corr_of_pairs(
             x.iter()
                 .zip(y.iter())
                 .filter_map(|(l, r)| l.copied().zip(r.copied())),
-            |l, r| out.combine(&PearsonState::new(l, r)),
-        );
+        )
     } else {
-        chunk_as_float_binary(
-            x.values().iter().copied().zip(y.values().iter().copied()),
-            |l, r| out.combine(&PearsonState::new(l, r)),
-        );
+        pearson_corr_of_pairs(x.values().iter().copied().zip(y.values().iter().copied()))
     }
+}
+
+/// As [`pearson_corr`], for the pairs without nulls.
+pub fn pearson_corr_of_pairs<T, U>(pairs: impl IntoIterator<Item = (T, U)>) -> PearsonState
+where
+    T: NativeType + AsPrimitive<f64>,
+    U: NativeType + AsPrimitive<f64>,
+{
+    let mut out = PearsonState::default();
+    chunk_as_float_binary(pairs, |l, r| out.combine(&PearsonState::new(l, r)));
     out
 }
 

@@ -9,8 +9,10 @@ use super::*;
 use crate::chunked_array::list::min_max::{list_max_function, list_min_function};
 use crate::chunked_array::list::sum_mean::sum_with_nulls;
 #[cfg(feature = "diff")]
-use crate::prelude::diff;
+use crate::chunked_array::shift_rows::shift_rows;
 use crate::prelude::list::sum_mean::{mean_list_numerical, sum_list_numerical};
+#[cfg(feature = "diff")]
+use crate::prelude::{diff, with_signed_difference};
 use crate::series::ArgAgg;
 use crate::series::concat_list::concat_list;
 
@@ -229,6 +231,12 @@ pub trait ListNameSpaceImpl: AsList {
     #[cfg(feature = "diff")]
     fn lst_diff(&self, n: i64, null_behavior: NullBehavior) -> PolarsResult<ListChunked> {
         let ca = self.as_list();
+        if matches!(null_behavior, NullBehavior::Ignore)
+            && (ca.inner_dtype().is_primitive_numeric() || ca.inner_dtype().is_temporal())
+            && ca.null_count() < ca.len()
+        {
+            return diff_rows(ca, n);
+        }
         ca.try_apply_amortized(|s| diff(s.as_ref(), n, null_behavior))
     }
 
@@ -572,6 +580,23 @@ pub trait ListNameSpaceImpl: AsList {
 }
 
 impl ListNameSpaceImpl for ListChunked {}
+
+/// As [`diff`] on every list, which is neither nested nor text.
+#[cfg(feature = "diff")]
+fn diff_rows(ca: &ListChunked, n: i64) -> PolarsResult<ListChunked> {
+    let ca = ca.rechunk().into_owned();
+    let ca = ca.trim_lists_to_normalized_offsets().unwrap_or(ca);
+    let offsets = ca.downcast_as_array().offsets();
+    let rows = offsets.windows(2).map(|w| w[0] as usize..w[1] as usize);
+    let mut out = ca.apply_to_inner(&|values| {
+        let values = with_signed_difference(&values)?;
+        &values - &shift_rows(&values, rows.clone(), n)
+    })?;
+    if ca.null_count() == 0 && rows.clone().all(|row| !row.is_empty()) {
+        out.set_fast_explode();
+    }
+    Ok(out)
+}
 
 pub fn slice_broadcast_list(
     single_list: Option<Series>,

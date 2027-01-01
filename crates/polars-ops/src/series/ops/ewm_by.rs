@@ -189,6 +189,7 @@ fn ewm_by_core<T, const IS_MEAN: bool, F>(
     let mut prev_time: i64 = 0;
     let mut prev_result = T::Native::zero();
     let mut started = false;
+    let mut decays = Decays::new(half_life);
 
     for (out_idx, value, time) in pairs {
         if let (Some(time), Some(value)) = (time, value) {
@@ -199,7 +200,7 @@ fn ewm_by_core<T, const IS_MEAN: bool, F>(
                 started = true;
             } else {
                 let result =
-                    update::<T::Native, IS_MEAN>(value, prev_result, time, prev_time, half_life);
+                    update::<T::Native, IS_MEAN>(value, prev_result, time - prev_time, &mut decays);
                 prev_time = time;
                 prev_result = result;
                 write(out_idx, result);
@@ -224,13 +225,54 @@ where
     ChunkedArray::with_chunk(values.name().clone(), arr)
 }
 
+/// How much of a result is left after some time, which is one minus the weight of a new value.
+///
+/// Rows often have one of a few distances from the one before. So this keeps the last results, at
+/// positions that depend on the distance.
+struct Decays<T> {
+    half_life: i64,
+    last: [(i64, T); 1 << LOG2_NUM_DECAYS],
+}
+
+const LOG2_NUM_DECAYS: u32 = 8;
+
+impl<T> Decays<T>
+where
+    T: Float + Zero + One + FromPrimitive,
+{
+    fn new(half_life: i64) -> Self {
+        // Without a distance, nothing is lost.
+        let none = (0, Self::compute(0, half_life));
+        Self {
+            half_life,
+            last: [none; 1 << LOG2_NUM_DECAYS],
+        }
+    }
+
+    fn compute(delta_time: i64, half_life: i64) -> T {
+        // 0.5^(delta_time/half_life) == exp(-delta_time*ln(2) / half_life) == (1 - alpha)
+        T::from_f64(0.5)
+            .unwrap()
+            .powf(T::from_i64(delta_time).unwrap() / T::from_i64(half_life).unwrap())
+    }
+
+    #[inline]
+    fn get(&mut self, delta_time: i64) -> T {
+        let hash = (delta_time as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let last = &mut self.last[(hash >> (u64::BITS - LOG2_NUM_DECAYS)) as usize];
+        if last.0 != delta_time {
+            *last = (delta_time, Self::compute(delta_time, self.half_life));
+        }
+        last.1
+    }
+}
+
 #[inline]
 fn update<T, const IS_MEAN: bool>(
     value: T,
     prev_result: T,
-    time: i64,
-    prev_time: i64,
-    half_life: i64,
+    delta_time: i64,
+    decays: &mut Decays<T>,
 ) -> T
 where
     T: Float + Zero + One + FromPrimitive,
@@ -238,11 +280,7 @@ where
     if IS_MEAN && value == prev_result {
         return value;
     }
-    let delta_time = time - prev_time;
-    // 0.5^(delta_time/half_life) == exp(-delta_time*ln(2) / half_life) == (1 - alpha)
-    let one_minus_alpha = T::from_f64(0.5)
-        .unwrap()
-        .powf(T::from_i64(delta_time).unwrap() / T::from_i64(half_life).unwrap());
+    let one_minus_alpha = decays.get(delta_time);
     let weight = if IS_MEAN {
         T::one() - one_minus_alpha
     } else {
@@ -284,5 +322,38 @@ mod test {
             (actual[2] - 1.192401695296637).abs() < 1e-10,
             "actual={actual:?}"
         );
+    }
+
+    #[test]
+    fn test_ewm_by_many_distances() {
+        // Most distances appear several times, others only once.
+        let distances = (0..3000_i64).map(|i| (i * i) % 701 + (i % 97 == 0) as i64 * i);
+        let times: Vec<i64> = distances
+            .scan(0, |time, distance| {
+                *time += distance;
+                Some(*time)
+            })
+            .collect();
+        let values: Vec<f64> = (0..3000)
+            .map(|i| ((i * 7919) % 1009) as f64 / 8.0)
+            .collect();
+        let mut expected = vec![values[0]];
+        for i in 1..values.len() {
+            let distance = (times[i] - times[i - 1]) as f64;
+            let decay = 0.5_f64.powf(distance / 50.0);
+            let last = expected[i - 1];
+            expected.push(if values[i] == last {
+                last
+            } else {
+                decay * last + (1.0 - decay) * values[i]
+            });
+        }
+        let result = ewm_mean_by(
+            &Series::new("values".into(), values),
+            &Series::new("times".into(), times),
+            50,
+            true,
+        );
+        assert_eq!(result.unwrap(), Series::new("values".into(), expected),);
     }
 }

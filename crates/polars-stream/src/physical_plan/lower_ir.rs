@@ -353,6 +353,17 @@ fn lower_ir_inner(
                     phys_sm.insert(PhysNode::new(schema, kind)),
                 ));
             }
+            if let Some(columns) = reversed_columns(&selectors, expr_arena) {
+                // Reverse the rows of all columns at once.
+                let input = build_select_stream(
+                    phys_input, &columns, expr_arena, phys_sm, expr_cache, ctx,
+                )?;
+                let schema = input.output_schema(phys_sm).clone();
+                let kind = PhysNodeKind::Reverse { input };
+                return Ok(PhysStream::first(
+                    phys_sm.insert(PhysNode::new(schema, kind)),
+                ));
+            }
             return build_select_stream(
                 phys_input, &selectors, expr_arena, phys_sm, expr_cache, ctx,
             );
@@ -2516,6 +2527,25 @@ fn gathered_columns(
     let columns = columns.collect::<Option<Vec<_>>>()?;
     let (n, offset) = rows.filter(|_| columns.len() > 1)?;
     Some((n, offset, columns))
+}
+
+/// Returns the columns, with the names of the output, if this reverses several columns.
+fn reversed_columns(exprs: &[ExprIR], expr_arena: &Arena<AExpr>) -> Option<Vec<ExprIR>> {
+    let columns = exprs.iter().map(|e| {
+        let AExpr::Function {
+            input,
+            function: IRFunctionExpr::Reverse,
+            ..
+        } = expr_arena.get(e.node())
+        else {
+            return None;
+        };
+        let column = input.first()?;
+        let is_column = matches!(expr_arena.get(column.node()), AExpr::Column(_));
+        is_column.then(|| column.with_alias(e.output_name().clone()))
+    });
+    let columns = columns.collect::<Option<Vec<_>>>()?;
+    (columns.len() > 1).then_some(columns)
 }
 
 /// The most rows that a DataFrame in memory has after some simple operations, or `None` if the rows

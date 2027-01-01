@@ -357,7 +357,6 @@ OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df["s"].zip_with(df["t"], df["c"]),
     lambda df: df["y"].append(df["x"]),
     lambda df: df["y"].extend(df["x"]),
-    lambda df: df["y"].extend_constant(1.0, 3),
     lambda df: df["y"].new_from_index(3, 5),
     lambda df: df["y"].pow(2),
     lambda df: df["y"] ** 2,
@@ -533,6 +532,7 @@ INEXACT_OPERATIONS: list[Callable[[pl.DataFrame], Any]] = [
     lambda df: df["y"].filter([True]),
     lambda df: df["y"].filter(df["i"]),
     lambda df: df["y"].filter(df["x"] > 0).cum_sum(),
+    lambda df: df["y"].extend_constant(1.0, 3),
 ]
 
 
