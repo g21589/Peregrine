@@ -416,6 +416,28 @@ def test_rows_of_a_series(
         assert len(actual.to_list()) == len(expected)
 
 
+# Evenly spaced values
+
+
+@pytest.mark.parametrize("closed", ["both", "left", "right", "none"])
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
+def test_linear_spaces_like_linear_space(closed: Any, dtype: Any) -> None:
+    rows = [
+        (0.1, 0.7, 4),
+        (3.0, -1.5, 1),
+        (2.5, 2.5, 2),
+        (1.0, 2.0, 0),
+        (-1e30, 1e9, 7),
+    ]
+    df = pl.DataFrame(rows, schema=["a", "b", "n"], orient="row")
+    df = df.with_columns(pl.col("a", "b").cast(dtype))
+    actual = df.select(v=pl.linear_spaces("a", "b", "n", closed=closed))["v"]
+    for (a, b, n), values in zip(df.rows(), actual, strict=True):
+        start, end = (pl.lit(x, dtype=dtype) for x in (a, b))
+        expected = pl.linear_space(start, end, n, closed=closed, eager=True)
+        assert_series_equal(values, expected, check_names=False, check_exact=True)
+
+
 # Reversing blocks of rows
 
 

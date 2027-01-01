@@ -1,6 +1,41 @@
+use num_traits::{Float, NumCast};
 use polars_core::prelude::*;
 use polars_core::series::IsSorted;
 use polars_defs::expr::ClosedInterval;
+
+/// Appends `n` evenly spaced values to `out`.
+pub fn extend_with_linear_space<T: Float>(
+    out: &mut Vec<T>,
+    start: T,
+    end: T,
+    n: u64,
+    closed: ClosedInterval,
+) {
+    let float = |n: u64| <T as NumCast>::from(n).unwrap();
+    match n {
+        0 => {},
+        1 => out.push(match closed {
+            ClosedInterval::None => (end + start) * <T as NumCast>::from(0.5).unwrap(),
+            ClosedInterval::Left | ClosedInterval::Both => start,
+            ClosedInterval::Right => end,
+        }),
+        _ => {
+            let span = end - start;
+
+            let (start, d, end) = match closed {
+                ClosedInterval::None => {
+                    let d = span / float(n + 1);
+                    (start + d, d, end - d)
+                },
+                ClosedInterval::Left => (start, span / float(n), end - span / float(n)),
+                ClosedInterval::Right => (start + span / float(n), span / float(n), end),
+                ClosedInterval::Both => (start, span / float(n - 1), end),
+            };
+            out.extend((0..n - 1).map(|v| (float(v) * d) + start));
+            out.push(end); // ensures floating point accuracy of final value
+        },
+    }
+}
 
 pub fn new_linear_space_f32(
     start: f32,
@@ -9,32 +44,9 @@ pub fn new_linear_space_f32(
     closed: ClosedInterval,
     name: PlSmallStr,
 ) -> PolarsResult<Float32Chunked> {
-    let mut ca = match n {
-        0 => Float32Chunked::full_null(name, 0),
-        1 => match closed {
-            ClosedInterval::None => Float32Chunked::from_slice(name, &[(end + start) * 0.5]),
-            ClosedInterval::Left | ClosedInterval::Both => {
-                Float32Chunked::from_slice(name, &[start])
-            },
-            ClosedInterval::Right => Float32Chunked::from_slice(name, &[end]),
-        },
-        _ => Float32Chunked::from_iter_values(name, {
-            let span = end - start;
-
-            let (start, d, end) = match closed {
-                ClosedInterval::None => {
-                    let d = span / (n + 1) as f32;
-                    (start + d, d, end - d)
-                },
-                ClosedInterval::Left => (start, span / n as f32, end - span / n as f32),
-                ClosedInterval::Right => (start + span / n as f32, span / n as f32, end),
-                ClosedInterval::Both => (start, span / (n - 1) as f32, end),
-            };
-            (0..n - 1)
-                .map(move |v| (v as f32 * d) + start)
-                .chain(std::iter::once(end)) // ensures floating point accuracy of final value
-        }),
-    };
+    let mut values = Vec::new();
+    extend_with_linear_space(&mut values, start, end, n, closed);
+    let mut ca = Float32Chunked::from_vec(name, values);
 
     let is_sorted = if end < start {
         IsSorted::Descending
@@ -52,32 +64,9 @@ pub fn new_linear_space_f64(
     closed: ClosedInterval,
     name: PlSmallStr,
 ) -> PolarsResult<Float64Chunked> {
-    let mut ca = match n {
-        0 => Float64Chunked::full_null(name, 0),
-        1 => match closed {
-            ClosedInterval::None => Float64Chunked::from_slice(name, &[(end + start) * 0.5]),
-            ClosedInterval::Left | ClosedInterval::Both => {
-                Float64Chunked::from_slice(name, &[start])
-            },
-            ClosedInterval::Right => Float64Chunked::from_slice(name, &[end]),
-        },
-        _ => Float64Chunked::from_iter_values(name, {
-            let span = end - start;
-
-            let (start, d, end) = match closed {
-                ClosedInterval::None => {
-                    let d = span / (n + 1) as f64;
-                    (start + d, d, end - d)
-                },
-                ClosedInterval::Left => (start, span / n as f64, end - span / n as f64),
-                ClosedInterval::Right => (start + span / n as f64, span / n as f64, end),
-                ClosedInterval::Both => (start, span / (n - 1) as f64, end),
-            };
-            (0..n - 1)
-                .map(move |v| (v as f64 * d) + start)
-                .chain(std::iter::once(end)) // ensures floating point accuracy of final value
-        }),
-    };
+    let mut values = Vec::new();
+    extend_with_linear_space(&mut values, start, end, n, closed);
+    let mut ca = Float64Chunked::from_vec(name, values);
 
     let is_sorted = if end < start {
         IsSorted::Descending
