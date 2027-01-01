@@ -70,12 +70,17 @@ pub fn tape_to_value<'i>(
     guide: &TapeGuide,
     ignore_errors: bool,
 ) -> PolarsResult<Value<'i>> {
-    Converter::new(tape, ignore_errors).convert(&guide.0)
+    Converter::new(&tape.0, ignore_errors).convert(&guide.0)
 }
 
 /// The same conversion as simd-json's `to_borrowed_value`.
 pub fn tape_to_default_value<'i>(tape: &Tape<'i>) -> Value<'i> {
-    Converter::new(tape, false).convert_default()
+    nodes_to_default_value(&tape.0)
+}
+
+/// Like [`tape_to_default_value`], for the value that starts at the first of these nodes.
+pub fn nodes_to_default_value<'i>(nodes: &[Node<'i>]) -> Value<'i> {
+    Converter::new(nodes, false).convert_default()
 }
 
 struct Converter<'t, 'i> {
@@ -85,9 +90,9 @@ struct Converter<'t, 'i> {
 }
 
 impl<'t, 'i> Converter<'t, 'i> {
-    fn new(tape: &'t Tape<'i>, ignore_errors: bool) -> Self {
+    fn new(nodes: &'t [Node<'i>], ignore_errors: bool) -> Self {
         Self {
-            nodes: &tape.0,
+            nodes,
             idx: 0,
             ignore_errors,
         }

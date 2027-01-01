@@ -700,10 +700,13 @@ pub trait SeriesTrait:
     #[cfg(feature = "rolling_window")]
     /// Apply a custom function over a rolling/ moving window of the array.
     /// This has quite some dynamic dispatch, so prefer rolling_min, max, mean, sum over this.
+    ///
+    /// Only returns the values of `_rows`, and calls the function only for the windows of these.
     fn rolling_map(
         &self,
         _f: &dyn Fn(&Series) -> PolarsResult<Series>,
         _options: RollingOptionsFixedWindow,
+        _rows: std::ops::Range<usize>,
     ) -> PolarsResult<Series> {
         polars_bail!(opq = rolling_map, self._dtype());
     }

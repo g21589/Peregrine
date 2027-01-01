@@ -48,7 +48,7 @@ use crate::nodes::partitioned_distinct::{DistinctOutput, KeptRow};
 #[cfg(feature = "range")]
 use crate::nodes::range::is_range;
 #[cfg(feature = "rolling_window")]
-use crate::nodes::rolling_fixed_window::RollingFixedWindow;
+use crate::nodes::rolling_fixed_window::{RollingFixedWindow, RollingFunction};
 use crate::nodes::sort::quantile::{Quantiles, has_quantiles};
 #[cfg(feature = "rank")]
 use crate::nodes::sort::rank::can_rank;
@@ -2879,7 +2879,11 @@ fn lower_exprs_with_ctx(
             #[cfg(feature = "rolling_window")]
             AExpr::Function {
                 input: ref inner_exprs,
-                function: ref function @ IRFunctionExpr::RollingExpr { ref options, .. },
+                function:
+                    ref function @ IRFunctionExpr::RollingExpr {
+                        function: ref kind,
+                        ref options,
+                    },
                 options: _,
             } if let Some(window) = rolling_fixed_window(options) => {
                 let out_name = unique_column_name();
@@ -2889,8 +2893,15 @@ fn lower_exprs_with_ctx(
                     &[ExprIR::new(expr, OutputName::Alias(out_name.clone()))],
                     ctx.expr_arena,
                 )?;
-                let func = function_expr_to_udf(function.clone(), inner_exprs, ctx.expr_arena)
-                    .into_inner();
+                let func = match kind {
+                    IRRollingFunction::Map(f) => {
+                        RollingFunction::EachWindow(f.clone(), options.clone())
+                    },
+                    _ => RollingFunction::Batch(
+                        function_expr_to_udf(function.clone(), inner_exprs, ctx.expr_arena)
+                            .into_inner(),
+                    ),
+                };
 
                 let select_exprs = inner_exprs
                     .iter()

@@ -10,7 +10,7 @@ import pytest
 
 import pereg as pl
 from pereg import _deferred
-from pereg.exceptions import PolarsError
+from pereg.exceptions import ColumnNotFoundError, ComputeError, PolarsError
 from pereg.testing import assert_frame_equal, assert_series_equal
 
 if TYPE_CHECKING:
@@ -268,13 +268,137 @@ def test_join_asof(
         [pl.col("qty") > pl.col("low")],
         [pl.col("qty") > pl.col("low"), pl.col("price") > pl.col("high")],
         [pl.col("key") == pl.col("low"), pl.col("price") > pl.col("high")],
+        [pl.col("ratio") > pl.col("low"), pl.col("ratio") <= pl.col("high")],
+        [pl.col("text") >= pl.col("from"), pl.col("text") < pl.col("to")],
     ],
 )
+@pytest.mark.parametrize("n", [0, 1, 4, 32, 33, 100])
+@pytest.mark.parametrize("ranges_first", [False, True])
 def test_join_where(
-    frames: tuple[pl.DataFrame, pl.DataFrame], predicates: list[pl.Expr]
+    frames: tuple[pl.DataFrame, pl.DataFrame],
+    predicates: list[pl.Expr],
+    n: int,
+    ranges_first: bool,
 ) -> None:
-    ranges = pl.DataFrame({"low": [0, 10, 40, None], "high": [5, 45, 41, 3]})
-    assert_same(lambda df: df.join_where(ranges, *predicates), frames, sort=True)
+    # Up to 32 ranges are compared with every row, and the rows are sorted for more.
+    ranges = pl.DataFrame(
+        {
+            "low": [0, 10, 40, None] * 25,
+            "high": [5, 45, 41, 3] * 25,
+            "from": ["group 1", "group 20", "", None] * 25,
+            "to": ["group 11", "group 3", "group 9", ""] * 25,
+            "id": range(100),
+        }
+    ).head(n)
+
+    def join(df: pl.DataFrame) -> pl.DataFrame:
+        if ranges_first:
+            return ranges.join_where(df, *predicates, suffix="_other")
+        return df.join_where(ranges, *predicates)
+
+    assert_same(join, frames, sort=True)
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
+@pytest.mark.parametrize("on", ["id", "many", "text", "ratio", ["key", "text"]])
+@pytest.mark.parametrize("descending", [False, True])
+def test_align_frames(
+    frames: tuple[pl.DataFrame, pl.DataFrame],
+    how: Any,
+    on: str | list[str],
+    descending: bool,
+) -> None:
+    keys = ["id", "many", "text", "ratio", "key"]
+
+    def align(df: pl.DataFrame, i: int) -> pl.DataFrame:
+        others = [
+            df.filter(pl.col("id") % 19 == 0).select(*keys, x="qty"),
+            df.gather_every(23, 5).select(*reversed(keys), "price"),
+        ]
+        small = df.gather_every(9).select(*keys, "price")
+        aligned = pl.align_frames(small, *others, on=on, how=how, descending=descending)
+        assert len(aligned) == 3
+        return aligned[i]
+
+    for i in range(3):
+        assert_same(lambda df, i=i: align(df, i), frames)
+
+
+def test_align_frames_by_several_keys(
+    frames: tuple[pl.DataFrame, pl.DataFrame],
+) -> None:
+    for descending in ([True, False], [False, True], [True, True]):
+        for i in range(2):
+            assert_same(
+                lambda df, i=i, descending=descending: pl.align_frames(
+                    df.select("key", "text", "id"),
+                    df.gather_every(7).select("text", "key", "price"),
+                    on=["key", "text"],
+                    descending=descending,
+                )[i],
+                frames,
+            )
+
+
+def test_align_frames_with_invalid_keys(
+    frames: tuple[pl.DataFrame, pl.DataFrame],
+) -> None:
+    for df in frames:
+        with pytest.raises(ColumnNotFoundError):
+            pl.align_frames(df.select("id"), df.select("key"), on="id")
+        with pytest.raises(PolarsError):
+            pl.align_frames(df.select("id"), df.select(pl.col("id").cast(str)), on="id")
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"window_size": 1},
+        {"window_size": 10},
+        {"window_size": 10, "min_samples": 3},
+        {"window_size": 9, "min_samples": 1, "center": True},
+        {"window_size": 4, "weights": [1.0, 0.5, 2.0, 1.5]},
+        {"window_size": N + 5, "min_samples": 50},
+    ],
+)
+@pytest.mark.parametrize("column", ["ratio", "qty", "small"])
+def test_rolling_map(
+    frames: tuple[pl.DataFrame, pl.DataFrame], column: str, arguments: dict[str, Any]
+) -> None:
+    calls: list[list[Any]] = []
+
+    def function(s: pl.Series) -> Any:
+        calls[-1].append((len(s), s[0], s[-1]))
+        return s.max()
+
+    def rolling(df: pl.DataFrame) -> pl.DataFrame:
+        calls.append([])
+        return df.select(pl.col(column).head(5000).rolling_map(function, **arguments))
+
+    assert_same(rolling, frames)
+    # The function sees the same windows in the same order.
+    actual, expected = calls
+    assert str(actual) == str(expected)
+
+
+def test_rolling_map_with_queries_and_errors(
+    frames: tuple[pl.DataFrame, pl.DataFrame],
+) -> None:
+    def query(s: pl.Series) -> float:
+        return s.to_frame().lazy().select(pl.all().sum()).collect().item()
+
+    def fail(s: pl.Series) -> float:
+        if s[0] == frames[1]["price"][3000]:
+            msg = "no such window"
+            raise ValueError(msg)
+        return s.sum()
+
+    price = pl.col("price").rolling_map
+    assert_same(lambda df: df.head(500).select(price(query, 3)), frames)
+    assert_same(lambda df: df.lazy().select(price(query, 3)).collect(), frames)
+    for df in frames:
+        with pytest.raises((ComputeError, ValueError), match="no such window"):
+            df.select(price(fail, 3))
 
 
 @pytest.mark.parametrize("how", ["inner", "left", "right", "full", "semi", "anti"])

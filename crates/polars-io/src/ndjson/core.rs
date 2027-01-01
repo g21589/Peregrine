@@ -8,6 +8,7 @@ use polars_core::runtime::RAYON;
 use polars_core::utils::accumulate_dataframes_vertical;
 use polars_json::json::ordered::TapeGuide;
 use rayon::prelude::*;
+use simd_json::{BorrowedValue, Node, Tape};
 
 use crate::RowIndex;
 use crate::mmap::ReaderBytes;
@@ -184,15 +185,17 @@ fn parse_impl(
     scratch.json.clear();
     scratch.json.extend_from_slice(bytes);
     let n = scratch.json.len();
-    let parse_err = |e| polars_err!(ComputeError: "error parsing line: {}", e);
+    let mut tape = std::mem::replace(&mut scratch.tape, Tape(Vec::new())).reset();
+    simd_json::fill_tape(&mut scratch.json, &mut scratch.buffers, &mut tape)
+        .map_err(|e| polars_err!(ComputeError: "error parsing line: {}", e))?;
     let value = match guide {
-        Some(guide) => {
-            let tape = simd_json::to_tape_with_buffers(&mut scratch.json, &mut scratch.buffers)
-                .map_err(parse_err)?;
-            polars_json::json::ordered::tape_to_value(&tape, guide, ignore_errors)?
+        Some(guide) => polars_json::json::ordered::tape_to_value(&tape, guide, ignore_errors)?,
+        None if matches!(tape.0[0], Node::Object { .. }) => {
+            scratch.fields.add(&tape.0, buffers)?;
+            scratch.tape = tape.reset();
+            return Ok(n);
         },
-        None => simd_json::to_borrowed_value_with_buffers(&mut scratch.json, &mut scratch.buffers)
-            .map_err(parse_err)?,
+        None => polars_json::json::ordered::tape_to_default_value(&tape),
     };
     match value {
         simd_json::BorrowedValue::Object(value) => {
@@ -214,10 +217,84 @@ fn parse_impl(
     Ok(n)
 }
 
-#[derive(Default)]
 struct Scratch {
     json: Vec<u8>,
     buffers: simd_json::Buffers,
+    tape: Tape<'static>,
+    fields: Fields,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            json: Vec::new(),
+            buffers: Default::default(),
+            tape: Tape(Vec::new()),
+            fields: Default::default(),
+        }
+    }
+}
+
+/// Finds the values of the columns in the nodes of a line, without a map of the whole line.
+#[derive(Default)]
+struct Fields {
+    /// The keys of the last line, with the number of their column if there is one. Most lines have
+    /// the same keys in the same order.
+    keys: Vec<(PlSmallStr, Option<usize>)>,
+    /// The number of the node with the value of each column. No value is at the first node.
+    values: Vec<usize>,
+}
+
+impl Fields {
+    /// Adds the values of an object to the buffers.
+    fn add(
+        &mut self,
+        nodes: &[Node],
+        buffers: &mut PlIndexMap<BufferKey, Buffer>,
+    ) -> PolarsResult<()> {
+        let Node::Object { len, .. } = nodes[0] else {
+            unreachable!()
+        };
+        self.values.clear();
+        self.values.resize(buffers.len(), 0);
+        let mut i = 1;
+        for field in 0..len {
+            let Node::String(key) = nodes[i] else {
+                unreachable!("object keys are strings")
+            };
+            let column = match self.keys.get(field) {
+                Some((last, column)) if last.as_str() == key => *column,
+                _ => {
+                    let column = buffers.get_index_of(&BufferKey(key.into()));
+                    self.keys.truncate(field);
+                    self.keys.push((key.into(), column));
+                    column
+                },
+            };
+            // The first one counts if a key is there twice.
+            if let Some(column) = column
+                && self.values[column] == 0
+            {
+                self.values[column] = i + 1;
+            }
+            i += 2;
+            if let Node::Array { count, .. } | Node::Object { count, .. } = nodes[i - 1] {
+                i += count;
+            }
+        }
+
+        for (&i, buffer) in self.values.iter().zip(buffers.values_mut()) {
+            match nodes[i] {
+                _ if i == 0 => buffer.add_null(),
+                Node::Static(value) => buffer.add(&BorrowedValue::Static(value))?,
+                Node::String(value) => buffer.add(&BorrowedValue::from(value))?,
+                _ => buffer.add(&polars_json::json::ordered::nodes_to_default_value(
+                    &nodes[i..],
+                ))?,
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn json_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -226,9 +303,14 @@ pub fn json_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     // things we don't need since we use simd_json for them. Also, `serde_json::StreamDeserializer` has a more
     // ambitious goal: it wants to parse potentially *non-delimited* sequences of JSON values, while we know
     // our values are line-delimited. Turns out, custom splitting is very easy, and gives a very nice performance boost.
-    bytes
-        .split(|&byte| byte == b'\n')
-        .filter(|bytes| is_json_line(bytes))
+    let mut rest = Some(bytes);
+    let lines = std::iter::from_fn(move || {
+        let bytes = rest?;
+        let end = memchr::memchr(NEWLINE, bytes);
+        rest = end.map(|end| &bytes[end + 1..]);
+        Some(&bytes[..end.unwrap_or(bytes.len())])
+    });
+    lines.filter(|bytes| is_json_line(bytes))
 }
 
 #[inline]

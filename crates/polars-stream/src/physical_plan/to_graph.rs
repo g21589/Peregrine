@@ -2032,6 +2032,7 @@ fn to_graph_rec<'a>(
             descending,
             args,
             options,
+            has_few_intervals,
         } => {
             let args = args.clone();
             let options = options.clone();
@@ -2050,6 +2051,7 @@ fn to_graph_rec<'a>(
                     *descending,
                     args,
                     options,
+                    *has_few_intervals,
                 ),
                 [
                     (left_input_key, input_left.port),

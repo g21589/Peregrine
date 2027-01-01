@@ -1418,12 +1418,13 @@ sums of floats and what is computed from them (see
   `value_counts(sort=True)`. With a few groups that are not sorted, Polars often returns the
   same order each time on one computer, and another one on a computer with more or fewer cores.
   Peregrine does not follow that.
-- Where Polars leaves the row order open, it can differ if a DataFrame was not read into
-  memory. This affects rows with equal keys if `top_k` and `bottom_k` go by text or by a sorted
-  column, and joins on two columns that are both flagged as sorted. Pass `maintain_order="left"` to joins that rely on
-  it. A descending sort can order equal keys differently after `pl.concat` of several filtered
-  DataFrames that each have one row or none left. `df.select(pl.col("a").top_k(100))` and
-  `df["a"].top_k(100)` return the values in order, while Polars does that only for a few of them.
+- Where Polars leaves the row order open, it can differ if a DataFrame was not read into memory.
+  This affects rows with equal keys if `top_k` and `bottom_k` go by text or by a sorted column,
+  `join_where`, and joins on two columns that are both flagged as sorted. Pass
+  `maintain_order="left"` to joins that rely on it. A descending sort can order equal keys
+  differently after `pl.concat` of several filtered DataFrames that each have one row or none left.
+  `df.select(pl.col("a").top_k(100))` and `df["a"].top_k(100)` return the values in order, while
+  Polars does that only for a few of them.
 - The numbers that `to_physical` returns for a categorical column depend on the order in which
   categories are first seen. If several files are read, this can be another file than in Polars.
 - `reverse` keeps the type of a list column in which all lists are null. Polars makes it

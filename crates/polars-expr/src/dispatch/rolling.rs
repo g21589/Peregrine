@@ -175,15 +175,15 @@ pub(super) fn rolling_corr_cov(
     })
 }
 
+/// Returns the values of `rows`, and calls `f` only for the windows of these.
 pub fn rolling_map(
     c: &Column,
     rolling_options: RollingOptionsFixedWindow,
-    f: PlanCallback<Series, Series>,
+    f: &PlanCallback<Series, Series>,
+    rows: std::ops::Range<usize>,
 ) -> PolarsResult<Column> {
-    c.as_materialized_series()
-        .rolling_map(
-            &(|s: &Series| f.call(s.clone())?.strict_cast(s.dtype())) as &_,
-            rolling_options,
-        )
+    let call = |s: &Series| f.call(s.clone())?.strict_cast(s.dtype());
+    let s = c.as_materialized_series();
+    f.call_many(|| s.rolling_map(&call, rolling_options, rows))
         .map(Column::from)
 }

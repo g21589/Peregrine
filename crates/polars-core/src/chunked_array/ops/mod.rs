@@ -112,10 +112,12 @@ pub trait ChunkExplode {
 /// This likely is a bit slower than ChunkWindow
 #[cfg(feature = "rolling_window")]
 pub trait ChunkRollApply: AsRefDataType {
+    /// Returns the values of `rows`, and calls `f` only for the windows of these.
     fn rolling_map(
         &self,
         f: &dyn Fn(&Series) -> PolarsResult<Series>,
         options: RollingOptionsFixedWindow,
+        rows: std::ops::Range<usize>,
     ) -> PolarsResult<Series>
     where
         Self: Sized;

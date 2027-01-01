@@ -1393,6 +1393,8 @@ fn lower_ir_inner(
             #[cfg(feature = "iejoin")]
             let mut range_point_descending = None;
             #[cfg(feature = "iejoin")]
+            let mut has_few_intervals = false;
+            #[cfg(feature = "iejoin")]
             if args.how.is_range() {
                 use crate::nodes::joins::range_join;
 
@@ -1451,8 +1453,17 @@ fn lower_ir_inner(
                     }
                 }
 
+                let intervals = if left_is_point {
+                    input_right
+                } else {
+                    input_left
+                };
+                has_few_intervals = range_point_descending.is_none()
+                    && max_height(intervals, ir_arena)
+                        .is_some_and(|height| height <= range_join::MAX_FEW_INTERVALS);
+
                 // The streaming range join node needs its point side to be sorted
-                if range_point_descending.is_none() {
+                if range_point_descending.is_none() && !has_few_intervals {
                     let (input, on) = if left_is_point {
                         (&mut input_left, &left_on[0])
                     } else {
@@ -1679,6 +1690,7 @@ fn lower_ir_inner(
                                 descending,
                                 args: args.clone(),
                                 options: range_options,
+                                has_few_intervals,
                             },
                         ))
                     },
@@ -2464,6 +2476,23 @@ fn round_plan(
         ir_arena.replace(node, cache);
     }
     plan
+}
+
+/// The most rows that a DataFrame in memory has after some simple operations, or `None` if the rows
+/// come from somewhere else.
+#[cfg(feature = "iejoin")]
+fn max_height(mut node: Node, ir_arena: &Arena<IR>) -> Option<usize> {
+    loop {
+        node = match ir_arena.get(node) {
+            IR::DataFrameScan { df, .. } => return Some(df.height()),
+            IR::HStack { input, .. }
+            | IR::SimpleProjection { input, .. }
+            | IR::Filter { input, .. }
+            | IR::Slice { input, .. }
+            | IR::Sort { input, .. } => *input,
+            _ => return None,
+        }
+    }
 }
 
 /// The value range of each key that reads a column of `input`, see

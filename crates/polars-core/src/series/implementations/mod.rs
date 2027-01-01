@@ -215,8 +215,9 @@ macro_rules! impl_dyn_series {
                 &self,
                 _f: &dyn Fn(&Series) -> PolarsResult<Series>,
                 _options: RollingOptionsFixedWindow,
+                _rows: std::ops::Range<usize>,
             ) -> PolarsResult<Series> {
-                ChunkRollApply::rolling_map(&self.0, _f, _options).map(|ca| ca.into_series())
+                ChunkRollApply::rolling_map(&self.0, _f, _options, _rows).map(|ca| ca.into_series())
             }
 
             fn rename(&mut self, name: PlSmallStr) {

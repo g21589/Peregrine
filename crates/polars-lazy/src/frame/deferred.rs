@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[cfg(feature = "parquet")]
@@ -1164,6 +1165,10 @@ const MIN_WINDOW_ROWS: usize = 64 * 1024;
 const MAX_WINDOW_ROWS: usize = 1024 * 1024;
 const MAX_WINDOW_BYTES: usize = 32 << 20;
 
+/// How often a program can read parts all over the place before their columns are computed as a
+/// whole, see [`LazyFrame::in_parts`].
+const MAX_JUMPS: usize = 32;
+
 /// Plans that compute more are not run again for every operation on their result.
 const MAX_CHEAP_OPERATIONS: usize = 8;
 
@@ -2133,6 +2138,29 @@ impl LazyFrame {
         Ok(chunks(plan.lp_top, &plan.lp_arena, &plan.expr_arena))
     }
 
+    /// Divides the rows of this plan, which has this height, into blocks of at most `max_rows`.
+    ///
+    /// Reading some rows of a row group can take as long as reading all of them, so each block has
+    /// whole ones if these are not larger.
+    pub fn block_lengths(&self, height: usize, max_rows: usize) -> PolarsResult<Vec<usize>> {
+        let chunks = self.chunks()?;
+        let row_groups = chunks.values().next().filter(|lengths| {
+            lengths.iter().sum::<usize>() == height && lengths.iter().all(|n| *n <= max_rows)
+        });
+        let Some(row_groups) = row_groups else {
+            let starts = (0..height).step_by(max_rows);
+            return Ok(starts.map(|start| max_rows.min(height - start)).collect());
+        };
+        let mut blocks: Vec<usize> = Vec::new();
+        for n_rows in row_groups.iter().copied().filter(|n| *n > 0) {
+            match blocks.last_mut() {
+                Some(last) if *last + n_rows <= max_rows => *last += n_rows,
+                _ => blocks.push(n_rows),
+            }
+        }
+        Ok(blocks)
+    }
+
     /// The flags that the columns of the result have in the in-memory engine that tell whether they
     /// are sorted, or `None` if one is not known.
     pub fn sorted_flags(&mut self) -> PolarsResult<Option<Vec<IsSorted>>> {
@@ -2379,22 +2407,31 @@ impl LazyFrame {
         let mut derived = DerivedFrame::new(self.logical_plan, schema.clone(), contents);
         derived.order = Some(Arc::new(RowOrder::new(&rows)));
         derived.gathered = Some(lengths.iter().map(|n| *n as usize).collect());
-        if keep_flags && let Some(plan) = derived.optimized_plan() {
-            let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
-            let flags = schema.iter_names().filter_map(|name| {
-                let flag = sorted_flag(plan.lp_top, name, ir, exprs);
-                (flag != Some(IsSorted::Not))
-                    .then(|| (name.clone(), flag.map(OnceLock::from).unwrap_or_default()))
-            });
-            derived.sorted = Arc::new(flags.collect());
+        if keep_flags {
+            derived.sorted = derived.flags_of_plan();
         }
         drop(rows);
         release_unused_memory();
         scan_derived(Arc::new(derived), schema)
     }
 
+    /// Returns a plan that reads the rows of this one, which has this height, for a program that goes
+    /// through them [part](Self::part) by part. The columns of a part are read when they are used, and
+    /// not computed as a whole unless the program reads parts all over the place.
+    pub fn in_parts(mut self, height: usize) -> PolarsResult<LazyFrame> {
+        let schema = self.collect_schema()?;
+        let contents = DerivedColumns {
+            height: Some(height),
+            ..Default::default()
+        };
+        let mut derived = DerivedFrame::new(self.logical_plan, schema.clone(), contents);
+        derived.n_jumps = Some(AtomicUsize::new(0));
+        derived.sorted = derived.flags_of_plan();
+        scan_derived(Arc::new(derived), schema)
+    }
+
     /// Returns a plan that reads some of the rows of a plan from
-    /// [`in_order_of_groups`](Self::in_order_of_groups).
+    /// [`in_order_of_groups`](Self::in_order_of_groups) or [`in_parts`](Self::in_parts).
     ///
     /// Any number of these hardly take memory: what they read is kept for the one that was used
     /// last.
@@ -2937,7 +2974,11 @@ fn can_stream(node: &IR, plan: &IRPlan) -> bool {
                 && (deferred_height(input, ir, exprs).flatten()).is_some_and(|height| height != 1))
     };
     match node {
-        IR::Select { input, expr, .. } => expr.len() == 1 || is_broadcast_the_same(*input, expr),
+        IR::Select { input, expr, .. } => {
+            expr.len() == 1
+                || gathered_rows(expr, exprs).is_some()
+                || is_broadcast_the_same(*input, expr)
+        },
         IR::HStack {
             input, exprs: new, ..
         } => is_broadcast_the_same(*input, new),
@@ -3051,6 +3092,7 @@ fn stored_columns(
                 .map(|n| stored.swap_remove(&n).map(|c| (n, c)))
                 .collect()
         },
+        IR::Select { expr, .. } if gathered_rows(expr, exprs).is_some() => None,
         IR::Select { input, expr, .. } => {
             let keeps_rows = |e: &ExprIR| is_length_preserving_ae(e.node(), exprs);
             if !expr.iter().all(keeps_rows) {
@@ -3848,6 +3890,15 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
             // The height of the first can be unknown.
             deferred_height(*inputs.last()?, ir, exprs)
         },
+        IR::Select { input, expr, .. } if let Some((n, offset)) = gathered_rows(expr, exprs) => {
+            let is_simple = |e: &ExprIR| match exprs.get(e.node()) {
+                AExpr::Function { input: rows, .. } => all_simple(rows, *input),
+                _ => false,
+            };
+            expr.iter().all(is_simple).then_some(())?;
+            let height = deferred_height(*input, ir, exprs)?;
+            Some(height.map(|height| height.saturating_sub(offset).div_ceil(n)))
+        },
         IR::Select { input, expr, .. } => {
             // Without a column, the result has one row.
             let has_column = expr
@@ -3913,6 +3964,19 @@ fn deferred_height(node: Node, ir: &Arena<IR>, exprs: &Arena<AExpr>) -> Option<O
         },
         _ => None,
     }
+}
+
+/// Returns `n` and `offset` if this selects the same rows of all columns with `gather_every`.
+fn gathered_rows(new: &[ExprIR], exprs: &Arena<AExpr>) -> Option<(usize, usize)> {
+    let rows = |e: &ExprIR| match exprs.get(e.node()) {
+        AExpr::Function {
+            function: IRFunctionExpr::GatherEvery { n, offset },
+            ..
+        } if *n > 0 => Some((*n, *offset)),
+        _ => None,
+    };
+    let first = rows(new.first()?)?;
+    new.iter().all(|e| rows(e) == Some(first)).then_some(first)
 }
 
 /// Whether the functions of the last operation of a plan accept their parameters. Those of the
@@ -4436,6 +4500,9 @@ struct DerivedFrame {
     order: Option<Arc<RowOrder>>,
     /// If set, these are some of the rows of another [`DerivedFrame`], see [`LazyFrame::part`].
     part_of: Option<(Arc<dyn AnonymousScan>, Range<usize>)>,
+    /// Set if the plan runs for the rows that are read, and not for all rows, see
+    /// [`LazyFrame::in_parts`]. This is how often other rows were read than the next ones.
+    n_jumps: Option<AtomicUsize>,
     /// If set, Polars gathers the rows instead of leaving them where the plan has them. These are
     /// the lengths of the chunks that it makes: one for each group.
     gathered: Option<Arc<[usize]>>,
@@ -5224,6 +5291,7 @@ impl DerivedFrame {
             is_table: false,
             order: None,
             part_of: None,
+            n_jumps: None,
             gathered: None,
             sorted: Default::default(),
             schema,
@@ -5236,6 +5304,20 @@ impl DerivedFrame {
     fn optimized_plan(&self) -> Option<&IRPlan> {
         let optimize = || LazyFrame::from(self.plan.clone()).deferred_ir().ok();
         self.optimized.get_or_init(optimize).as_ref()
+    }
+
+    /// The flags of the columns that the plan can return sorted, see `sorted`.
+    fn flags_of_plan(&self) -> Arc<PlHashMap<PlSmallStr, OnceLock<IsSorted>>> {
+        let Some(plan) = self.optimized_plan() else {
+            return Default::default();
+        };
+        let (ir, exprs) = (&plan.lp_arena, &plan.expr_arena);
+        let flags = self.schema.iter_names().filter_map(|name| {
+            let flag = sorted_flag(plan.lp_top, name, ir, exprs);
+            (flag != Some(IsSorted::Not))
+                .then(|| (name.clone(), flag.map(OnceLock::from).unwrap_or_default()))
+        });
+        Arc::new(flags.collect())
     }
 
     /// Returns some rows of a part of this DataFrame, see [`LazyFrame::read_part`].
@@ -5268,6 +5350,9 @@ impl DerivedFrame {
                     .clamp(MIN_WINDOW_ROWS, MAX_WINDOW_ROWS)
                     .min((MAX_WINDOW_BYTES as f64 / row_width) as usize)
             } else {
+                if let Some(n_jumps) = self.n_jumps.as_ref().filter(|_| !last.is_empty()) {
+                    n_jumps.fetch_add(1, Ordering::Relaxed);
+                }
                 0
             };
             window.rows = if part.len() <= max_rows / 4 {
@@ -5329,6 +5414,21 @@ impl DerivedFrame {
 
     /// Returns some rows, in one chunk as Polars gathers them.
     fn read_rows(&self, rows: Range<usize>, schema: &Schema) -> PolarsResult<DataFrame> {
+        if let Some(n_jumps) = &self.n_jumps {
+            if let Some((_, stored)) = derived_frame(&self.plan) {
+                return stored.read_rows(rows, schema);
+            }
+            if n_jumps.load(Ordering::Relaxed) <= MAX_JUMPS {
+                let columns = schema.iter_names().cloned().map(column);
+                let mut df = LazyFrame::from(self.plan.clone())
+                    .slice((rows.start as i64, rows.len()))
+                    .select(columns.collect::<Vec<_>>())
+                    .with_optimizations(deferred_opt_flags(false))
+                    .collect()?;
+                df.rechunk_mut_par();
+                return Ok(df);
+            }
+        }
         let mut df = match self.select(schema)? {
             Collected::Plain(df) => df.slice((rows.start, rows.len())),
             Collected::Compressed(table) => table.read(rows, schema)?,

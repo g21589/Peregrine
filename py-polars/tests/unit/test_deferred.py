@@ -1920,6 +1920,114 @@ def test_many_slices(
         assert_frame_equal(actual, part)
 
 
+@pytest.mark.parametrize("n_rows", [1, 30, 100, 250, 999, 1000, 5000])
+@pytest.mark.parametrize(
+    "prepare",
+    [
+        lambda df: df,
+        lambda df: df.filter(pl.col("d") > 1),
+        lambda df: df.with_columns(b=pl.col("b") * 2, x=pl.col("a").cum_sum()),
+        lambda df: df.select("a", "b").sort("b"),
+        lambda df: pl.concat([df, df.head(150)]),
+        lambda df: df.head(10),
+        lambda df: df.clear(),
+    ],
+)
+def test_iter_slices(
+    any_path: Path,
+    df: pl.DataFrame,
+    prepare: Callable[[pl.DataFrame], pl.DataFrame],
+    n_rows: int,
+) -> None:
+    deferred, expected = prepare(read_any(any_path)), prepare(df)
+    slices = expected.iter_slices(n_rows)
+    for actual, part in zip(deferred.iter_slices(n_rows), slices, strict=True):
+        # The columns are read one by one.
+        assert actual["b"].equals(part["b"])
+        assert actual["a"].sum() == part["a"].sum()
+        assert_frame_equal(actual, part)
+
+    # All of them at once, and in any order.
+    parts, expected_parts = (
+        list(df.iter_slices(n_rows)) for df in (deferred, expected)
+    )
+    for i in np.random.default_rng(0).permutation(len(parts))[:200]:
+        assert_frame_equal(parts[i], expected_parts[i])
+    if parts:
+        assert_frame_equal(pl.concat(parts), expected)
+        some, expected_some = (
+            pl.concat([part.filter(pl.col("b") > 3) for part in some[::3]])
+            for some in (parts, expected_parts)
+        )
+        assert_frame_equal(some, expected_some)
+
+
+def test_iter_slices_of_a_dataframe_that_changes(path: Path, df: pl.DataFrame) -> None:
+    results = []
+    for frame in (pl.read_parquet(path), df.clone()):
+        slices = []
+        for i, part in enumerate(frame.iter_slices(300)):
+            if i == 1:
+                frame.insert_column(0, (pl.col("a") * 2).alias("new"))
+            slices.append(part)
+        results.append(slices)
+    for actual, expected in zip(*results, strict=True):
+        assert_frame_equal(actual, expected)
+
+
+def test_iter_slices_with_invalid_size(path: Path, df: pl.DataFrame) -> None:
+    for n_rows in (0, 1.5, None):
+        for frame in (df, pl.read_parquet(path)):
+            with pytest.raises((TypeError, ValueError)):
+                list(frame.iter_slices(n_rows))  # type: ignore[arg-type]
+    assert list(pl.read_parquet(path).iter_slices(-5)) == list(df.iter_slices(-5))
+
+
+@pytest.mark.parametrize("n", [1, 2, 7, 100, 1000, 5000])
+@pytest.mark.parametrize("offset", [0, 1, 99, 100, 999, 1000, 5000])
+def test_gather_every(any_path: Path, df: pl.DataFrame, n: int, offset: int) -> None:
+    deferred, expected = (df.gather_every(n, offset) for df in (read_any(any_path), df))
+    assert deferred.height == expected.height
+    for _ in range(3):
+        actual = deferred.select("b", x=pl.col("a") * 2)
+        assert_frame_equal(actual, expected.select("b", x=pl.col("a") * 2))
+    assert_frame_equal(deferred, expected)
+    filtered = read_any(any_path).filter(pl.col("b") > 3).gather_every(n, offset)
+    assert_frame_equal(filtered, df.filter(pl.col("b") > 3).gather_every(n, offset))
+
+
+def test_gather_every_is_deferred(path: Path, df: pl.DataFrame) -> None:
+    deferred = pl.read_parquet(path).gather_every(3, 5)
+    assert deferred._deferred is not None
+    assert "Parquet" in deferred._deferred._plan.explain()
+    with pytest.raises(InvalidOperationError, match="should be positive"):
+        pl.read_parquet(path).gather_every(0)
+
+
+def test_rows_are_not_counted_to_keep_a_result(
+    path: Path, df: pl.DataFrame, plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    def query(df: pl.DataFrame) -> list[pl.DataFrame]:
+        rows = df.filter(pl.col("c").str.contains("[1-9]"))
+        return [
+            rows.group_by("b", maintain_order=True).agg(pl.sum(name))
+            for name in ("a", "d", "a", "d")
+        ]
+
+    expected = query(df)
+
+    def height(self: _deferred.Deferred) -> int:
+        # This would take as long as the operation.
+        assert self._height is not None, "counted the rows"
+        return self._height
+
+    with plmonkeypatch.context() as patch:
+        patch.setattr(_deferred.Deferred, "height", property(height))
+        results = query(pl.read_parquet(path))
+    for actual, expected_result in zip(results, expected, strict=True):
+        assert_frame_equal(actual, expected_result)
+
+
 @pytest.mark.parametrize("read", [pl.read_parquet, pl.read_csv])
 def test_large_results_stay_compressed(
     tmp_path: Path, df: pl.DataFrame, read: Callable[..., pl.DataFrame]

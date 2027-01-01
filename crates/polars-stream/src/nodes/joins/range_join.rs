@@ -35,10 +35,78 @@ pub fn left_is_point<T>(left_on: &[T], right_on: &[T], args: &JoinArgs) -> bool 
 /// The size of the point rows from which on they are compressed.
 const MIN_COMPRESSED_BYTES: usize = 32 << 20;
 
+/// Up to this many intervals, comparing every point with all of them takes less time than sorting
+/// the points, and the points do not have to be kept.
+pub const MAX_FEW_INTERVALS: usize = 32;
+
 enum RangeJoinState {
     Build(BuildState),
     Probe(ProbeState),
+    /// Collects the interval rows, if there are only a few.
+    BuildFew(Mutex<Vec<(MorselSeq, DataFrame)>>),
+    ProbeFew(Vec<Interval>),
     Done,
+}
+
+/// An interval row whose keys are not null.
+struct Interval {
+    /// The keys, with a single value.
+    lower: Option<Series>,
+    upper: Option<Series>,
+    /// Without the temporary key columns.
+    row: DataFrame,
+}
+
+impl Interval {
+    fn finish(
+        morsels: Vec<(MorselSeq, DataFrame)>,
+        params: &RangeJoinParams,
+    ) -> PolarsResult<Vec<Self>> {
+        let mut morsels = morsels;
+        morsels.sort_by_key(|(seq, _)| *seq);
+        let mut intervals = Vec::new();
+        for (_, df) in morsels {
+            let mut df = params.without_null_intervals(df)?;
+            let key = |name: Option<&PlSmallStr>| -> PolarsResult<Option<Series>> {
+                name.map(|name| Ok(df.column(name)?.as_materialized_series().clone()))
+                    .transpose()
+            };
+            let (lower, upper) = (key(params.lower_key_col())?, key(params.upper_key_col())?);
+            params.drop_interval_keys(&mut df)?;
+            intervals.extend((0..df.height()).map(|i| {
+                let value = |key: &Series| key.slice((i, 1));
+                Self {
+                    lower: lower.as_ref().map(value),
+                    upper: upper.as_ref().map(value),
+                    row: df.slice((i, 1)),
+                }
+            }));
+        }
+        Ok(intervals)
+    }
+
+    /// The points that are in this interval.
+    fn contains(&self, points: &Series, params: &RangeJoinParams) -> PolarsResult<BooleanChunked> {
+        let lower = self.lower.as_ref().map(|lower| {
+            if is_inclusive(params.lower_op.unwrap()) {
+                points.gt_eq(lower)
+            } else {
+                points.gt(lower)
+            }
+        });
+        let upper = self.upper.as_ref().map(|upper| {
+            if is_inclusive(params.upper_op.unwrap()) {
+                points.lt_eq(upper)
+            } else {
+                points.lt(upper)
+            }
+        });
+        match (lower, upper) {
+            (Some(lower), Some(upper)) => Ok(lower? & upper?),
+            (Some(mask), None) | (None, Some(mask)) => mask,
+            (None, None) => unreachable!(),
+        }
+    }
 }
 
 /// The point rows of a morsel that have a key.
@@ -235,6 +303,42 @@ impl RangeJoinParams {
     fn upper_key_col(&self) -> Option<&PlSmallStr> {
         self.upper_tmp_key_col.as_ref().or(self.upper_on.as_ref())
     }
+
+    /// Range join is always an INNER join, so this removes the rows with nulls.
+    fn without_null_intervals(&self, df: DataFrame) -> PolarsResult<DataFrame> {
+        let mut acc: Option<BooleanChunked> = None;
+        for c in [self.lower_key_col(), self.upper_key_col()]
+            .into_iter()
+            .flatten()
+        {
+            let mask = df.column(c)?.is_not_null();
+            acc = Some(match acc {
+                Some(ca) => ca.bitand(mask),
+                None => mask,
+            });
+        }
+        df.filter(&acc.unwrap())
+    }
+
+    fn drop_interval_keys(&self, df: &mut DataFrame) -> PolarsResult<()> {
+        for col in [&self.lower_tmp_key_col, &self.upper_tmp_key_col]
+            .into_iter()
+            .flatten()
+        {
+            df.drop_in_place(col)?;
+        }
+        Ok(())
+    }
+
+    /// Puts the columns of matching rows next to each other.
+    fn join(&self, points: DataFrame, intervals: DataFrame) -> PolarsResult<DataFrame> {
+        let suffix = self.args.suffix.clone();
+        if self.left_is_point {
+            _finish_join(points, intervals, suffix)
+        } else {
+            _finish_join(intervals, points, suffix)
+        }
+    }
 }
 
 impl RangeJoinNode {
@@ -249,6 +353,7 @@ impl RangeJoinNode {
         descending: bool,
         args: JoinArgs,
         options: IEJoinOptions,
+        has_few_intervals: bool,
     ) -> Self {
         let left_is_point = left_is_point(&left_on, &right_on, &args);
         let ops_n = if options.operator2.is_some() { 2 } else { 1 };
@@ -345,10 +450,12 @@ impl RangeJoinNode {
             descending,
             args,
         };
-        RangeJoinNode {
-            state: RangeJoinState::Build(BuildState::default()),
-            params,
-        }
+        let state = if has_few_intervals {
+            RangeJoinState::BuildFew(Default::default())
+        } else {
+            RangeJoinState::Build(BuildState::default())
+        };
+        RangeJoinNode { state, params }
     }
 }
 
@@ -361,7 +468,9 @@ impl ComputeNode for RangeJoinNode {
         match self.state {
             RangeJoinState::Build(_) => NodeMemoryUsage::Accumulating,
             RangeJoinState::Probe(_) => NodeMemoryUsage::HoldingUntilDone,
-            RangeJoinState::Done => NodeMemoryUsage::Bounded,
+            RangeJoinState::BuildFew(_) | RangeJoinState::ProbeFew(_) | RangeJoinState::Done => {
+                NodeMemoryUsage::Bounded
+            },
         }
     }
 
@@ -378,36 +487,47 @@ impl ComputeNode for RangeJoinNode {
             true => (recv0, recv1),
             false => (recv1, recv0),
         };
+        let (build, probe) = match self.state {
+            RangeJoinState::BuildFew(_) | RangeJoinState::ProbeFew(_) => (interval, point),
+            _ => (point, interval),
+        };
 
         if send[0] == PortState::Done {
             self.state = RangeJoinState::Done;
         }
 
-        if let RangeJoinState::Build(build) = &mut self.state
-            && point[0] == PortState::Done
-        {
-            self.state = RangeJoinState::Probe(build.finish(&self.params)?);
+        if build[0] == PortState::Done {
+            match &mut self.state {
+                RangeJoinState::Build(points) => {
+                    self.state = RangeJoinState::Probe(points.finish(&self.params)?);
+                },
+                RangeJoinState::BuildFew(morsels) => {
+                    let intervals = Interval::finish(mem::take(morsels.get_mut()), &self.params)?;
+                    self.state = RangeJoinState::ProbeFew(intervals);
+                },
+                _ => {},
+            }
         }
 
-        if let RangeJoinState::Probe(_) = &self.state
-            && interval[0] == PortState::Done
+        if let RangeJoinState::Probe(_) | RangeJoinState::ProbeFew(_) = &self.state
+            && probe[0] == PortState::Done
         {
             self.state = RangeJoinState::Done;
         }
 
         match self.state {
-            RangeJoinState::Build(_) => {
-                point[0] = PortState::Ready;
-                interval[0] = PortState::Blocked;
+            RangeJoinState::Build(_) | RangeJoinState::BuildFew(_) => {
+                build[0] = PortState::Ready;
+                probe[0] = PortState::Blocked;
                 send[0] = PortState::Blocked;
             },
-            RangeJoinState::Probe(_) => {
-                point[0] = PortState::Done;
-                mem::swap(&mut interval[0], &mut send[0]);
+            RangeJoinState::Probe(_) | RangeJoinState::ProbeFew(_) => {
+                build[0] = PortState::Done;
+                mem::swap(&mut probe[0], &mut send[0]);
             },
             RangeJoinState::Done => {
-                point[0] = PortState::Done;
-                interval[0] = PortState::Done;
+                build[0] = PortState::Done;
+                probe[0] = PortState::Done;
                 send[0] = PortState::Done;
             },
         }
@@ -455,14 +575,88 @@ impl ComputeNode for RangeJoinNode {
                     })
                 }));
             },
+            RangeJoinState::BuildFew(morsels) => {
+                assert!(recv_ports[point_idx].is_none());
+                let morsels = &*morsels;
+                let receivers = recv_ports[interval_idx].take().unwrap().parallel();
+                join_handles.extend(receivers.into_iter().map(|mut recv| {
+                    scope.spawn_task(TaskPriority::High, async move {
+                        while let Ok(morsel) = recv.recv().await {
+                            let seq = morsel.seq();
+                            let df = morsel.into_df().await;
+                            morsels.lock().push((seq, df));
+                        }
+                        Ok(())
+                    })
+                }));
+            },
+            RangeJoinState::ProbeFew(intervals) => {
+                assert!(recv_ports[interval_idx].is_none());
+                let intervals = intervals.as_slice();
+                let recv = recv_ports[point_idx].take().unwrap().parallel();
+                let send = send_ports[0].take().unwrap().parallel();
+                join_handles.extend(Iterator::zip(recv.into_iter(), send).map(|(recv, send)| {
+                    scope.spawn_task(TaskPriority::High, async move {
+                        compare_with_few_task(recv, send, intervals, params).await
+                    })
+                }));
+            },
             RangeJoinState::Done => unreachable!(),
         }
     }
 }
 
+/// Compares the points of every morsel with all intervals.
+async fn compare_with_few_task(
+    mut recv: PortReceiver,
+    mut send: PortSender,
+    intervals: &[Interval],
+    params: &RangeJoinParams,
+) -> PolarsResult<()> {
+    let ideal_morsel_size = get_ideal_morsel_size();
+    let wait_group = WaitGroup::default();
+    while let Ok(morsel) = recv.recv().await {
+        let (points, seq, st, _) = morsel.into_inner();
+        let mut points = points.into_df().await;
+        let key = points.column(params.point_key_col())?;
+        let key = key.as_materialized_series().clone();
+        if let Some(col) = &params.point_tmp_key_col {
+            points.drop_in_place(col)?;
+        }
+        let mut output: Option<DataFrame> = None;
+        for (i, interval) in intervals.iter().enumerate() {
+            let points = points.filter_seq(&interval.contains(&key, params)?)?;
+            if points.height() > 0 {
+                let rows = interval.row.new_from_index(0, points.height());
+                let joined = params.join(points, rows)?;
+                match &mut output {
+                    Some(output) => {
+                        output.vstack_mut_owned(joined)?;
+                    },
+                    None => output = Some(joined),
+                }
+            }
+            let is_last = i + 1 == intervals.len();
+            if let Some(mut df) = output.take_if(|df| is_last || df.height() >= ideal_morsel_size) {
+                df.rechunk_mut();
+                let mut morsel = Morsel::new_unregistered(df, seq, st.clone());
+                morsel.set_consume_token(wait_group.token());
+                if send.send(morsel).await.is_err() {
+                    return Ok(());
+                }
+                wait_group.wait().await;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_inclusive(op: InequalityOperator) -> bool {
+    matches!(op, InequalityOperator::GtEq | InequalityOperator::LtEq)
+}
+
 fn op_to_sss<const IS_LOWER: bool>(op: InequalityOperator) -> SearchSortedSide {
-    let is_inclusive = matches!(op, InequalityOperator::GtEq | InequalityOperator::LtEq);
-    if IS_LOWER == is_inclusive {
+    if IS_LOWER == is_inclusive(op) {
         SearchSortedSide::Left
     } else {
         SearchSortedSide::Right
@@ -501,19 +695,7 @@ async fn compute_and_emit_task(
         let (interval_sf, seq, st, _) = morsel.into_inner();
         let interval_df = interval_sf.into_df().await;
 
-        // Range join is always an INNER join, so remove nulls first
-        let mut acc: Option<BooleanChunked> = None;
-        for c in [params.lower_key_col(), params.upper_key_col()]
-            .into_iter()
-            .flatten()
-        {
-            let mask = interval_df.column(c)?.is_not_null();
-            acc = Some(match acc {
-                Some(ca) => ca.bitand(mask),
-                None => mask,
-            });
-        }
-        let mut interval_df = interval_df.filter(&acc.unwrap())?;
+        let mut interval_df = params.without_null_intervals(interval_df)?;
 
         let find_bounds = |bound_key_col: Option<&PlSmallStr>, sss: Option<SearchSortedSide>| {
             bound_key_col
@@ -541,12 +723,7 @@ async fn compute_and_emit_task(
         };
 
         // The temporary key columns are only read for the bounds above.
-        for col in [&params.lower_tmp_key_col, &params.upper_tmp_key_col]
-            .into_iter()
-            .flatten()
-        {
-            interval_df.drop_in_place(col)?;
-        }
+        params.drop_interval_keys(&mut interval_df)?;
 
         for (row_idx, (start, end)) in
             Iterator::zip(starts.into_no_null_iter(), ends.into_no_null_iter()).enumerate()
@@ -609,11 +786,7 @@ async fn freeze_builders_and_emit(
     let results_point = builder_point.freeze_reset();
     let results_interval = builder_interval.freeze_reset();
 
-    let output = if params.left_is_point {
-        _finish_join(results_point, results_interval, params.args.suffix.clone())?
-    } else {
-        _finish_join(results_interval, results_point, params.args.suffix.clone())?
-    };
+    let output = params.join(results_point, results_interval)?;
 
     let mut morsel = Morsel::new_unregistered(output, seq, st);
     if let Some(wt) = wt {

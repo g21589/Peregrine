@@ -291,6 +291,19 @@ impl<Args: PlanCallbackArgs, Out: PlanCallbackOut> PlanCallback<Args, Out> {
         }
     }
 
+    /// Runs something that calls this many times in one thread.
+    ///
+    /// Without this, a thread that Python has not started gets a new state for each call, which can
+    /// take longer than the call.
+    pub fn call_many<T: Send>(&self, run: impl FnOnce() -> T + Send) -> T {
+        match self {
+            // The lock is free between the calls.
+            #[cfg(feature = "python")]
+            Self::Python(_) => pyo3::Python::attach(|py| py.detach(run)),
+            Self::Rust(_) => run(),
+        }
+    }
+
     #[cfg(feature = "python")]
     pub fn new_python(pyfn: polars_utils::python_function::PythonFunction) -> Self {
         Self::Python(SpecialEq::new(Arc::new(pyfn)))

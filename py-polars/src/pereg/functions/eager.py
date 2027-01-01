@@ -807,8 +807,14 @@ def _alignment_join(
     how: JoinStrategy = "full",
     descending: bool | Sequence[bool] = False,
     eager: bool = False,
+    sort_inputs: bool = False,
 ) -> LazyFrame:
-    """Create a single master frame with all rows aligned on the common key values."""
+    """
+    Create a single master frame with all rows aligned on the common key values.
+
+    With `sort_inputs`, the engine need not keep a whole input to join it. The result is
+    the same, as rows with the same key stay in the same order.
+    """
     # Each output selects from the full join plan, multiplying optimizer work.
     # Collapse large plans at a heuristic threshold.
     post_align_collect = len(idx_frames) >= 250
@@ -818,6 +824,11 @@ def _alignment_join(
         idx_y: tuple[int, LazyFrame],
     ) -> tuple[int, LazyFrame]:
         (_, x), (y_idx, y) = idx_x, idx_y
+        if sort_inputs:
+            x, y = (
+                lf.sort(align_on, descending=descending, maintain_order=True)
+                for lf in (x, y)
+            )
         return y_idx, x.join(
             y,
             how=how,
@@ -1006,7 +1017,16 @@ def align_frames(
     # we just select out the columns representing the component frames)
     idx_frames = [(idx, frame.lazy()) for idx, frame in enumerate(frames)]  # type: ignore[union-attr]
     alignment_frame = _alignment_join(
-        *idx_frames, align_on=align_on, how=how, descending=descending, eager=eager
+        *idx_frames,
+        align_on=align_on,
+        how=how,
+        descending=descending,
+        eager=eager,
+        sort_inputs=(
+            eager
+            and how in {"full", "left", "right", "inner"}
+            and _deferred.has_sortable_keys(frames, align_on)  # type: ignore[arg-type]
+        ),
     )
     one_by_one = eager and _deferred.in_use()
     if one_by_one:

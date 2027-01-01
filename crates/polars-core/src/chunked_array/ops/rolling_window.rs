@@ -82,13 +82,14 @@ mod inner_mod {
             &self,
             f: &dyn Fn(&Series) -> PolarsResult<Series>,
             mut options: RollingOptionsFixedWindow,
+            rows: std::ops::Range<usize>,
         ) -> PolarsResult<Series> {
             check_input(options.window_size, options.min_samples)?;
 
             let ca = self.rechunk();
             if options.weights.is_some() && !self.dtype().is_float() {
                 let s = self.cast_with_options(&DataType::Float64, CastOptions::NonStrict)?;
-                return s.rolling_map(f, options);
+                return s.rolling_map(f, options, rows);
             }
 
             options.window_size = std::cmp::min(self.len(), options.window_size);
@@ -99,7 +100,7 @@ mod inner_mod {
             let ptr = ca.chunks[0].as_mut() as *mut dyn Array as *mut PrimitiveArray<T::Native>;
             let mut series_container = ca.into_series();
 
-            let mut builder = PrimitiveChunkedBuilder::<T>::new(self.name().clone(), self.len());
+            let mut builder = PrimitiveChunkedBuilder::<T>::new(self.name().clone(), rows.len());
 
             if let Some(weights) = options.weights {
                 let weights_series =
@@ -107,7 +108,7 @@ mod inner_mod {
 
                 let weights_series = weights_series.cast(self.dtype()).unwrap();
 
-                for idx in 0..len {
+                for idx in rows {
                     let (start, size) = window_edges(idx, len, options.window_size, options.center);
 
                     if size < options.min_samples {
@@ -166,7 +167,7 @@ mod inner_mod {
 
                 Ok(builder.finish().into_series())
             } else {
-                for idx in 0..len {
+                for idx in rows {
                     let (start, size) = window_edges(idx, len, options.window_size, options.center);
 
                     if size < options.min_samples {

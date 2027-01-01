@@ -907,6 +907,20 @@ impl PyLazyFrame {
         py.enter_polars(|| ldf.is_flagged_as_sorted(&name.into()))
     }
 
+    /// See [`LazyFrame::block_lengths`].
+    #[cfg(feature = "streaming")]
+    fn block_lengths(&self, height: usize, max_rows: usize) -> PyResult<Vec<usize>> {
+        let lengths = self.ldf.read().block_lengths(height, max_rows);
+        Ok(lengths.map_err(PyPolarsErr::from)?)
+    }
+
+    /// See [`LazyFrame::in_parts`].
+    #[cfg(feature = "streaming")]
+    fn in_parts(&self, height: usize) -> PyResult<Self> {
+        let ldf = self.ldf.read().clone().in_parts(height);
+        Ok(ldf.map_err(PyPolarsErr::from)?.into())
+    }
+
     /// See [`LazyFrame::part`].
     #[cfg(feature = "streaming")]
     fn part(&self, offset: usize, length: usize) -> PyResult<Self> {
