@@ -141,6 +141,8 @@ mod temporal;
 mod trigonometry;
 
 pub use groups_dispatch::drop_items;
+#[cfg(feature = "rolling_window")]
+pub use rolling::rolling_map;
 pub use shift_and_fill::shift_and_fill;
 
 /// `input` and `expr_arena` let a function pick a variant based on its arguments, e.g. a
@@ -257,7 +259,11 @@ pub fn function_expr_to_udf(
                     )
                 },
                 Map(f) => {
-                    map!(rolling::rolling_map, options.clone(), f.clone())
+                    let (options, f) = (options.clone(), f.clone());
+                    let f = move |c: &mut [Column]| {
+                        rolling::rolling_map(&c[0], options.clone(), &f, 0..c[0].len())
+                    };
+                    SpecialEq::new(Arc::new(f))
                 },
             }
         },

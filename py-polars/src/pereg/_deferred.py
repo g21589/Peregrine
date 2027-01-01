@@ -13,9 +13,9 @@ been read at once:
   are computed and kept, unless computing them again takes hardly longer than reading
   them. The columns of files are kept once reading them again has cost as much as
   reading the files.
-* A program that takes many small slices, as when it goes through the rows, gets them
-  from a larger slice that is kept. If it takes them all over the place, the contents
-  are read into memory.
+* A program that takes many small slices, as when it goes through the rows, gets slices
+  that read a column when it is used, together with the next rows of that column. If it
+  takes them all over the place, the contents are read into memory.
 * Anything that needs the contents themselves reads them into memory.
 """
 
@@ -58,7 +58,7 @@ from pereg.meta import get_index_type
 from pereg.selectors import expand_selector
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator
+    from collections.abc import Callable, Collection, Iterable, Iterator
 
     from pereg import DataFrame, DataType, Expr, LazyFrame, Schema, Series
     from pereg._plr import PyDataFrame, PyLazyFrame
@@ -85,10 +85,11 @@ MAX_COMPRESSION = 100
 MAX_SLICES = 4
 MAX_SLICE_ROWS = 10_000
 
-# After that, small slices are taken from a window of the contents that is kept, of this
-# size in bytes, without variable-size data.
+# After that, slices of up to half this size in bytes, without variable-size data, are a
+# `Part`. The rows are divided into windows of this size.
 WINDOW_SIZE = 32 * 1024 * 1024
-# Windows that are not next to the last one, before all contents are kept.
+# Slices that are not in the window of the last one or next to it, before all contents
+# are kept.
 MAX_JUMPS = 32
 
 # The engine holds this many rows at a time to reverse them.
@@ -171,8 +172,10 @@ class Deferred:
         self._n_small_slices = 0
         self._n_jumps = 0
         self._n_gathers = 0
-        # Some of the rows. All windows have the same number of rows, and are numbered.
-        self._window: tuple[int, DataFrame] | None = None
+        # The number of the window that the last small slice was in.
+        self._window: int | None = None
+        # The plan that small slices are parts of.
+        self._parts: LazyFrame | None = None
         # How often each column was read, and the columns that are kept.
         self._n_reads: dict[str, int] = {}
         self._columns: dict[str, Series] = {}
@@ -213,7 +216,7 @@ class Deferred:
                     # See `match_chunks`.
                     self._plan._ldf.match_all_chunks(contents)
                 self._contents = contents
-                self._window = None
+                self._parts = None
                 self._columns.clear()
             return self._contents
 
@@ -236,12 +239,20 @@ class Deferred:
         to be read too, so most of them have to be kept.
         """
         if self._is_cheap is None:
-            self._is_cheap = all(
-                height is not None
-                and (source_height := plan._ldf.height_if_cheap()) is not None
-                and 2 * height >= source_height
-                for plan, height in self._inputs or [(self._plan, self.height)]
-            )
+            heights = [
+                (plan._ldf.height_if_cheap(), height)
+                for plan, height in self._inputs or [(self._plan, self._height)]
+            ]
+            if any(source_height is None for source_height, _ in heights):
+                self._is_cheap = False
+            else:
+                if self._inputs is None:
+                    # Counting the rows can take long, so do it only if it matters.
+                    heights = [(heights[0][0], self.height)]
+                self._is_cheap = all(
+                    height is not None and 2 * height >= source_height
+                    for source_height, height in heights
+                )
         return self._is_cheap
 
     def _derive(self) -> None:
@@ -315,8 +326,8 @@ class Deferred:
 
     def slice(self, offset: int, length: int | None) -> DataFrame:
         with self._lock:
-            if (rows := self._slice_window(offset, length)) is not None:
-                return rows
+            if (part := self._small_slice(offset, length)) is not None:
+                return part
             plan = self._plan
             if self._contents is not None or self._computed_columns is None:
                 self._n_slices += 1
@@ -365,8 +376,8 @@ class Deferred:
             return None
         return parts[0] if len(parts) == 1 else _concat_plans(parts)
 
-    def _slice_window(self, offset: int, length: int | None) -> DataFrame | None:
-        """Return a small slice if the program has taken many of them."""
+    def _small_slice(self, offset: int, length: int | None) -> DataFrame | None:
+        """Return a slice that is not read yet if the program has taken many of them."""
         if self._contents is not None or length is None:
             return None
         n_rows = int(WINDOW_SIZE / max(_row_width(self.schema), 1))
@@ -380,28 +391,29 @@ class Deferred:
         start = max(start, 0)
         if start >= stop:
             return None
+        window = start // n_rows
+        if self._window is not None and abs(self._window - window) > 1:
+            self._n_jumps += 1
+            if self._n_jumps > MAX_JUMPS:
+                return wrap_df(self.contents()).slice(start, stop - start)
+        self._window = window
+        if (parts := self.in_parts()) is None:
+            return None
+        return frame(Part(parts, self.schema, start, stop - start, self._plan))
 
-        numbers = range(start // n_rows, (stop - 1) // n_rows + 1)
-        parts = {}
-        # The window that is here comes first, as the next one replaces it.
-        is_last = self._window is not None and self._window[0] == numbers[-1]
-        for number in reversed(numbers) if is_last else numbers:
-            if self._window is None or self._window[0] != number:
-                if self._window is not None and abs(self._window[0] - number) > 1:
-                    self._n_jumps += 1
-                    if self._n_jumps > MAX_JUMPS:
-                        return wrap_df(self.contents()).slice(start, stop - start)
-                # Free the last one first.
-                self._window = None
-                window = run(self.plan().slice(number * n_rows, n_rows))
-                self._window = (number, window.rechunk())
-            first = max(start - number * n_rows, 0)
-            last = min(stop - number * n_rows, n_rows)
-            parts[number] = self._window[1].slice(first, last - first)
-        if len(parts) == 1:
-            return parts[numbers[0]]
-        first_part, last_part = (parts[number] for number in numbers)
-        return first_part.vstack(last_part).rechunk()
+    def in_parts(self) -> LazyFrame | None:
+        """
+        Return the plan that a `Part` of the contents reads.
+
+        Returns `None` if the contents are in memory.
+        """
+        with self._lock:
+            if self._parts is None:
+                plan = self.reusable_plan()
+                if self._contents is not None:
+                    return None
+                self._parts = wrap_ldf(plan._ldf.in_parts(self.height))
+            return self._parts
 
     def estimated_size(self) -> int:
         """Return the size of the contents in memory, reading a few rows at a time."""
@@ -496,14 +508,23 @@ class Part(Deferred):
 
     A column is read when it is used. It is kept until the program uses another part of
     the same DataFrame, so that many parts do not take memory.
+
+    `source` is a plan with the same rows as `whole` for operations that read many
+    parts, if there is a better one.
     """
 
     def __init__(
-        self, whole: LazyFrame, schema: Schema, offset: int, length: int
+        self,
+        whole: LazyFrame,
+        schema: Schema,
+        offset: int,
+        length: int,
+        source: LazyFrame | None = None,
     ) -> None:
         super().__init__(whole, length, None)
         self._schema = schema
         self._whole = whole._ldf
+        self._source = whole if source is None else source
         self._rows = (offset, length)
 
     @property
@@ -538,7 +559,7 @@ class Part(Deferred):
     def concat_inputs(self) -> list[tuple[LazyFrame, int | None]]:
         # The result is not a part, so it can only read the rows time and again.
         offset, length = self._rows
-        return [(wrap_ldf(self._whole).slice(offset, length), length)]
+        return [(self._source.slice(offset, length), length)]
 
     def with_next(self, other: Part) -> Part | None:
         """Return the rows of both parts if the other one follows this one."""
@@ -547,7 +568,8 @@ class Part(Deferred):
         if self._whole is not other._whole or offset + length != next_offset:
             return None
         whole = wrap_ldf(self._whole)
-        return Part(whole, self.schema, offset, length + next_length)
+        length += next_length
+        return Part(whole, self.schema, offset, length, self._source)
 
     def column(self, name: str) -> Series:
         if name not in self.schema:
@@ -894,12 +916,13 @@ def reverse(df: DataFrame) -> DataFrame | None:
         return None
     plan = deferred.reusable_plan()
     # The engine reverses all rows that it gets at once.
-    ends = range(df.height, 0, -REVERSED_ROWS)
-    parts = [
-        plan.slice(max(end - REVERSED_ROWS, 0), min(REVERSED_ROWS, end)).reverse()
-        for end in ends
-    ]
-    return run_and_keep(_concat_plans(parts))
+    end = df.height
+    parts = []
+    for length in reversed(plan._ldf.block_lengths(df.height, REVERSED_ROWS)):
+        end -= length
+        parts.append((plan.slice(end, length).reverse(), length))
+    plan = _concat_plans([part for part, _ in parts])
+    return frame(Deferred(plan, df.height, None, inputs=[*parts]))
 
 
 def equals(df: DataFrame, other: DataFrame, *, null_equal: bool) -> bool | None:
@@ -1165,15 +1188,54 @@ def _stack_groups(dfs: list[DataFrame]) -> DataFrame:
 def parts(df: DataFrame, lengths: Series) -> Iterator[DataFrame]:
     """Divide the rows of a DataFrame from `sort_by_group` into groups."""
     assert df._deferred is not None
-    plan, schema = df._deferred._plan, df.schema
+    plan = df._deferred._plan
+    return _parts(plan, plan, df.schema, lengths)
+
+
+def _parts(
+    plan: LazyFrame, source: LazyFrame, schema: Schema, lengths: Iterable[int]
+) -> Iterator[DataFrame]:
     max_rows = MAX_PART_SIZE / max(_row_width(schema), 1)
     offset = 0
     for length in lengths:
         if length <= max_rows:
-            yield frame(Part(plan, schema, offset, length))
+            yield frame(Part(plan, schema, offset, length, source))
         else:
-            yield frame(Deferred(plan.slice(offset, length), length, None))
+            yield frame(Deferred(source.slice(offset, length), length, None))
         offset += length
+
+
+def iter_slices(df: DataFrame, n_rows: int) -> Iterator[DataFrame] | None:
+    """
+    Divide the rows of a deferred DataFrame into slices with `n_rows` rows.
+
+    The columns of a slice are read when they are used. Returns `None` if the caller has
+    to do this.
+    """
+    if (
+        (deferred := df._deferred) is None
+        or isinstance(deferred, Part)
+        or deferred._contents is not None
+        or not isinstance(n_rows, int)
+        or not 0 < n_rows < df.height
+        or not df.columns
+        or (plan := deferred.in_parts()) is None
+    ):
+        return None
+    height = df.height
+    offsets = range(0, height, n_rows)
+    lengths = (min(n_rows, height - offset) for offset in offsets)
+    parts = _parts(plan, deferred._plan, df.schema, lengths)
+
+    def slices() -> Iterator[DataFrame]:
+        for offset in offsets:
+            # The program may change the DataFrame in place on the way.
+            if df._deferred is deferred:
+                yield next(parts)
+            else:
+                yield df.slice(offset, n_rows)
+
+    return slices()
 
 
 def _distinct_rows(
@@ -1447,6 +1509,19 @@ def join_order(
             is_shorter = not _has_rows(left, right.height)
         return "right_left" if is_shorter else "left_right"
     return None
+
+
+def has_sortable_keys(dfs: Sequence[DataFrame], keys: Sequence[str]) -> bool:
+    """Return whether an input is deferred, and all have keys of simple types."""
+
+    def is_simple(dtype: DataType | None) -> bool:
+        return dtype is not None and (
+            dtype.is_numeric() or dtype.is_temporal() or dtype == String
+        )
+
+    return any(df._deferred is not None for df in dfs) and all(
+        is_simple(df.schema.get(key)) for df in dfs for key in keys
+    )
 
 
 def with_stored_inputs(

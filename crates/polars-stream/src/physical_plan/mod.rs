@@ -100,7 +100,7 @@ use crate::nodes::io_sources::multi_scan::components::forbid_extra_columns::Forb
 use crate::nodes::io_sources::multi_scan::components::projection::builder::ProjectionBuilder;
 use crate::nodes::io_sources::multi_scan::reader_interface::builder::FileReaderBuilder;
 use crate::nodes::partitioned_distinct::DistinctOutput;
-use crate::nodes::rolling_fixed_window::RollingFixedWindow;
+use crate::nodes::rolling_fixed_window::{RollingFixedWindow, RollingFunction};
 use crate::nodes::rows_per_group::RowsPerGroup;
 use crate::nodes::sort::SortOutput;
 use crate::nodes::sort::quantile::Quantiles;
@@ -407,7 +407,7 @@ pub enum PhysNodeKind {
     /// on the rows in its `window`.
     RollingFixedWindowFunction {
         input: PhysStream,
-        func: Arc<dyn ColumnsUdf>,
+        func: RollingFunction,
         window: RollingFixedWindow,
         output_name: PlSmallStr,
         format_str: String,
@@ -733,6 +733,8 @@ pub enum PhysNodeKind {
         descending: bool,
         args: JoinArgs,
         options: polars_defs::join::IEJoinOptions,
+        /// Whether to compare each point with all intervals. Then the points need not be sorted.
+        has_few_intervals: bool,
     },
 
     /// Generic fallback for (as-of-yet) unsupported streaming joins.

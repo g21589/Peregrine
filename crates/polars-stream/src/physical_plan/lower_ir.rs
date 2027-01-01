@@ -342,6 +342,17 @@ fn lower_ir_inner(
             }
 
             let phys_input = lower_ir!(*input)?;
+            if let Some((n, offset, columns)) = gathered_columns(&selectors, expr_arena) {
+                // Take the rows of all columns at once.
+                let input = build_select_stream(
+                    phys_input, &columns, expr_arena, phys_sm, expr_cache, ctx,
+                )?;
+                let schema = input.output_schema(phys_sm).clone();
+                let kind = PhysNodeKind::GatherEvery { input, n, offset };
+                return Ok(PhysStream::first(
+                    phys_sm.insert(PhysNode::new(schema, kind)),
+                ));
+            }
             return build_select_stream(
                 phys_input, &selectors, expr_arena, phys_sm, expr_cache, ctx,
             );
@@ -1393,6 +1404,8 @@ fn lower_ir_inner(
             #[cfg(feature = "iejoin")]
             let mut range_point_descending = None;
             #[cfg(feature = "iejoin")]
+            let mut has_few_intervals = false;
+            #[cfg(feature = "iejoin")]
             if args.how.is_range() {
                 use crate::nodes::joins::range_join;
 
@@ -1451,8 +1464,20 @@ fn lower_ir_inner(
                     }
                 }
 
+                let (points, intervals) = if left_is_point {
+                    (input_left, input_right)
+                } else {
+                    (input_right, input_left)
+                };
+                // Comparing the rows returns them in another order than sorting them, so it is only
+                // done if the order is open anyway.
+                has_few_intervals = range_point_descending.is_none()
+                    && is_read_in_any_order(points, ir_arena)
+                    && max_height(intervals, ir_arena)
+                        .is_some_and(|height| height <= range_join::MAX_FEW_INTERVALS);
+
                 // The streaming range join node needs its point side to be sorted
-                if range_point_descending.is_none() {
+                if range_point_descending.is_none() && !has_few_intervals {
                     let (input, on) = if left_is_point {
                         (&mut input_left, &left_on[0])
                     } else {
@@ -1679,6 +1704,7 @@ fn lower_ir_inner(
                                 descending,
                                 args: args.clone(),
                                 options: range_options,
+                                has_few_intervals,
                             },
                         ))
                     },
@@ -2464,6 +2490,64 @@ fn round_plan(
         ir_arena.replace(node, cache);
     }
     plan
+}
+
+/// Returns `n`, `offset` and the columns, with the names of the output, if this selects the same rows
+/// of several columns with `gather_every`.
+fn gathered_columns(
+    exprs: &[ExprIR],
+    expr_arena: &Arena<AExpr>,
+) -> Option<(usize, usize, Vec<ExprIR>)> {
+    let mut rows = None;
+    let columns = exprs.iter().map(|e| {
+        let AExpr::Function {
+            input,
+            function: IRFunctionExpr::GatherEvery { n, offset },
+            ..
+        } = expr_arena.get(e.node())
+        else {
+            return None;
+        };
+        let column = input.first()?;
+        let is_column = matches!(expr_arena.get(column.node()), AExpr::Column(_));
+        (is_column && *rows.get_or_insert((*n, *offset)) == (*n, *offset))
+            .then(|| column.with_alias(e.output_name().clone()))
+    });
+    let columns = columns.collect::<Option<Vec<_>>>()?;
+    let (n, offset) = rows.filter(|_| columns.len() > 1)?;
+    Some((n, offset, columns))
+}
+
+/// The most rows that a DataFrame in memory has after some simple operations, or `None` if the rows
+/// come from somewhere else.
+#[cfg(feature = "iejoin")]
+fn max_height(mut node: Node, ir_arena: &Arena<IR>) -> Option<usize> {
+    loop {
+        node = match ir_arena.get(node) {
+            IR::DataFrameScan { df, .. } => return Some(df.height()),
+            IR::HStack { input, .. }
+            | IR::SimpleProjection { input, .. }
+            | IR::Filter { input, .. }
+            | IR::Slice { input, .. }
+            | IR::Sort { input, .. } => *input,
+            _ => return None,
+        }
+    }
+}
+
+/// Whether the rows come from files, after some simple operations, in an order that can be another
+/// one each time.
+#[cfg(feature = "iejoin")]
+fn is_read_in_any_order(mut node: Node, ir_arena: &Arena<IR>) -> bool {
+    loop {
+        node = match ir_arena.get(node) {
+            IR::Scan { maintain_order, .. } => return !maintain_order,
+            IR::HStack { input, .. }
+            | IR::SimpleProjection { input, .. }
+            | IR::Filter { input, .. } => *input,
+            _ => return false,
+        }
+    }
 }
 
 /// The value range of each key that reads a column of `input`, see

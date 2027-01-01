@@ -101,18 +101,17 @@ def render(outcomes: dict[str, Outcome]) -> str:
     # Those that take little themselves have nothing to save.
     greedy = [o for o in single if o.saved < 0.5 and o.baseline_mb >= 500]
     slow = [o for o in single if "speed" in o.failures and _speed(o) <= 1 / 1.5]
-    lines += [
-        "",
-        f"{len(greedy)} operations save less than half of the memory that Polars takes, the least first:",
-        "",
-        *_list(sorted(greedy, key=lambda o: o.saved)),
-        "",
-        f"{len(slow)} operations take at least 1.5 times as long as with Polars, the slowest first:",
-        "",
-        *_list(sorted(slow, key=_speed)),
-        "",
-        "All results:",
-    ]
+    if greedy:
+        text = "operations save less than half of the memory that Polars takes, the least first:"
+        rows = _list(sorted(greedy, key=lambda o: o.saved))
+        lines += ["", f"{len(greedy)} {text}", "", *rows]
+    if slow:
+        text = "operations take at least 1.5 times as long as with Polars, the slowest first:"
+        lines += ["", f"{len(slow)} {text}", "", *_list(sorted(slow, key=_speed))]
+    else:
+        text = "No operation takes 1.5 times as long as with Polars, and more than 50 ms longer."
+        lines += ["", text]
+    lines += ["", "All results:"]
     for title, rows in groups.items():
         kind = "Program" if title in {PROGRAMS, TPCH} else "Operation"
         lines += ["", "<details>", f"<summary><b>{_html(title)}</b> ({len(rows)})</summary>", ""]

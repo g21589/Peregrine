@@ -12725,6 +12725,9 @@ class DataFrame(PolarsObject):
         iter_rows : Row iterator over frame data (does not materialise all rows).
         partition_by : Split into multiple DataFrames, partitioned by groups.
         """
+        if (slices := _deferred.iter_slices(self, n_rows)) is not None:
+            yield from slices
+            return
         for offset in range(0, self.height, n_rows):
             yield self.slice(offset, n_rows)
 
@@ -12781,7 +12784,7 @@ class DataFrame(PolarsObject):
         │ 4   ┆ 8   │
         └─────┴─────┘
         """
-        return self._lazy().gather_every(n, offset).collect()
+        return self._lazy().gather_every(n, offset)._collect_eager()
 
     def hash_rows(
         self,

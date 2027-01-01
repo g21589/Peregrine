@@ -157,7 +157,7 @@ jobs:
           cd empty
           ../candidate/bin/python -m pytest -q -n auto \
             tests/unit/test_deferred.py tests/unit/test_deferred_series.py tests/unit/test_pereg.py \
-            tests/unit/io/test_csv_separator.py
+            tests/unit/io/test_csv_separator.py tests/unit/io/test_ndjson_fields.py
       - name: Tests of Polars
         if: always()
         run: baseline/bin/python -m acceptance upstream --candidate-python candidate/bin/python

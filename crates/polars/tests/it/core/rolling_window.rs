@@ -184,6 +184,7 @@ fn test_rolling_map() {
                 min_samples: 3,
                 ..Default::default()
             },
+            0..ca.len(),
         )
         .unwrap();
 

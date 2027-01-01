@@ -4,8 +4,12 @@ use std::sync::Arc;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::primitives::wait_group::WaitGroup;
 use polars_core::frame::DataFrame;
+#[cfg(feature = "rolling_window")]
+use polars_core::prelude::{RollingOptionsFixedWindow, Series};
 use polars_core::schema::SchemaRef;
 use polars_error::{PolarsError, PolarsResult};
+#[cfg(feature = "rolling_window")]
+use polars_plan::callback::PlanCallback;
 use polars_plan::dsl::ColumnsUdf;
 use polars_utils::pl_str::PlSmallStr;
 use polars_utils::relaxed_cell::RelaxedCell;
@@ -46,6 +50,28 @@ impl fmt::Display for RollingFixedWindow {
     }
 }
 
+/// What computes the values of the rows of a batch.
+#[derive(Clone, Debug)]
+pub enum RollingFunction {
+    /// Computes those of all rows, also of the rows around those that are sent.
+    Batch(Arc<dyn ColumnsUdf>),
+    /// A function of the user that is called for the window of each row.
+    #[cfg(feature = "rolling_window")]
+    EachWindow(PlanCallback<Series, Series>, RollingOptionsFixedWindow),
+}
+
+impl RollingFunction {
+    /// Whether the calls must not run at the same time: they would wait for the lock of Python at
+    /// every call, which takes longer than the calls.
+    fn is_serial(&self) -> bool {
+        match self {
+            #[cfg(all(feature = "python", feature = "rolling_window"))]
+            Self::EachWindow(PlanCallback::Python(_), _) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Applies a function to consecutive rows, where the output of each row only depends on the rows
 /// in its window.
 ///
@@ -54,7 +80,7 @@ impl fmt::Display for RollingFixedWindow {
 /// split: functions that update their result from one window to the next round differently if they
 /// start at another row.
 pub struct RollingFixedWindowNode {
-    func: Arc<dyn ColumnsUdf>,
+    func: RollingFunction,
     window: RollingFixedWindow,
     output_name: PlSmallStr,
 
@@ -71,7 +97,7 @@ pub struct RollingFixedWindowNode {
 
 impl RollingFixedWindowNode {
     pub fn new(
-        func: Arc<dyn ColumnsUdf>,
+        func: RollingFunction,
         window: RollingFixedWindow,
         output_name: PlSmallStr,
         schema: SchemaRef,
@@ -122,18 +148,26 @@ impl RollingFixedWindowNode {
     }
 
     fn evaluate(
-        func: &dyn ColumnsUdf,
+        func: &RollingFunction,
         output_name: &PlSmallStr,
         batch: DataFrame,
         out_offset: usize,
         out_len: usize,
     ) -> PolarsResult<DataFrame> {
         let mut columns = batch.into_columns();
-        let out = func.call_udf(&mut columns)?;
-        Ok(out
-            .slice((out_offset, out_len))
-            .with_name(output_name.clone())
-            .into_frame())
+        let out = match func {
+            RollingFunction::Batch(func) => {
+                let out = func.call_udf(&mut columns)?;
+                out.slice((out_offset, out_len))
+            },
+            #[cfg(feature = "rolling_window")]
+            RollingFunction::EachWindow(func, options) => {
+                let column = &columns[0];
+                let rows = out_offset..out_offset.saturating_add(out_len).min(column.len());
+                polars_expr::dispatch::rolling_map(column, options.clone(), func, rows)?
+            },
+        };
+        Ok(out.with_name(output_name.clone()).into_frame())
     }
 }
 
@@ -187,7 +221,7 @@ impl ComputeNode for RollingFixedWindowNode {
                     let out_offset = (self.next_row - self.buf_start) as usize;
                     let batch = std::mem::take(&mut self.buf);
                     let df = Self::evaluate(
-                        &*self.func,
+                        &self.func,
                         &self.output_name,
                         batch,
                         out_offset,
@@ -205,6 +239,43 @@ impl ComputeNode for RollingFixedWindowNode {
         };
 
         let mut recv = recv.serial();
+        if self.func.is_serial() {
+            let mut send = send_ports[0].take().unwrap().serial();
+            join_handles.push(scope.spawn_task(TaskPriority::High, async move {
+                let wg = WaitGroup::default();
+                while let Ok(morsel) = recv.recv().await {
+                    let (sf, seq, source_token, wait_token) = morsel.into_inner();
+                    let df = sf.into_df().await;
+                    self.seq = seq;
+                    drop(wait_token);
+                    self.buf.vstack_mut_owned(df)?;
+
+                    let batch_len = self.batch_len() as usize;
+                    let mut is_first = true;
+                    while let Some((batch, out_offset)) = self.next_batch() {
+                        let df = Self::evaluate(
+                            &self.func,
+                            &self.output_name,
+                            batch,
+                            out_offset,
+                            batch_len,
+                        )?;
+                        if !std::mem::take(&mut is_first) {
+                            self.seq_offset.store(self.seq_offset.load() + 1);
+                        }
+                        let seq = seq.offset_by_u64(self.seq_offset.load());
+                        let mut morsel = Morsel::new_unregistered(df, seq, source_token.clone());
+                        morsel.set_consume_token(wg.token());
+                        if send.send(morsel).await.is_err() {
+                            return Ok(());
+                        }
+                        wg.wait().await;
+                    }
+                }
+                Ok(())
+            }));
+            return;
+        }
         let send = send_ports[0].take().unwrap().parallel();
 
         let (mut distributor, rxs) = morsel_distributor(
@@ -224,7 +295,7 @@ impl ComputeNode for RollingFixedWindowNode {
                 while let Ok((mut morsel, (out_offset, out_len))) = rx.recv().await {
                     morsel = morsel
                         .try_map::<PolarsError, _>(|df| {
-                            Self::evaluate(&*func, &output_name, df, out_offset, out_len)
+                            Self::evaluate(&func, &output_name, df, out_offset, out_len)
                         })
                         .await?;
                     morsel.set_consume_token(wg.token());
