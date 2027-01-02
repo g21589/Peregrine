@@ -169,7 +169,7 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
 <text x="790" y="650" class="mut small">bytes per value</text>
 <rect x="790" y="661" width="136" height="16" class="rawbar"/>
 <text x="790" y="695" class="small">41.61 in Polars</text>
-<rect x="790" y="708" width="21" height="16" class="packbar"/>
-<text x="790" y="744" class="num">6.42</text>
+<rect x="790" y="708" width="21.1" height="16" class="packbar"/>
+<text x="790" y="744" class="num">6.46</text>
 <text x="828.4" y="744" class="small">compressed</text>
 </svg>

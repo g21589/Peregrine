@@ -179,8 +179,8 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
 <text x="790" y="298" class="mut small">bytes per value</text>
 <rect x="790" y="309" width="136" height="16" class="rawbar"/>
 <text x="790" y="343" class="small">8.00 in Polars</text>
-<rect x="790" y="356" width="4.8" height="16" class="packbar"/>
-<text x="790" y="392" class="num">0.28</text>
+<rect x="790" y="356" width="5.1" height="16" class="packbar"/>
+<text x="790" y="392" class="num">0.30</text>
 <text x="828.4" y="392" class="small">compressed</text>
 <path d="M32 450H928" class="rule"/>
 <text x="32" y="482" class="head">Decimals as integers</text>

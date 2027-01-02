@@ -146,17 +146,18 @@ become integers, also if they are off by a rounding error, as `0.1 + 0.2` is. Ot
 digits, such as the results of a division, hardly get smaller, unless they repeat: then each
 different one is stored once.
 
-![Three ways to pack numbers: as distances from the smallest value, 8 bytes become 1.77; as steps from one value to the next, 8 bytes become 0.28; decimals as integers, 8 bytes become 3.02.](compression/numbers.svg)
+![Three ways to pack numbers: as distances from the smallest value, 8 bytes become 1.77; as steps from one value to the next, 8 bytes become 0.30; decimals as integers, 8 bytes become 3.02.](compression/numbers.svg)
 
 **Strings** get the first of four formats that fits. A dictionary is used if at most about a
-quarter of the values are different. Values that only differ in some digits become numbers, and those
-that only differ in hexadecimal digits keep these. All other text is divided into pieces that are
-frequent in the column, such as words and parts of addresses, and a number of 8 to 12 bits stands for
-each of them. The blocks of a column share the table of these pieces. Text that does not get at least
-an eighth smaller is stored as it is. The numbers in these formats, and the places where the texts
-start, are packed like any other numbers.
+quarter of the values are different. Values that only differ in some digits become numbers, also
+instead of a dictionary if they take up less, and those that only differ in hexadecimal digits keep
+these. All other text is divided into pieces that are frequent in the column, such as words and parts
+of addresses, and a number of 8 to 12 bits stands for each of them. The blocks of a column share the
+table of these pieces until later values need others, as the times in a log do. Text that does not
+get at least an eighth smaller is stored as it is. The numbers in these formats, and the places where
+the texts start, are packed like any other numbers.
 
-![Four ways to pack strings: a dictionary, 16 bytes become 0.39; a template and a number, 31 bytes become 4.77; hexadecimal digits, 52 bytes become 16; numbers for frequent pieces of text, 41.61 bytes become 6.42.](compression/strings.svg)
+![Four ways to pack strings: a dictionary, 16 bytes become 0.39; a template and a number, 31 bytes become 4.77; hexadecimal digits, 52 bytes become 16; numbers for frequent pieces of text, 41.61 bytes become 6.46.](compression/strings.svg)
 
 | Other types | |
 |---|---|
