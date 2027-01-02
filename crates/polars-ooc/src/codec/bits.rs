@@ -262,12 +262,8 @@ impl CompressedBits {
             },
             Rows::Runs(rows, runs) => for_each_run(rows, runs, |chunk, rows| match chunks[chunk] {
                 None => out.extend_constant(rows.len(), true),
-                Some(bits) => {
-                    for row in rows {
-                        // SAFETY: there is space for all rows.
-                        unsafe { out.push_unchecked(bits.get_unchecked(*row as usize)) };
-                    }
-                },
+                // SAFETY: there is space for all rows.
+                Some(bits) => unsafe { bits.take_run(rows, &mut out) },
             }),
             Rows::Single(rows) => {
                 let chunks: Vec<_> = chunks.iter().map(|bits| MaybeBits(*bits)).collect();
@@ -286,6 +282,32 @@ impl CompressedBits {
             },
         }
         out.freeze()
+    }
+
+    /// # Safety
+    /// The rows must be in-bounds, and there has to be space for them.
+    unsafe fn take_run(&self, rows: &[u32], out: &mut BitmapBuilder) {
+        /// It is faster to unpack a whole block if so many bits are needed.
+        const MIN_UNPACKED: usize = 32;
+
+        let mut i = 0;
+        while i < rows.len() {
+            let block = rows[i] as usize >> BLOCK_BITS;
+            let is_same = |row: &&u32| **row as usize >> BLOCK_BITS == block;
+            let is_unpacked = rows.get(i + MIN_UNPACKED - 1).as_ref().is_some_and(is_same);
+            if !is_unpacked {
+                unsafe { out.push_unchecked(self.get_unchecked(rows[i] as usize)) };
+                i += 1;
+                continue;
+            }
+            let words = self.words(block);
+            // The rows do not have to ascend.
+            for row in rows[i..].iter().take_while(is_same) {
+                let bit = *row as usize % BLOCK;
+                unsafe { out.push_unchecked(words[bit / 64] >> (bit % 64) & 1 == 1) };
+                i += 1;
+            }
+        }
     }
 
     /// # Safety

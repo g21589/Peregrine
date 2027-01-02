@@ -111,6 +111,8 @@ struct TokensState {
     excess: f64,
     /// How often in a row it was no use to find others in the sample.
     num_useless: u32,
+    /// How many large blocks got tokens of their own.
+    num_own: u32,
 }
 
 struct FoundTokens {
@@ -229,7 +231,11 @@ impl SharedTokens {
         if saved(ratio) < MIN_SAVED {
             return encode(&encoder, found.tokens.clone());
         }
-        let sample_bytes = (num_bytes / 16).clamp(WANTED_BYTES, Sample::MAX_BYTES);
+        // If this is often, the tokens are for few blocks. Then it is not worth it to find the best.
+        let num_own = self.state.lock().unwrap().num_own;
+        let bytes_per_sampled = if num_own < 8 { 16 } else { 64 };
+        let sample_bytes = num_bytes / bytes_per_sampled;
+        let sample_bytes = sample_bytes.clamp(WANTED_BYTES, Sample::MAX_BYTES);
         let sample = Sample::with_bytes(&value, num_values, num_bytes, sample_bytes);
         let other = Arc::new(Encoder::find(&sample, num_bytes));
         let other_ratio = ratio_of(&other, &to_check);
@@ -246,6 +252,7 @@ impl SharedTokens {
         *self.state.lock().unwrap() = TokensState {
             found: Some(found.clone()),
             ratio: other_ratio,
+            num_own: num_own + 1,
             ..Default::default()
         };
         encode(&other, found.tokens.clone())
