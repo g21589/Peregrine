@@ -309,7 +309,7 @@ impl Text {
 }
 
 /// Some values, which tell what tokens are best for others.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sample {
     bytes: Vec<u8>,
     ends: Vec<u32>,
@@ -333,6 +333,29 @@ impl Sample {
         num_bytes: usize,
         sample_bytes: usize,
     ) -> Self {
+        Self::of_parts(value, num_values, num_bytes, sample_bytes, 0)
+    }
+
+    /// Takes a few values that tell how well tokens fit. Most are not in the other samples, whose values
+    /// fit better than others, as the tokens are from them.
+    pub fn to_check<'a>(
+        value: impl Fn(usize) -> &'a [u8],
+        num_values: usize,
+        num_bytes: usize,
+    ) -> Self {
+        const BYTES: usize = 1 << 15;
+        Self::of_parts(value, num_values, num_bytes, BYTES, 1)
+    }
+
+    /// Takes the same number of bytes from each part of the values, from its first value on, or from
+    /// that in the middle if `half` is one.
+    fn of_parts<'a>(
+        value: impl Fn(usize) -> &'a [u8],
+        num_values: usize,
+        num_bytes: usize,
+        sample_bytes: usize,
+        half: usize,
+    ) -> Self {
         /// Less than this would be few values.
         const PART_BYTES: usize = 256;
         const PARTS: usize = 64;
@@ -344,7 +367,8 @@ impl Sample {
         for i in 0..num_parts {
             // In no order, so that the first ones do not take all places.
             let i = i * 37 % num_parts;
-            let values = num_values * i / num_parts..num_values * (i + 1) / num_parts;
+            let start = num_values * (2 * i + half) / (2 * num_parts);
+            let values = start..num_values * (i + 1) / num_parts;
             let end = out.bytes.len() + sample_bytes / num_parts;
             for i in values {
                 let left = end.saturating_sub(out.bytes.len());
@@ -363,6 +387,19 @@ impl Sample {
     /// The bytes of the values before this one.
     fn bytes_until(&self, i: usize) -> usize {
         i.checked_sub(1).map_or(0, |last| self.ends[last] as usize)
+    }
+
+    /// The same values in another order, as the last ones may not get new tokens.
+    pub fn mixed(&self) -> Self {
+        /// Has no factor in common with the number of values.
+        const STEP: usize = 1_000_003;
+        let mut out = Self::default();
+        for i in 0..self.num_values() {
+            out.bytes
+                .extend_from_slice(self.value(i * STEP % self.num_values()));
+            out.ends.push(out.bytes.len() as u32);
+        }
+        out
     }
 
     /// Leaves out every second value.

@@ -79,15 +79,20 @@ impl Prefetch for Values {
     }
 }
 
-/// Tokens for the values of several blocks. To find them takes much longer than to compress a small
-/// block, so they are only searched again if it is likely that there are better ones.
+/// Tokens for the values of several blocks.
+///
+/// To find them takes as long as to compress some megabytes of values. So others are only searched for
+/// if the values are much harder to compress with these than those were that they were found for, such
+/// as times in the order of the rows, of which each block has later ones.
 #[derive(Default)]
 pub struct SharedTokens {
     state: Mutex<TokensState>,
-    /// Held while tokens are searched.
+    /// Held while tokens are searched in a sample of several blocks.
     search: Mutex<()>,
 }
 
+/// Blocks with so many bytes get tokens of their own if it is worth it.
+const MIN_LARGE_BYTES: usize = 1 << 20;
 /// The bytes of a sample that are enough to find tokens that are good for all values. Every text column
 /// of a table can have such a sample of its first blocks.
 const WANTED_BYTES: usize = 1 << 17;
@@ -95,29 +100,22 @@ const WANTED_BYTES: usize = 1 << 17;
 #[derive(Default)]
 struct TokensState {
     found: Option<Arc<FoundTokens>>,
-    /// Values to find better tokens in, if these are wanted once there are so many bytes.
+    /// The bytes of codes for a byte of the values that the tokens were found for.
+    ratio: f64,
+    /// Values of small blocks to find better tokens in, if these are wanted once there are so many
+    /// bytes.
     sample: Sample,
     wanted: Option<usize>,
-    /// The bytes of codes that values took since the tokens were found, beyond those that as many
-    /// bytes of the sample take.
+    /// The bytes of codes that small blocks took since the tokens were found, beyond those that the
+    /// ratio tells.
     excess: f64,
-    /// How often in a row it was no use to find others.
+    /// How often in a row it was no use to find others in the sample.
     num_useless: u32,
-}
-
-impl TokensState {
-    fn is_found(&self, found: &Arc<FoundTokens>) -> bool {
-        self.found
-            .as_ref()
-            .is_some_and(|other| Arc::ptr_eq(other, found))
-    }
 }
 
 struct FoundTokens {
     encoder: KeptEncoder,
     tokens: Arc<Tokens>,
-    /// The bytes of codes for a byte of the sample.
-    ratio: f64,
 }
 
 /// The encoder for some tokens. It takes up more than they do, so only some are kept. Others are made
@@ -129,12 +127,12 @@ static NUM_KEPT: AtomicUsize = AtomicUsize::new(0);
 const MAX_KEPT: usize = 32;
 
 impl KeptEncoder {
-    fn new(encoder: Encoder) -> Self {
+    fn new(encoder: Arc<Encoder>) -> Self {
         let is_kept = NUM_KEPT.fetch_add(1, Ordering::Relaxed) < MAX_KEPT;
         if !is_kept {
             NUM_KEPT.fetch_sub(1, Ordering::Relaxed);
         }
-        Self(is_kept.then(|| Arc::new(encoder)))
+        Self(is_kept.then_some(encoder))
     }
 }
 
@@ -147,148 +145,197 @@ impl Drop for KeptEncoder {
 }
 
 impl FoundTokens {
+    fn new(encoder: Arc<Encoder>) -> Arc<Self> {
+        Arc::new(Self {
+            tokens: Arc::new(encoder.tokens()),
+            encoder: KeptEncoder::new(encoder),
+        })
+    }
+
     fn encoder(&self) -> Arc<Encoder> {
         let kept = self.encoder.0.clone();
         kept.unwrap_or_else(|| Arc::new(Encoder::of_tokens(&self.tokens)))
     }
-
-    /// The bytes of codes for a byte of these values.
-    fn ratio_of(encoder: &Encoder, sample: &Sample) -> f64 {
-        let value = |i: usize| sample.value(i);
-        let (_, codes) = encoder.encode(value, sample.num_values());
-        codes.len() as f64 / sample.num_bytes() as f64
-    }
 }
 
+/// The bytes of codes for a byte of these values.
+fn ratio_of(encoder: &Encoder, sample: &Sample) -> f64 {
+    let value = |i: usize| sample.value(i);
+    let (_, codes) = encoder.encode(value, sample.num_values());
+    codes.len() as f64 / sample.num_bytes().max(1) as f64
+}
+
+/// Where the values start, their codes and the tokens.
+type Encoded = (Vec<u32>, Vec<u8>, Arc<Tokens>);
+
 impl SharedTokens {
-    /// Returns where the values start, their codes and the tokens.
     fn encode<'a>(
         &self,
         value: impl Fn(usize) -> &'a [u8],
         num_values: usize,
         num_bytes: usize,
-    ) -> (Vec<u32>, Vec<u8>, Arc<Tokens>) {
-        let encode = |found: &FoundTokens| {
-            let (starts, codes) = found.encoder().encode(&value, num_values);
-            (starts, codes, found.tokens.clone())
-        };
-        let new_sample = || Sample::new(&value, num_values, num_bytes);
-        let sample_with = |bytes: usize| Sample::with_bytes(&value, num_values, num_bytes, bytes);
-        let get = || self.state.lock().unwrap().found.clone();
-        let found = get().unwrap_or_else(|| {
+    ) -> Encoded {
+        let found = self.found().unwrap_or_else(|| {
             // Other threads wait for the first tokens.
             let _search = self.search.lock().unwrap();
-            get().unwrap_or_else(|| self.find(new_sample(), num_bytes))
+            self.found().unwrap_or_else(|| {
+                let sample = Sample::new(&value, num_values, num_bytes);
+                let encoder = Arc::new(Encoder::find(&sample, num_bytes));
+                let ratio = ratio_of(&encoder, &Sample::to_check(&value, num_values, num_bytes));
+                // Those from few values are not the best for others.
+                let wanted = (4 * sample.num_bytes()).min(WANTED_BYTES);
+                let found = FoundTokens::new(encoder);
+                *self.state.lock().unwrap() = TokensState {
+                    found: Some(found.clone()),
+                    ratio,
+                    wanted: (sample.num_bytes() < wanted).then_some(wanted),
+                    ..Default::default()
+                };
+                (found, ratio)
+            })
         });
-        let result = encode(&found);
-        if !self.is_search_due(&found, sample_with, num_bytes, result.1.len()) {
-            return result;
-        }
-        let Ok(_search) = self.search.try_lock() else {
-            return result;
-        };
-        let mut sample = {
-            let mut state = self.state.lock().unwrap();
-            if !state.is_found(&found) {
-                // Another thread was faster.
-                return result;
-            }
-            std::mem::take(&mut state.sample)
-        };
-        // The next values are most like these.
-        sample.add(&sample_with(
-            (num_bytes / 4).clamp(WANTED_BYTES / 2, 2 * WANTED_BYTES),
-        ));
-        /// How many of the codes have to remain for the search to have been of use. The sample is a bit
-        /// easier to compress with the tokens from it than other values are.
-        const USEFUL: f64 = 0.95;
-        /// How many of the codes have to remain to compress these values once more.
-        const MUCH_BETTER: f64 = 0.9;
-        let old_ratio = FoundTokens::ratio_of(&found.encoder(), &sample);
-        let new = self.find(sample, usize::MAX / 8);
-        let remains = new.ratio / old_ratio;
-        {
-            let mut state = self.state.lock().unwrap();
-            if state.is_found(&new) {
-                let is_useful = remains < USEFUL;
-                state.num_useless = if is_useful { 0 } else { state.num_useless + 1 };
-            }
-        }
-        if num_bytes < Sample::MAX_BYTES || remains > MUCH_BETTER {
-            return result;
-        }
-        let other = encode(&new);
-        if other.1.len() < result.1.len() {
-            other
+        if num_bytes >= MIN_LARGE_BYTES {
+            self.encode_large(found, value, num_values, num_bytes)
         } else {
-            result
+            self.encode_small(found, value, num_values, num_bytes)
         }
     }
 
-    /// Finds tokens in a sample of values with so many bytes, and uses them from now on.
-    fn find(&self, sample: Sample, num_bytes: usize) -> Arc<FoundTokens> {
-        let encoder = Encoder::find(&sample, num_bytes);
-        let found = Arc::new(FoundTokens {
-            tokens: Arc::new(encoder.tokens()),
-            ratio: FoundTokens::ratio_of(&encoder, &sample),
-            encoder: KeptEncoder::new(encoder),
-        });
-        // Those from few values are not the best for others.
-        let wanted = (4 * sample.num_bytes()).min(WANTED_BYTES);
-        let wanted = (sample.num_bytes() < wanted).then_some(wanted);
-        let mut state = self.state.lock().unwrap();
-        *state = TokensState {
-            found: Some(found.clone()),
-            sample: Sample::default(),
-            wanted,
-            excess: 0.0,
-            num_useless: state.num_useless,
-        };
-        drop(state);
-        found
+    /// The tokens and the ratio for them.
+    fn found(&self) -> Option<(Arc<FoundTokens>, f64)> {
+        let state = self.state.lock().unwrap();
+        Some((state.found.clone()?, state.ratio))
     }
 
-    /// Adds values that were compressed with these tokens. Returns whether to find new ones in the
-    /// sample.
-    fn is_search_due(
+    /// Looks whether the tokens fit before it compresses a block, and finds others if not.
+    fn encode_large<'a>(
         &self,
-        found: &Arc<FoundTokens>,
-        sample: impl FnOnce(usize) -> Sample,
+        (found, ratio): (Arc<FoundTokens>, f64),
+        value: impl Fn(usize) -> &'a [u8],
+        num_values: usize,
         num_bytes: usize,
-        num_codes: usize,
-    ) -> bool {
+    ) -> Encoded {
+        /// So many bytes of codes are worth a search.
+        const MIN_SAVED: f64 = (1 << 18) as f64;
+
+        let encode = |encoder: &Encoder, tokens: Arc<Tokens>| {
+            let (starts, codes) = encoder.encode(&value, num_values);
+            (starts, codes, tokens)
+        };
+        let to_check = Sample::to_check(&value, num_values, num_bytes);
+        let encoder = found.encoder();
+        let found_ratio = ratio_of(&encoder, &to_check);
+        let saved = |ratio: f64| (found_ratio - ratio) * num_bytes as f64;
+        if saved(ratio) < MIN_SAVED {
+            return encode(&encoder, found.tokens.clone());
+        }
+        let sample_bytes = (num_bytes / 16).clamp(WANTED_BYTES, Sample::MAX_BYTES);
+        let sample = Sample::with_bytes(&value, num_values, num_bytes, sample_bytes);
+        let other = Arc::new(Encoder::find(&sample, num_bytes));
+        let other_ratio = ratio_of(&other, &to_check);
+        if saved(other_ratio) < MIN_SAVED / 2.0 {
+            // The values are harder to compress with any tokens.
+            let mut state = self.state.lock().unwrap();
+            if state.is_found(&found) {
+                state.ratio = state.ratio.max(found_ratio);
+            }
+            drop(state);
+            return encode(&encoder, found.tokens.clone());
+        }
+        let found = FoundTokens::new(other.clone());
+        *self.state.lock().unwrap() = TokensState {
+            found: Some(found.clone()),
+            ratio: other_ratio,
+            ..Default::default()
+        };
+        encode(&other, found.tokens.clone())
+    }
+
+    /// Finds others in a sample of several blocks, once these take much more than they should.
+    fn encode_small<'a>(
+        &self,
+        (found, ratio): (Arc<FoundTokens>, f64),
+        value: impl Fn(usize) -> &'a [u8],
+        num_values: usize,
+        num_bytes: usize,
+    ) -> Encoded {
+        /// So many bytes of codes are worth a search. Twice as many after each that was of no use, as
+        /// the values may be harder to compress.
+        const MAX_EXCESS: usize = 1 << 19;
         /// A sample has one of so many bytes, which is much less than the codes of all of them.
         const BYTES_PER_SAMPLED: usize = 32;
+        /// How many of the codes have to remain for a search to have been of use. The sample is a bit
+        /// easier to compress with the tokens from it than other values are.
+        const USEFUL: f64 = 0.95;
 
-        /// So many bytes are worth a search, which takes as long as to compress ten times as many. Twice
-        /// as many after each search that was of no use, as the values may be harder to compress than
-        /// those of the sample were.
-        const MAX_EXCESS: usize = 3 << 19;
+        let encoder = found.encoder();
+        let (starts, codes) = encoder.encode(&value, num_values);
+        let encoded = (starts, codes, found.tokens.clone());
 
+        let sample = |bytes: usize| Sample::with_bytes(&value, num_values, num_bytes, bytes);
+        let (mut sample, num_useless) = {
+            let mut state = self.state.lock().unwrap();
+            if !state.is_found(&found) {
+                return encoded;
+            }
+            state.excess += encoded.1.len() as f64 - ratio * num_bytes as f64;
+            state.excess = state.excess.max(0.0);
+            let is_due = match state.wanted {
+                Some(wanted) => {
+                    state.sample.add(&sample(num_bytes.min(WANTED_BYTES / 2)));
+                    state.sample.num_bytes() >= wanted
+                },
+                None => {
+                    // Of all values since the last search, and more of the latest ones. So the tokens
+                    // are those that occur all the time, and not only in some of the blocks.
+                    state.sample.add(&sample(num_bytes / BYTES_PER_SAMPLED));
+                    if state.sample.num_bytes() > 2 * WANTED_BYTES {
+                        state.sample.halve();
+                    }
+                    let max_excess = MAX_EXCESS << state.num_useless.min(16);
+                    state.excess >= max_excess as f64
+                        && state.sample.num_bytes() >= WANTED_BYTES / 2
+                },
+            };
+            if !is_due {
+                return encoded;
+            }
+            (state.sample.clone(), state.num_useless)
+        };
+        let Ok(_search) = self.search.try_lock() else {
+            return encoded;
+        };
+        // The next values are most like these.
+        sample.add(&Sample::new(&value, num_values, num_bytes));
+        let sample = sample.mixed();
+        let other = Arc::new(Encoder::find(&sample, usize::MAX / 8));
+        let is_useful = ratio_of(&other, &sample) < USEFUL * ratio_of(&encoder, &sample);
+        let to_check = Sample::to_check(&value, num_values, num_bytes);
+        let (ratio, other_ratio) = (ratio_of(&encoder, &to_check), ratio_of(&other, &to_check));
+        let is_better = other_ratio < ratio;
         let mut state = self.state.lock().unwrap();
-        let state = &mut *state;
-        if !state.is_found(found) {
-            return false;
+        if state.is_found(&found) {
+            *state = TokensState {
+                found: Some(if is_better {
+                    FoundTokens::new(other)
+                } else {
+                    found
+                }),
+                ratio: ratio.min(other_ratio),
+                num_useless: if is_useful { 0 } else { num_useless + 1 },
+                sample: std::mem::take(&mut state.sample),
+                ..Default::default()
+            };
         }
-        // The values can change little by little, such as times in the order of the rows.
-        state.excess += num_codes as f64 - found.ratio * num_bytes as f64;
-        state.excess = state.excess.max(0.0);
-        let max_excess = (MAX_EXCESS << state.num_useless.min(16)) as f64;
-        match state.wanted {
-            Some(wanted) => {
-                state.sample.add(&sample(num_bytes.min(WANTED_BYTES / 2)));
-                state.sample.num_bytes() >= wanted
-            },
-            None => {
-                // Of all values since the last search, and more of the latest ones. So the tokens are
-                // those that occur all the time, and not only in some of the blocks.
-                state.sample.add(&sample(num_bytes / BYTES_PER_SAMPLED));
-                if state.sample.num_bytes() > 2 * WANTED_BYTES {
-                    state.sample.halve();
-                }
-                state.excess >= max_excess && state.sample.num_bytes() >= WANTED_BYTES / 2
-            },
-        }
+        encoded
+    }
+}
+
+impl TokensState {
+    fn is_found(&self, found: &Arc<FoundTokens>) -> bool {
+        self.found
+            .as_ref()
+            .is_some_and(|other| Arc::ptr_eq(other, found))
     }
 }
 
