@@ -178,8 +178,8 @@ impl DataPageHeader {
 /// and thus cloning it is expensive.
 #[derive(Debug, Clone)]
 pub struct DataPage {
-    pub(super) header: DataPageHeader,
-    pub(super) buffer: CowBuffer,
+    pub(crate) header: DataPageHeader,
+    pub(crate) buffer: CowBuffer,
     pub descriptor: Descriptor,
     pub num_rows: Option<usize>,
     pub num_nulls: Option<usize>,

@@ -18,6 +18,7 @@ mod boolean;
 mod dictionary;
 mod file;
 mod fixed_size_binary;
+mod in_memory;
 mod nested;
 mod pages;
 mod primitive;
@@ -25,6 +26,7 @@ mod row_group;
 mod schema;
 mod utils;
 
+pub use in_memory::InMemoryColumn;
 pub use nested::write_rep_and_def;
 pub use pages::{to_leaves, to_nested, to_parquet_leaves};
 use polars_arrow::array::*;
@@ -502,9 +504,13 @@ pub fn array_to_pages(
     if let Encoding::RleDictionary = encoding {
         // Only take this path for primitive columns
         if matches!(nested.first(), Some(Nested::Primitive(_))) {
-            if let Some(result) =
-                encode_as_dictionary_optional(primitive_array, nested, type_.clone(), options)
-            {
+            if let Some(result) = encode_as_dictionary_optional(
+                primitive_array,
+                nested,
+                type_.clone(),
+                options,
+                false,
+            ) {
                 return result;
             }
         }

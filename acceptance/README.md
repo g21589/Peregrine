@@ -75,6 +75,13 @@ Polars needs more than 15 GB of RAM for two of them:
 
 They are written from scratch for this comparison, so these are no official TPC-H results.
 
+Memory and speed of each format and algorithm for data that is kept compressed in memory, with the
+same tables. This runs the Peregrine of the interpreter that starts it:
+
+```sh
+path/to/python -m acceptance.memory_formats .acceptance/tpch-2
+```
+
 Everything that can follow a `group_by`, on small data with many special cases: nulls, NaN and
 infinities, equal values, empty and constant groups, sorted keys and values, and all data types:
 

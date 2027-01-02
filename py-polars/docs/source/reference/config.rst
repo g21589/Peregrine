@@ -18,6 +18,9 @@ Config options
     Config.set_fmt_float
     Config.set_fmt_str_lengths
     Config.set_fmt_table_cell_list_len
+    Config.set_memory_compression
+    Config.set_memory_compression_algorithm
+    Config.set_memory_compression_format
     Config.set_streaming_chunk_size
     Config.set_tbl_cell_alignment
     Config.set_tbl_cell_numeric_alignment

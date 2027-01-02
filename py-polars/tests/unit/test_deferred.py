@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import gc
 import io
+import json
 import math
 import os
 import pickle
@@ -18,8 +19,10 @@ import numpy as np
 import pytest
 
 import pereg as pl
+import pereg._plr as plr
 from pereg import _deferred
 from pereg import selectors as cs
+from pereg._utils.environment import set_option
 from pereg.datatypes.group import (
     FLOAT_DTYPES,
     INTEGER_DTYPES,
@@ -45,6 +48,7 @@ if TYPE_CHECKING:
         MaintainOrderJoin,
         MemoryCompression,
     )
+    from pereg.config import ConfigParameters
 
 N = 1000
 
@@ -169,6 +173,132 @@ def test_invalid_memory_compression(path: Path) -> None:
         with pytest.raises(ValueError, match="memory_compression"):
             pl.read_parquet(path, memory_compression="")  # type: ignore[arg-type]
         assert not is_deferred(pl.read_parquet(path, n_rows=100))
+
+
+FORMATS: list[ConfigParameters] = [
+    {"memory_compression_format": "native"},
+    {"memory_compression_format": "parquet"},
+    {"memory_compression_algorithm": "uncompressed"},
+    {"memory_compression_algorithm": "snappy"},
+    {"memory_compression_algorithm": "lz4"},
+    {"memory_compression_algorithm": "zstd"},
+    {"memory_compression_algorithm": "gzip"},
+    {"memory_compression_algorithm": "brotli"},
+]
+
+
+@pytest.mark.parametrize("options", FORMATS, ids=lambda x: "-".join(x.values()))
+def test_memory_compression_formats(options: ConfigParameters) -> None:
+    n = 20_000
+    i = np.arange(n)
+    random = np.random.default_rng(0)
+    df = pl.DataFrame(
+        {
+            "row": i,
+            "key": i * 7919 % 1009,
+            "random": random.integers(-(2**63), 2**63, n, dtype=np.int64),
+            "small": (i % 100).astype(np.uint8),
+            "price": np.round(random.random(n) * 1000, 2),
+            "noise": random.normal(size=n).astype(np.float32),
+            "text": [None if j % 11 == 0 else f"text {j % 1013}" for j in range(n)],
+            "url": [f"https://example.com/{j * 7919 % 65537}/é" for j in range(n)],
+            "flag": [None if j % 7 == 0 else j % 3 == 0 for j in range(n)],
+            "constant": [1.5] * n,
+            "nulls": pl.Series([None] * n, dtype=pl.Int16),
+        }
+    ).with_columns(
+        pl.col("random").cast(pl.Int128) * 1000 + pl.col("row"),
+        special=pl.when(pl.col("row") % 2 == 0).then(-0.0).otherwise(math.nan),
+        time=pl.from_epoch(pl.col("row") * 3_600_000_123, time_unit="ns"),
+        date=pl.from_epoch(pl.col("key"), time_unit="d"),
+        decimal=pl.col("price").cast(pl.Decimal(20, 2)),
+        category=pl.col("text").cast(pl.Categorical),
+        enum=(pl.col("key") % 3).cast(pl.String).cast(pl.Enum(["0", "1", "2"])),
+        list=pl.when(pl.col("row") % 13 > 0).then(pl.concat_list("key", "small")),
+        array=pl.concat_arr("noise", "noise"),
+        struct=pl.struct("row", "text"),
+        binary=pl.col("url").cast(pl.Binary),
+    )
+
+    def results(df: pl.DataFrame) -> list[pl.DataFrame]:
+        return [
+            df,
+            df[5_000:5_010],
+            df.filter(pl.col("key") == 7),
+            df.sort("key", "random"),
+            df.group_by("text").agg(pl.len(), pl.all().last()).sort("text"),
+            df.join(df.select("row", x="url"), on="row", maintain_order="left"),
+            df.with_columns(pl.col("random").cum_max().over("key")),
+        ]
+
+    expected = results(df)
+    with pl.Config(memory_compression="always", **options):
+        kept = pl.read_parquet(_write(df))
+        assert is_deferred(kept)
+        for result, expected_result in zip(results(kept), expected, strict=True):
+            assert_frame_equal(result, expected_result, check_exact=True)
+    # A DataFrame keeps its format.
+    assert_frame_equal(kept, df, check_exact=True)
+
+
+def _write(df: pl.DataFrame) -> io.BytesIO:
+    file = io.BytesIO()
+    df.write_parquet(file)
+    file.seek(0)
+    return file
+
+
+def test_memory_compression_format_config() -> None:
+    def options() -> tuple[str | None, str | None]:
+        state = pl.Config.state()
+        return tuple(  # type: ignore[return-value]
+            state[f"POLARS_MEMORY_COMPRESSION_{name}"]
+            for name in ("FORMAT", "ALGORITHM")
+        )
+
+    with pl.Config(restore_defaults=True):
+        assert options() == (None, None)
+        assert pl.Config.set_memory_compression_format("parquet") is pl.Config
+        assert pl.Config.set_memory_compression_algorithm("zstd", level=3) is pl.Config
+        assert options() == ("parquet", "zstd:3")
+        saved = pl.Config.save()
+        with pl.Config(
+            memory_compression_format="native", memory_compression_algorithm="snappy"
+        ):
+            assert options() == ("native", "snappy")
+        assert options() == ("parquet", "zstd:3")
+        pl.Config.set_memory_compression_format()
+        pl.Config.set_memory_compression_algorithm(None)
+        assert options() == (None, None)
+        pl.Config.load(saved)
+        assert options() == ("parquet", "zstd:3")
+
+
+def test_invalid_memory_compression_format(plmonkeypatch: pytest.MonkeyPatch) -> None:
+    set_algorithm: Any = pl.Config.set_memory_compression_algorithm
+    with pl.Config():
+        with pytest.raises(ValueError, match="must be 'native' or 'parquet'"):
+            pl.Config.set_memory_compression_format("arrow")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="must be one of 'uncompressed', 'snappy'"):
+            set_algorithm("lzo")
+        with pytest.raises(ValueError, match="'zstd' must be from 1 to 22, got 23"):
+            set_algorithm("zstd", 23)
+        with pytest.raises(ValueError, match="'lz4' has no levels"):
+            set_algorithm("lz4", 1)
+        with pytest.raises(ValueError, match="needs an algorithm"):
+            set_algorithm(None, 1)
+        options = json.loads(pl.Config.save())
+        for value in ("zstd:0", "zstd:fast", "zstd:", "lzo"):
+            options["environment"]["POLARS_MEMORY_COMPRESSION_ALGORITHM"] = value
+            with pytest.raises(ValueError, match=r"zstd|algorithm|invalid literal"):
+                pl.Config.load(json.dumps(options))
+    # The engine reads the variables too, and ignores values that it does not know.
+    for name, value in (("FORMAT", "arrow"), ("ALGORITHM", "zstd:23")):
+        name = f"POLARS_MEMORY_COMPRESSION_{name}"
+        with pl.Config():
+            set_option(name, value)
+            with pytest.warns(UserWarning, match=name):
+                plr.config_reload_env_var(name)
 
 
 def test_memory_compression_pyarrow(path: Path, df: pl.DataFrame) -> None:
@@ -904,6 +1034,14 @@ def test_groups(
         assert_same_result(result["x"].sum(), df["x"].sum())
         for name in df.columns:
             assert_same_result(result[name], df[name])
+
+
+def test_groups_in_parquet_format(
+    tmp_path: Path, groups_df: pl.DataFrame, plmonkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Rows of this format cannot be read one by one, so groups get a copy of theirs.
+    with pl.Config(memory_compression_format="parquet"):
+        test_groups(tmp_path, groups_df, plmonkeypatch, "expression", "0")
 
 
 def test_groups_do_not_take_memory(tmp_path: Path) -> None:

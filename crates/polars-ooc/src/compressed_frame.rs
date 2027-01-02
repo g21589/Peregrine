@@ -8,13 +8,15 @@ use polars_arrow::array::{
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::offset::OffsetsBuffer;
 use polars_arrow::types::NativeType;
+use polars_config::{MemoryAlgorithm, MemoryFormat};
 use polars_core::frame::DataFrame;
 use polars_core::prelude::{Column, CompatLevel, DataType, IdxSize, PlSmallStr, Series};
 use polars_core::series::IsSorted;
 use polars_core::series::builder::SeriesBuilder;
 use polars_io::ipc::{IpcCompression, IpcStreamReader, IpcStreamWriter};
 use polars_io::{SerReader, SerWriter};
-use polars_utils::compression::ZstdLevel;
+use polars_parquet::write::{CompressionOptions, InMemoryColumn};
+use polars_utils::compression::{BrotliLevel, GzipLevel, ZstdLevel};
 
 use crate::codec::{CompressedBinary, CompressedBits, CompressedPrimitive, SharedTokens};
 pub use crate::codec::{RowRange, RowRef, RowRun, Rows, Split};
@@ -34,7 +36,43 @@ pub struct CompressedFrame {
 /// To find it for every frame would take longer than to compress most of them.
 #[derive(Default)]
 pub struct SharedTables {
+    /// The setting when the first frame was compressed.
+    format: OnceLock<Format>,
     columns: OnceLock<Vec<SharedColumn>>,
+}
+
+/// How columns are stored. Not all types support every format.
+#[derive(Clone, Copy)]
+enum Format {
+    /// Any row can be read without the others.
+    Native,
+    /// The pages of a Parquet file. To read a row takes a whole page.
+    Parquet(CompressionOptions),
+}
+
+impl Format {
+    /// The one that is set.
+    fn new() -> Self {
+        let config = polars_config::config();
+        if config.memory_compression_format() == MemoryFormat::Native {
+            return Self::Native;
+        }
+        // The levels are checked when they are set.
+        Self::Parquet(match config.memory_compression_algorithm() {
+            MemoryAlgorithm::Uncompressed => CompressionOptions::Uncompressed,
+            MemoryAlgorithm::Snappy => CompressionOptions::Snappy,
+            MemoryAlgorithm::Lz4 => CompressionOptions::Lz4Raw,
+            MemoryAlgorithm::Zstd(level) => CompressionOptions::Zstd(
+                level.map(|level| ZstdLevel::try_new(level as i32).unwrap()),
+            ),
+            MemoryAlgorithm::Gzip(level) => {
+                CompressionOptions::Gzip(level.map(|level| GzipLevel::try_new(level).unwrap()))
+            },
+            MemoryAlgorithm::Brotli(level) => CompressionOptions::Brotli(
+                level.map(|level| BrotliLevel::try_new(level as u32).unwrap()),
+            ),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +100,10 @@ enum Values {
     Wide(CompressedPrimitive, CompressedPrimitive),
     Boolean(CompressedBits, Option<CompressedBits>),
     Binary(CompressedBinary),
+    /// For any of the types above, if this format is set. Rows can be read, but not fast.
+    Parquet(InMemoryColumn),
+    /// As `Wide`.
+    WideParquet(InMemoryColumn, InMemoryColumn),
     /// The offsets of the lists, and the values of all of them. Only the whole column can be read.
     List {
         offsets: CompressedPrimitive,
@@ -109,25 +151,31 @@ impl CompressedFrame {
         Self::compress(df, false, &SharedTables::default())
     }
 
-    /// As [`new`](Self::new), for one of many frames with the same columns. This is faster.
+    /// As [`new`](Self::new), for one of many frames with the same columns. This is faster. All of
+    /// them have the same format, even if the setting changes.
     pub fn new_similar(df: &DataFrame, tables: &SharedTables) -> Self {
         Self::compress(df, false, tables)
     }
 
     /// Unlike a frame from [`new`](Self::new), this one can be used in [`CompressedChunks`].
-    /// Columns of nested types are not compressed. The tables are for all frames with the same
-    /// columns, as for [`new_similar`](Self::new_similar).
+    /// It is always in the native format, as others cannot read single rows. Columns of nested types
+    /// are not compressed. The tables are for all frames with the same columns, as for
+    /// [`new_similar`](Self::new_similar).
     pub fn new_indexable(df: &DataFrame, tables: &SharedTables) -> Self {
         Self::compress(df, true, tables)
     }
 
     fn compress(df: &DataFrame, indexable: bool, tables: &SharedTables) -> Self {
         let shared = tables.columns.get_or_init(|| defaults(df.width()));
+        let format = match indexable {
+            true => Format::Native,
+            false => *tables.format.get_or_init(Format::new),
+        };
         let columns = df.columns().iter().enumerate();
         let columns = columns.map(|(i, c)| match shared.get(i) {
-            Some(shared) => CompressedColumn::new(c, indexable, shared),
+            Some(shared) => CompressedColumn::new(c, indexable, format, shared),
             // The first frame had fewer columns.
-            None => CompressedColumn::new(c, indexable, &SharedColumn::default()),
+            None => CompressedColumn::new(c, indexable, format, &SharedColumn::default()),
         });
         let columns: Vec<_> = columns.collect();
         Self {
@@ -195,15 +243,20 @@ impl CompressedFrame {
         self.columns.len()
     }
 
-    /// Whether any row can be read without the others, which is so unless there are columns of
-    /// nested types.
+    /// Whether any row can be read without the others, which is so in the native format unless there
+    /// are columns of nested types.
     pub fn is_indexable(&self) -> bool {
         let mut values = self.columns.iter().map(|column| &column.values);
         values.all(|values| match values {
             Values::Primitive(_) | Values::Wide(..) | Values::Boolean(..) | Values::Binary(_) => {
                 true
             },
-            Values::List { .. } | Values::Struct { .. } | Values::Ipc(_) | Values::Raw(_) => false,
+            Values::Parquet(_)
+            | Values::WideParquet(..)
+            | Values::List { .. }
+            | Values::Struct { .. }
+            | Values::Ipc(_)
+            | Values::Raw(_) => false,
         })
     }
 
@@ -218,7 +271,12 @@ impl CompressedFrame {
             Values::Primitive(_) | Values::Wide(..) | Values::Boolean(..) | Values::Binary(_) => {
                 true
             },
-            Values::List { .. } | Values::Struct { .. } | Values::Ipc(_) | Values::Raw(_) => false,
+            Values::Parquet(_)
+            | Values::WideParquet(..)
+            | Values::List { .. }
+            | Values::Struct { .. }
+            | Values::Ipc(_)
+            | Values::Raw(_) => false,
         }
     }
 
@@ -519,12 +577,12 @@ unsafe fn binary_array(physical: &DataType, array: BinaryViewArray) -> Box<dyn A
 }
 
 impl CompressedColumn {
-    fn new(column: &Column, indexable: bool, shared: &SharedColumn) -> Self {
+    fn new(column: &Column, indexable: bool, format: Format, shared: &SharedColumn) -> Self {
         Self {
             name: column.name().clone(),
             dtype: column.dtype().clone(),
             sorted: column.is_sorted_flag(),
-            values: Values::new(column, indexable, shared),
+            values: Values::new(column, indexable, format, shared),
         }
     }
 
@@ -598,7 +656,11 @@ impl CompressedColumn {
                 }
                 .into();
             },
-            Values::Ipc(_) | Values::List { .. } | Values::Struct { .. } => {
+            Values::Parquet(_)
+            | Values::WideParquet(..)
+            | Values::Ipc(_)
+            | Values::List { .. }
+            | Values::Struct { .. } => {
                 panic!("cannot read rows of a frame that is not indexable")
             },
             Values::Primitive(_) => {
@@ -715,7 +777,7 @@ fn has_ipc_format(dtype: &ArrowDataType) -> bool {
 }
 
 impl Values {
-    fn new(column: &Column, indexable: bool, shared: &SharedColumn) -> Self {
+    fn new(column: &Column, indexable: bool, format: Format, shared: &SharedColumn) -> Self {
         let series = column.as_materialized_series().rechunk();
         let physical = series.to_physical_repr();
         let array = physical.chunks()[0].as_ref();
@@ -723,7 +785,7 @@ impl Values {
             && (!indexable || !series.dtype().is_nested())
             && has_format(physical.dtype());
         if has_format {
-            Self::from_array(array, physical.dtype(), shared)
+            Self::from_array(array, physical.dtype(), format, shared)
         } else if indexable || !has_ipc_format(array.dtype()) || series.dtype().contains_objects() {
             Self::Raw(series)
         } else {
@@ -732,7 +794,12 @@ impl Values {
     }
 
     /// The array must have this type, which must have a format of its own.
-    fn from_array(array: &dyn Array, physical: &DataType, shared: &SharedColumn) -> Self {
+    fn from_array(
+        array: &dyn Array,
+        physical: &DataType,
+        format: Format,
+        shared: &SharedColumn,
+    ) -> Self {
         match physical {
             DataType::List(inner) => {
                 let array: &ListArray<i64> = array.as_any().downcast_ref().unwrap();
@@ -744,7 +811,7 @@ impl Values {
                 return Self::List {
                     offsets: CompressedPrimitive::new(&offsets),
                     validity: CompressedBits::of_validity(array.validity()),
-                    values: Box::new(Self::from_array(values.as_ref(), inner, shared)),
+                    values: Box::new(Self::from_array(values.as_ref(), inner, format, shared)),
                 };
             },
             DataType::Struct(fields) => {
@@ -755,15 +822,33 @@ impl Values {
                     validity: CompressedBits::of_validity(array.validity()),
                     fields: arrays
                         .map(|((array, field), shared)| {
-                            Self::from_array(array.as_ref(), field.dtype(), shared)
+                            Self::from_array(array.as_ref(), field.dtype(), format, shared)
                         })
                         .collect(),
                 };
             },
             DataType::String => {
                 let array: &Utf8ViewArray = array.as_any().downcast_ref().unwrap();
-                return Self::Binary(CompressedBinary::new(&array.to_binview(), &shared.tokens));
+                let array = array.to_binview();
+                return match format {
+                    Format::Native => Self::Binary(CompressedBinary::new(&array, &shared.tokens)),
+                    Format::Parquet(compression) => Self::Parquet(to_parquet(&array, compression)),
+                };
             },
+            DataType::Int128 => {
+                let array: &PrimitiveArray<i128> = array.as_any().downcast_ref().unwrap();
+                return Self::wide(array, |v| v, format);
+            },
+            DataType::UInt128 => {
+                let array: &PrimitiveArray<u128> = array.as_any().downcast_ref().unwrap();
+                return Self::wide(array, |v| v as i128, format);
+            },
+            _ => {},
+        }
+        if let Format::Parquet(compression) = format {
+            return Self::Parquet(to_parquet(array, compression));
+        }
+        match physical {
             DataType::Binary => {
                 let array: &BinaryViewArray = array.as_any().downcast_ref().unwrap();
                 return Self::Binary(CompressedBinary::new(array, &shared.tokens));
@@ -774,14 +859,6 @@ impl Values {
                     CompressedBits::new(array.values()),
                     CompressedBits::of_validity(array.validity()),
                 );
-            },
-            DataType::Int128 => {
-                let array: &PrimitiveArray<i128> = array.as_any().downcast_ref().unwrap();
-                return Self::wide(array, |v| v);
-            },
-            DataType::UInt128 => {
-                let array: &PrimitiveArray<u128> = array.as_any().downcast_ref().unwrap();
-                return Self::wide(array, |v| v as i128);
             },
             _ => {},
         }
@@ -811,6 +888,24 @@ impl Values {
             },
             // SAFETY: the values are those of an array of this type.
             Self::Binary(values) => unsafe { binary_array(physical, values.decompress(rows)) },
+            Self::Parquet(values) if matches!(physical, DataType::String) => {
+                let array = from_parquet(values, ArrowDataType::BinaryView, rows);
+                let array: &BinaryViewArray = array.as_any().downcast_ref().unwrap();
+                // SAFETY: as above.
+                unsafe { binary_array(physical, array.clone()) }
+            },
+            Self::Parquet(values) => from_parquet(values, arrow_dtype(), rows),
+            Self::WideParquet(high, low) => {
+                let read = |half, rows| -> PrimitiveArray<i64> {
+                    let array = from_parquet(half, ArrowDataType::Int64, rows);
+                    array
+                        .as_any()
+                        .downcast_ref::<PrimitiveArray<_>>()
+                        .unwrap()
+                        .clone()
+                };
+                wide_array(physical, read(high, rows.clone()), read(low, rows))
+            },
             Self::List {
                 offsets,
                 validity,
@@ -844,16 +939,26 @@ impl Values {
         }
     }
 
-    fn wide<T: NativeType>(array: &PrimitiveArray<T>, to_int: impl Fn(T) -> i128) -> Self {
+    fn wide<T: NativeType>(
+        array: &PrimitiveArray<T>,
+        to_int: impl Fn(T) -> i128,
+        format: Format,
+    ) -> Self {
         let validity = array.validity().cloned();
         let halves = array.values_iter().map(|value| split_wide(to_int(*value)));
         let (high, low): (Vec<i64>, Vec<i64>) = halves.unzip();
         let high = PrimitiveArray::from_vec(high).with_validity(validity.clone());
         let low = PrimitiveArray::from_vec(low).with_validity(validity);
-        Self::Wide(
-            CompressedPrimitive::new(&high),
-            CompressedPrimitive::new(&low),
-        )
+        match format {
+            Format::Native => Self::Wide(
+                CompressedPrimitive::new(&high),
+                CompressedPrimitive::new(&low),
+            ),
+            Format::Parquet(compression) => Self::WideParquet(
+                to_parquet(&high, compression),
+                to_parquet(&low, compression),
+            ),
+        }
     }
 
     fn size(&self) -> usize {
@@ -865,6 +970,8 @@ impl Values {
                 values.size() + CompressedBits::size_of_validity(validity.as_ref())
             },
             Self::Binary(values) => values.size(),
+            Self::Parquet(values) => values.size(),
+            Self::WideParquet(high, low) => high.size() + low.size(),
             Self::List {
                 offsets,
                 validity,
@@ -885,6 +992,7 @@ impl Values {
             (Self::Raw(series), _) => series.estimated_size(),
             (Self::Ipc(ipc), _) => ipc.len(),
             (Self::Binary(values), _) => values.decompressed_size(),
+            (Self::Parquet(values), _) => values.decoded_size(),
             (
                 Self::List {
                     offsets, values, ..
@@ -898,11 +1006,24 @@ impl Values {
                 let fields = fields.iter().zip(dtypes);
                 (fields.map(|(field, dtype)| field.decompressed_size(dtype.dtype(), len))).sum()
             },
-            (Self::Wide(..), _) => len * size_of::<i128>(),
+            (Self::Wide(..) | Self::WideParquet(..), _) => len * size_of::<i128>(),
             (Self::Boolean(..), _) => len.div_ceil(8),
             (_, physical) => with_packable!(physical, 0, |$T| len * size_of::<$T>()),
         }
     }
+}
+
+fn to_parquet(array: &dyn Array, compression: CompressionOptions) -> InMemoryColumn {
+    InMemoryColumn::new(array, compression)
+        .unwrap_or_else(|e| panic!("failed to compress a column: {e}"))
+}
+
+fn from_parquet(
+    values: &InMemoryColumn,
+    dtype: ArrowDataType,
+    rows: Range<usize>,
+) -> Box<dyn Array> {
+    (values.read(dtype, rows)).unwrap_or_else(|e| panic!("failed to decompress a column: {e}"))
 }
 
 fn to_ipc(column: Column) -> Box<[u8]> {
@@ -987,6 +1108,56 @@ mod tests {
                 );
                 assert_eq!(part.dtype(), column.dtype());
             }
+        }
+    }
+
+    /// Like the tables of a node that started with this setting.
+    fn parquet_tables(compression: CompressionOptions) -> SharedTables {
+        SharedTables {
+            format: OnceLock::from(Format::Parquet(compression)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_parquet() {
+        let mut df = some_df();
+        let list = df.column("list").unwrap();
+        let fields = [list.clone(), df.column("s").unwrap().clone()];
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|c| c.as_materialized_series().clone())
+            .collect();
+        let nested = StructChunked::from_series("struct".into(), list.len(), fields.iter());
+        df.with_column(nested.unwrap().into_column()).unwrap();
+        for compression in [
+            CompressionOptions::Uncompressed,
+            CompressionOptions::Snappy,
+            CompressionOptions::Lz4Raw,
+            CompressionOptions::Zstd(None),
+        ] {
+            let tables = parquet_tables(compression);
+            for df in [df.clone(), df.head(Some(5)), df.clear()] {
+                let compressed = CompressedFrame::new_similar(&df, &tables);
+                assert!(compressed.decompress().equals_missing(&df));
+                assert_eq!(compressed.decompress().schema(), df.schema());
+                assert!(!compressed.is_indexable());
+                for (i, column) in df.columns().iter().enumerate() {
+                    let height = df.height();
+                    for rows in [0..0, 0..height.min(3), height / 3..height / 2] {
+                        let part = compressed.decompress_rows_of_column(i, rows.clone());
+                        let expected = column.slice(rows.clone());
+                        assert!(part.equals_missing(&expected), "{column:?} {rows:?}");
+                        assert_eq!(part.dtype(), column.dtype());
+                    }
+                }
+                if df.height() > 1000 {
+                    assert!(compressed.size() * 4 < df.estimated_size(false));
+                }
+            }
+            // Rows of these are read one by one.
+            let indexable = df.select(["i", "s"]).unwrap();
+            assert!(CompressedFrame::new_indexable(&indexable, &tables).is_indexable());
         }
     }
 

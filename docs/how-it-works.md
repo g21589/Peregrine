@@ -128,7 +128,8 @@ is about to do that. Files on Windows network drives are read at once for the sa
 
 Everything that Peregrine keeps compressed stays in memory, and every value comes back the same to
 the last bit. The format is made for speed, and so that any value can be read without the others. It
-is implemented in [`codec`](../crates/polars-ooc/src/codec).
+is implemented in [`codec`](../crates/polars-ooc/src/codec). This section describes it. A setting
+selects [Parquet pages](configuration.md#format-and-algorithm) instead.
 
 A stored table is cut into blocks of 98,304 rows, or fewer if they have lists and take more than
 16 MB. Every column of a block is compressed by itself, on all threads, in the format that fits its

@@ -12,13 +12,11 @@ use super::{
 use crate::parquet::encoding::{Encoding, byte_stream_split, delta_bitpacked, hybrid_rle};
 use crate::parquet::error::ParquetResult;
 use crate::parquet::page::{DataPage, DictPage, split_buffer, split_plain_buffer_values};
-use crate::parquet::types::{NativeType as ParquetNativeType, decode};
+use crate::parquet::types::NativeType as ParquetNativeType;
 use crate::read::Filter;
 use crate::read::deserialize::dictionary_encoded;
 use crate::read::deserialize::utils::array_chunks::ArrayChunks;
-use crate::read::deserialize::utils::{
-    dict_indices_decoder, freeze_validity, unspecialized_decode,
-};
+use crate::read::deserialize::utils::{dict_indices_decoder, freeze_validity};
 use crate::read::expr::{ParquetScalar, SpecializedParquetColumnExpr};
 
 #[allow(clippy::large_enum_variant)]
@@ -357,38 +355,29 @@ where
                 &mut decoded.1,
                 &mut decoded.0,
             ),
-            StateTranslation::ByteStreamSplit(mut decoder) => {
-                let num_rows = decoder.len();
-                let mut iter = decoder.iter_converted(|v| self.0.decoder.decode(decode(v)));
-
-                unspecialized_decode(
-                    num_rows,
-                    || Ok(iter.next().unwrap()),
-                    filter,
-                    state.page_validity,
-                    state.is_optional,
-                    &mut decoded.1,
-                    &mut decoded.0,
-                )
-            },
+            StateTranslation::ByteStreamSplit(decoder) => super::plain::decode(
+                &decoder.to_plain(),
+                state.is_optional,
+                state.page_validity.as_ref(),
+                filter,
+                &mut decoded.1,
+                &mut self.0.intermediate,
+                &mut decoded.0,
+                self.0.decoder,
+            ),
             StateTranslation::DeltaBinaryPacked(decoder) => {
-                let num_rows = decoder.len();
+                use num_traits::AsPrimitive;
                 let values = decoder.collect::<Vec<i64>>()?;
-
-                let mut i = 0;
-                unspecialized_decode(
-                    num_rows,
-                    || {
-                        use num_traits::AsPrimitive;
-                        let value = values[i];
-                        i += 1;
-                        Ok(self.0.decoder.decode(value.as_()))
-                    },
-                    filter,
-                    state.page_validity,
+                let values: Vec<P> = values.into_iter().map(|value| value.as_()).collect();
+                super::plain::decode(
+                    bytemuck::cast_slice(&values),
                     state.is_optional,
+                    state.page_validity.as_ref(),
+                    filter,
                     &mut decoded.1,
+                    &mut self.0.intermediate,
                     &mut decoded.0,
+                    self.0.decoder,
                 )
             },
         }

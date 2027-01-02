@@ -200,11 +200,14 @@ where
     )
 }
 
+/// Encodes the values with a dictionary, unless that is unlikely to take less space, or not
+/// supported. `is_worth_it` tells that the former was already checked.
 pub(crate) fn encode_as_dictionary_optional(
     array: &dyn Array,
     nested: &[Nested],
     type_: PrimitiveType,
     options: WriteOptions,
+    is_worth_it: bool,
 ) -> Option<PolarsResult<DynIter<'static, PolarsResult<Page>>>> {
     // A dictionary built from this column contains only referenced values.
     let packed_pages = |array: &DictionaryArray<u32>| {
@@ -254,10 +257,11 @@ pub(crate) fn encode_as_dictionary_optional(
 
     let dtype = Box::new(array.dtype().clone());
 
-    let estimated_cardinality = polars_compute::cardinality::estimate_cardinality(array);
-
-    if array.len() > 128 && (estimated_cardinality as f64) / (array.len() as f64) > 0.75 {
-        return None;
+    if !is_worth_it && array.len() > 128 {
+        let estimated_cardinality = polars_compute::cardinality::estimate_cardinality(array);
+        if (estimated_cardinality as f64) / (array.len() as f64) > 0.75 {
+            return None;
+        }
     }
 
     // This does the group by.

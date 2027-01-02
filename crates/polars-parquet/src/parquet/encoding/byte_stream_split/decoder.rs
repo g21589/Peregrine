@@ -74,6 +74,22 @@ impl<'a> Decoder<'a> {
         &self.buffer[0..self.element_size]
     }
 
+    /// The remaining values in the encoding `PLAIN`. To go through them in this way is several times
+    /// as fast as one by one.
+    pub fn to_plain(&self) -> Vec<u8> {
+        match self.element_size {
+            2 => join_streams::<2, 1>(self.values, self.position),
+            4 => join_streams::<4, 2>(self.values, self.position),
+            8 => join_streams::<8, 3>(self.values, self.position),
+            size => {
+                let values = self.position..self.num_elements;
+                let bytes = values
+                    .flat_map(|i| (0..size).map(move |n| self.values[self.num_elements * n + i]));
+                bytes.collect()
+            },
+        }
+    }
+
     pub fn iter_converted<'b, T, F>(&'b mut self, converter: F) -> DecoderIterator<'a, 'b, T, F>
     where
         F: Copy + Fn(&[u8]) -> T,
@@ -82,6 +98,57 @@ impl<'a> Decoder<'a> {
             decoder: self,
             converter,
         }
+    }
+}
+
+/// Takes one byte of each of the `N` streams in turn, from the byte `start` of each on. `LOG_N` is
+/// the logarithm of `N`.
+fn join_streams<const N: usize, const LOG_N: usize>(values: &[u8], start: usize) -> Vec<u8> {
+    const BLOCK: usize = 16;
+
+    let len = values.len() / N;
+    let streams: [&[u8]; N] = std::array::from_fn(|n| &values[n * len..][start..len]);
+    let len = len - start;
+    let mut out = Vec::with_capacity(len * N);
+    for i in (0..len / BLOCK).map(|block| block * BLOCK) {
+        let mut blocks: [[u8; BLOCK]; N] =
+            std::array::from_fn(|n| streams[n][i..i + BLOCK].try_into().unwrap());
+        for _ in 0..LOG_N {
+            // Shuffles the first half of the bytes with the second one, as cards. The bits of an
+            // index rotate by one, so that those of `n` become the lowest ones.
+            let halves = blocks;
+            for n in 0..N / 2 {
+                [blocks[2 * n], blocks[2 * n + 1]] = interleave(halves[n], halves[n + N / 2]);
+            }
+        }
+        blocks.iter().for_each(|block| out.extend_from_slice(block));
+    }
+    for i in len / BLOCK * BLOCK..len {
+        out.extend(streams.iter().map(|stream| stream[i]));
+    }
+    out
+}
+
+#[inline(always)]
+fn interleave(a: [u8; 16], b: [u8; 16]) -> [[u8; 16]; 2] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{__m128i, _mm_unpackhi_epi8, _mm_unpacklo_epi8};
+        // SAFETY: all processors of this architecture have SSE2, and the types have the same size.
+        unsafe {
+            let (a, b): (__m128i, __m128i) = (std::mem::transmute(a), std::mem::transmute(b));
+            std::mem::transmute([_mm_unpacklo_epi8(a, b), _mm_unpackhi_epi8(a, b)])
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let half = |offset| {
+            std::array::from_fn(|i| match i % 2 {
+                0 => a[offset + i / 2],
+                _ => b[offset + i / 2],
+            })
+        };
+        [half(0), half(8)]
     }
 }
 

@@ -6059,7 +6059,12 @@ fn in_order(rows: Collected, order: &Arc<RowOrder>) -> PolarsResult<Collected> {
         // These have to be copied.
         let others = scan_table(table.select(others.iter()))?;
         let others = others.gather_rows(&order.rows(), table.height(), 0)?;
-        output.extend(others.compress());
+        let mut others = others.compress();
+        // As for the columns above. A block can be flagged if all its values are the same.
+        for name in table.names().filter(|name| !ordered.contains(name)) {
+            others.set_sorted_flag(name, IsSorted::Not);
+        }
+        output.extend(others);
     }
     Ok(Collected::Compressed(output))
 }

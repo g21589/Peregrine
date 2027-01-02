@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict, get_args
 from pereg._dependencies import json
 from pereg._typing import EngineType
 from pereg._utils.environment import (
+    check_memory_compression_algorithm,
+    check_memory_compression_format,
+    check_memory_compression_options,
     get_option,
     resolve_memory_compression,
     set_option,
@@ -33,7 +36,14 @@ if TYPE_CHECKING:
     from types import TracebackType
     from typing import Self, TypeAlias, Unpack
 
-    from pereg._typing import Alignment, EngineType, FloatFmt, MemoryCompression
+    from pereg._typing import (
+        Alignment,
+        EngineType,
+        FloatFmt,
+        MemoryCompression,
+        MemoryCompressionAlgorithm,
+        MemoryCompressionFormat,
+    )
     from pereg.io.cloud.credential_provider._providers import (
         CredentialProviderFunction,
     )
@@ -86,6 +96,8 @@ _POLARS_CFG_ENV_VARS: Final[set[str]] = {
     "POLARS_MAX_EXPR_DEPTH",
     "POLARS_ENGINE_AFFINITY",
     "POLARS_MEMORY_COMPRESSION",
+    "POLARS_MEMORY_COMPRESSION_ALGORITHM",
+    "POLARS_MEMORY_COMPRESSION_FORMAT",
     "POLARS_QUERY_MONITORING",
     "POLARS_QUERY_MONITORING_WORKSPACE",
     "POLARS_QUERY_MONITORING_ORGANIZATION",
@@ -175,6 +187,8 @@ class ConfigParameters(TypedDict, total=False):
     expr_depth_warning: int
     engine_affinity: EngineType | None
     memory_compression: MemoryCompression | None
+    memory_compression_algorithm: MemoryCompressionAlgorithm | None
+    memory_compression_format: MemoryCompressionFormat | None
     default_credential_provider: CredentialProviderFunction | Literal["auto"] | None
     enable_monitoring: bool | None
 
@@ -203,6 +217,8 @@ class ConfigParameters(TypedDict, total=False):
     set_expr_depth_warning: int
     set_engine_affinity: EngineType | None
     set_memory_compression: MemoryCompression | None
+    set_memory_compression_algorithm: MemoryCompressionAlgorithm | None
+    set_memory_compression_format: MemoryCompressionFormat | None
 
 
 class _Meta(type):
@@ -411,8 +427,7 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
 
         cfg_load = Config()
         opts = options.get("environment", {})
-        if opts.get("POLARS_MEMORY_COMPRESSION") is not None:
-            resolve_memory_compression(opts["POLARS_MEMORY_COMPRESSION"])
+        check_memory_compression_options(opts)
         if "POLARS_ENGINE_AFFINITY" in opts:
             # A saved affinity value replaces any object affinity.
             set_engine_affinity_override(None)
@@ -1570,6 +1585,97 @@ class Config(contextlib.ContextDecorator, metaclass=_Meta):
             set_option(
                 "POLARS_MEMORY_COMPRESSION", resolve_memory_compression(strategy)
             )
+        return cls
+
+    @classmethod
+    def set_memory_compression_format(
+        cls, format: MemoryCompressionFormat | None = None
+    ) -> type[Config]:
+        """
+        Choose the format of the data that Peregrine keeps compressed in memory.
+
+        Parameters
+        ----------
+        format : {'native', 'parquet'}, optional
+            The format for data that is stored from then on.
+
+            - `native` is the format of Peregrine. It can read any row without
+              the others, and is the fastest.
+            - `parquet` stores columns in the pages of a Parquet file, with its
+              encodings and the algorithm from
+              :meth:`set_memory_compression_algorithm`.
+
+            `None` resets the option to the default. That is `native`, unless an
+            algorithm is set, which only `parquet` has.
+
+        Notes
+        -----
+        This changes stored results, cached columns of files and most of the data
+        that operations such as joins and aggregations store while they run. Sorts
+        and other operations that read single rows always use `native`, as Parquet
+        can only read whole pages. So do small parts of other data, such as nulls of
+        lists.
+
+        The option applies to data that is stored from then on. Stored data keeps its
+        format, and the results are the same with every format.
+
+        See Also
+        --------
+        set_memory_compression : Choose what is compressed.
+
+        Examples
+        --------
+        >>> with pl.Config(memory_compression_format="parquet"):
+        ...     df = pl.read_parquet("data.parquet")  # doctest: +SKIP
+        """
+        name = "POLARS_MEMORY_COMPRESSION_FORMAT"
+        if format is None:
+            unset_option(name)
+        else:
+            set_option(name, check_memory_compression_format(format))
+        plr.config_reload_env_var(name)
+        return cls
+
+    @classmethod
+    def set_memory_compression_algorithm(
+        cls,
+        algorithm: MemoryCompressionAlgorithm | None = None,
+        level: int | None = None,
+    ) -> type[Config]:
+        """
+        Choose the algorithm that compresses Parquet pages in memory.
+
+        Parameters
+        ----------
+        algorithm
+            One of `uncompressed`, `snappy`, `lz4`, `zstd`, `gzip` and `brotli`.
+            `zstd` is the default, and takes the least memory. `snappy` and `lz4` are
+            faster. `uncompressed` only uses the encodings of Parquet.
+        level
+            A higher level takes less memory and more time. `zstd` has levels from 1
+            to 22, `gzip` from 0 to 9 and `brotli` from 0 to 11. The others have none.
+
+        Notes
+        -----
+        Only the format `parquet` uses this, see :meth:`set_memory_compression_format`.
+        To set an algorithm also selects that format, unless the format is set to
+        `native`.
+
+        Examples
+        --------
+        >>> with pl.Config(memory_compression_algorithm="zstd"):
+        ...     df = pl.read_parquet("data.parquet")  # doctest: +SKIP
+        >>> pl.Config.set_memory_compression_algorithm("zstd", 3)  # doctest: +SKIP
+        """
+        name = "POLARS_MEMORY_COMPRESSION_ALGORITHM"
+        if algorithm is None:
+            if level is not None:
+                msg = "`level` needs an algorithm"
+                raise ValueError(msg)
+            unset_option(name)
+        else:
+            set_option(name, check_memory_compression_algorithm(algorithm, level))
+        plr.config_reload_env_var(name)
         return cls
 
     @classmethod
