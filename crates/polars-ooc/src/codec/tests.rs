@@ -5,7 +5,7 @@ use polars_arrow::array::{Array, BinaryViewArray, PrimitiveArray, View};
 use polars_arrow::bitmap::Bitmap;
 
 use super::binary::{Dictionary, Values as BinaryValues};
-use super::numbers::Packable;
+use super::numbers::{Factor, Packable};
 use super::tokens::{Encoder, Sample};
 use super::*;
 
@@ -360,6 +360,78 @@ fn floats() {
                     .map(|value| value.map(|value| value as f32))
                     .collect(),
             );
+        }
+    }
+}
+
+/// Few of the samples have a value then, and other values can be no multiples of what these have in
+/// common. Their bits end with many zeros.
+#[test]
+fn few_values() {
+    for seed in 0..20 {
+        let scale = [2.5, 0.5, 1.0, 1000.0, 0.1][seed % 5];
+        let len = if seed == 0 { 21_000 } else { 2500 };
+        let has_value = |i: usize| match seed / 5 {
+            0 => i >= len - len / 20,
+            1 => i % 64 == 7,
+            2 => mix(i + seed).is_multiple_of(20),
+            _ => mix(i / 100 + seed).is_multiple_of(10),
+        };
+        let number = |i| has_value(i).then(|| mix(i * 31 + seed) % 3000 + 1000);
+        roundtrip((0..len).map(|i| Some(number(i)? as f64 * scale)).collect());
+        roundtrip(
+            (0..len)
+                .map(|i| Some(number(i)? as f32 * scale as f32))
+                .collect(),
+        );
+        roundtrip((0..len).map(|i| Some((number(i)? * 5) << 40)).collect());
+        roundtrip(
+            (0..len)
+                .map(|i| Some((number(i)? as i64 * 7) << 34))
+                .collect(),
+        );
+    }
+}
+
+/// Only some of them are multiples.
+#[test]
+fn division() {
+    for odd in [1u32, 3, 625, u32::MAX] {
+        for shift in [0, 1, 20, 31, 32, 40, 52, 63] {
+            let factor = Factor::new((odd as u64) << shift);
+            let Some(max) = (u64::MAX >> shift)
+                .checked_div(odd as u64)
+                .filter(|m| *m > 0)
+            else {
+                continue;
+            };
+            let max = max.min(u32::MAX as u64);
+            let base = u64::MAX / 3;
+            let multiples = (0..300).map(|i| mix(i) % max + 1).chain([0, max]);
+            let multiples: Vec<u64> = multiples.collect();
+            let numbers = multiples
+                .iter()
+                .map(|i| base.wrapping_add(factor.multiply(*i)));
+            let numbers: Vec<u64> = numbers.collect();
+            let mut divided = numbers.clone();
+            assert!(factor.divide(&mut divided, base, factor.multiply(max)));
+            assert_eq!(divided, multiples);
+            if odd == 1 && shift == 0 {
+                continue;
+            }
+            for i in [0, 150, 299] {
+                for bit in 0..64 {
+                    let other = factor.multiply(multiples[i]) ^ 1 << bit;
+                    if other % factor.multiply(1) == 0 || other > factor.multiply(max) {
+                        continue;
+                    }
+                    let mut others = numbers.clone();
+                    others[i] = base.wrapping_add(other);
+                    let mut divided = others.clone();
+                    assert!(!factor.divide(&mut divided, base, factor.multiply(max)));
+                    assert_eq!(divided, others, "{odd} << {shift}, {i}: {bit}");
+                }
+            }
         }
     }
 }
