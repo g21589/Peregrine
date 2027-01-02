@@ -1,6 +1,6 @@
 use polars_error::polars_warn;
 
-use crate::{Engine, FileAdvice, ResolveMode, SpillFormat};
+use crate::{Engine, FileAdvice, MemoryAlgorithm, MemoryFormat, ResolveMode, SpillFormat};
 
 pub fn parse_bool(var: &str, val: &str) -> Option<bool> {
     match val.trim_ascii() {
@@ -76,6 +76,26 @@ pub fn parse_file_advice(var: &str, val: &str) -> Option<FileAdvice> {
 
 pub fn parse_resolve_mode(var: &str, val: &str) -> Option<ResolveMode> {
     match val.trim_ascii().parse::<ResolveMode>() {
+        Ok(x) => Some(x),
+        Err(e) => {
+            polars_warn!("illegal value '{val}' found while parsing option '{var}' ({e})");
+            None
+        },
+    }
+}
+
+pub fn parse_memory_format(var: &str, val: &str) -> Option<MemoryFormat> {
+    match val.trim_ascii().parse::<MemoryFormat>() {
+        Ok(x) => Some(x),
+        Err(e) => {
+            polars_warn!("illegal value '{val}' found while parsing option '{var}' ({e})");
+            None
+        },
+    }
+}
+
+pub fn parse_memory_algorithm(var: &str, val: &str) -> Option<MemoryAlgorithm> {
+    match val.trim_ascii().parse::<MemoryAlgorithm>() {
         Ok(x) => Some(x),
         Err(e) => {
             polars_warn!("illegal value '{val}' found while parsing option '{var}' ({e})");

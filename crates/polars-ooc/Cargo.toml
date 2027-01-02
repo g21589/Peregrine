@@ -19,7 +19,7 @@ polars-config = { workspace = true }
 polars-core = { workspace = true, features = ["algorithm_group_by", "dtype-struct"] }
 polars-error = { workspace = true }
 polars-io = { workspace = true, features = ["ipc", "ipc_streaming"] }
-polars-parquet = { workspace = true }
+polars-parquet = { workspace = true, features = ["compression"] }
 polars-utils = { workspace = true, features = ["sysinfo"] }
 rand = { workspace = true }
 rand_distr = { workspace = true }

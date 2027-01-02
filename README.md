@@ -212,7 +212,17 @@ pl.Config.set_memory_compression("always")  # Or "auto", the default, or "never"
 df = pl.read_parquet("sales.parquet", memory_compression="never")
 ```
 
-See [Configuration](docs/configuration.md) for all settings.
+The format can be chosen too. Instead of its own, Peregrine can keep the data as Parquet pages, with
+Snappy, LZ4, Zstandard, gzip or Brotli:
+
+```python
+pl.Config.set_memory_compression_format("parquet")
+pl.Config.set_memory_compression_algorithm("zstd", level=3)
+```
+
+The default is the fastest, and takes about as little memory as Parquet with Zstandard, the smallest of
+these. See [Configuration](docs/configuration.md#format-and-algorithm) for a comparison, and for all
+other settings.
 
 ## Compatibility
 

@@ -43,7 +43,8 @@ change in most programs.
 
 - `read_csv` and `scan_csv` also take a `separator` of several characters, such as `||`. Polars
   raises an error.
-- `pl.Config.set_memory_compression` and the argument `memory_compression` of `read_parquet`, see
+- `pl.Config.set_memory_compression`, `set_memory_compression_format` and
+  `set_memory_compression_algorithm`, and the argument `memory_compression` of `read_parquet`, see
   [Configuration](configuration.md).
 - From version 0.0.8 on, a `LazyFrame` has all methods and operators of a `DataFrame`, see below.
 

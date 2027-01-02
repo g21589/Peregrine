@@ -41,6 +41,29 @@ mod tests {
     }
 
     #[test]
+    fn to_plain() -> Result<(), ParquetError> {
+        fn check<T: NativeType>(values: impl Fn(u64) -> T) -> Result<(), ParquetError> {
+            for len in [0, 1, 15, 16, 17, 1000] {
+                let values: Vec<T> = (0..len).map(&values).collect();
+                let plain: Vec<u8> = (values.iter())
+                    .flat_map(|value| value.to_le_bytes().as_ref().to_vec())
+                    .collect();
+                let mut buffer = vec![];
+                encode(&values, &mut buffer);
+                let mut decoder = Decoder::try_new(&buffer, size_of::<T>())?;
+                assert_eq!(decoder.to_plain(), plain);
+                if decoder.move_next() {
+                    assert_eq!(decoder.to_plain(), plain[size_of::<T>()..]);
+                }
+            }
+            Ok(())
+        }
+        check(|i| i as f64 / 7.0)?;
+        check(|i| i as f32 / 7.0)?;
+        check(|i| i as i64 * 0x123456789ABCD)
+    }
+
+    #[test]
     fn fails_for_invalid_values_size() -> Result<(), ParquetError> {
         let buffer = vec![0; 12];
 

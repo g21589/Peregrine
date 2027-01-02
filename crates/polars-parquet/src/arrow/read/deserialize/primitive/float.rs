@@ -8,12 +8,10 @@ use super::{ClosureDecoderFunction, DecoderFunction, PrimitiveDecoder, UnitDecod
 use crate::parquet::encoding::{Encoding, byte_stream_split, hybrid_rle};
 use crate::parquet::error::ParquetResult;
 use crate::parquet::page::{DataPage, DictPage, split_buffer, split_plain_buffer_values};
-use crate::parquet::types::{NativeType as ParquetNativeType, decode};
+use crate::parquet::types::NativeType as ParquetNativeType;
 use crate::read::Filter;
 use crate::read::deserialize::dictionary_encoded;
-use crate::read::deserialize::utils::{
-    dict_indices_decoder, freeze_validity, unspecialized_decode,
-};
+use crate::read::deserialize::utils::{dict_indices_decoder, freeze_validity};
 use crate::read::expr::{ParquetScalar, SpecializedParquetColumnExpr};
 
 #[allow(clippy::large_enum_variant)]
@@ -234,20 +232,16 @@ where
                 &mut decoded.1,
                 &mut decoded.0,
             ),
-            StateTranslation::ByteStreamSplit(mut decoder) => {
-                let num_rows = decoder.len();
-                let mut iter = decoder.iter_converted(|v| self.0.decoder.decode(decode(v)));
-
-                unspecialized_decode(
-                    num_rows,
-                    || Ok(iter.next().unwrap()),
-                    filter,
-                    state.page_validity,
-                    state.is_optional,
-                    &mut decoded.1,
-                    &mut decoded.0,
-                )
-            },
+            StateTranslation::ByteStreamSplit(decoder) => super::plain::decode(
+                &decoder.to_plain(),
+                state.is_optional,
+                state.page_validity.as_ref(),
+                filter,
+                &mut decoded.1,
+                &mut self.0.intermediate,
+                &mut decoded.0,
+                self.0.decoder,
+            ),
         }
     }
 

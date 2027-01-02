@@ -57,7 +57,9 @@ pub(crate) fn encode_delta(
             utils::ExactSizedIter::new(array.views().iter().map(|v| v.length as i64), array.len());
         delta_bitpacked::encode(lengths, buffer, 1);
 
-        buffer.extend(array.values_iter().flatten());
+        for slice in array.values_iter() {
+            buffer.extend_from_slice(slice)
+        }
     }
 }
 

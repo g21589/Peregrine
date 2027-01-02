@@ -1,10 +1,11 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{LazyLock, Once};
 use std::time::Duration;
 
 mod cgroup;
 mod engine;
 mod file_advice;
+mod memory_format;
 mod parse;
 mod resolve_mode;
 mod spill_format;
@@ -12,6 +13,7 @@ pub mod spill_path;
 
 pub use engine::Engine;
 pub use file_advice::FileAdvice;
+pub use memory_format::{MemoryAlgorithm, MemoryFormat};
 use polars_error::{env_var, polars_warn};
 pub use resolve_mode::ResolveMode;
 pub use spill_format::SpillFormat;
@@ -39,6 +41,11 @@ const DEFAULT_IDEAL_MORSEL_SIZE: u64 = 100_000;
 
 const ENGINE_AFFINITY: &str = "POLARS_ENGINE_AFFINITY";
 const DEFAULT_ENGINE_AFFINITY: Engine = Engine::Auto;
+
+/// How Peregrine stores data that it keeps compressed in memory.
+const MEMORY_COMPRESSION_FORMAT: &str = "POLARS_MEMORY_COMPRESSION_FORMAT";
+const MEMORY_COMPRESSION_ALGORITHM: &str = "POLARS_MEMORY_COMPRESSION_ALGORITHM";
+const DEFAULT_MEMORY_COMPRESSION_ALGORITHM: MemoryAlgorithm = MemoryAlgorithm::Zstd(None);
 
 const PARQUET_BINARY_STATISTICS_TRUNCATE_LENGTH: &str =
     "POLARS_PARQUET_BINARY_STATISTICS_TRUNCATE_LEN";
@@ -199,6 +206,8 @@ static KNOWN_OPTIONS: &[&str] = &[
     MAX_THREADS,
     IDEAL_MORSEL_SIZE,
     ENGINE_AFFINITY,
+    MEMORY_COMPRESSION_FORMAT,
+    MEMORY_COMPRESSION_ALGORITHM,
     PARQUET_BINARY_STATISTICS_TRUNCATE_LENGTH,
     PRUNE_PARQUET_METADATA,
     ALLOW_NESTED_CSPE,
@@ -274,6 +283,8 @@ pub struct Config {
     max_threads: AtomicU64,
     ideal_morsel_size: AtomicU64,
     engine_affinity: AtomicU8,
+    memory_compression_format: AtomicU8,
+    memory_compression_algorithm: AtomicU16,
     parquet_binary_statistics_truncate_length: AtomicU64,
     prune_parquet_metadata: AtomicBool,
     allow_nested_cspe: AtomicBool,
@@ -335,6 +346,8 @@ impl Config {
             max_threads: AtomicU64::new(default_max_threads()),
             ideal_morsel_size: AtomicU64::new(DEFAULT_IDEAL_MORSEL_SIZE),
             engine_affinity: AtomicU8::new(DEFAULT_ENGINE_AFFINITY as u8),
+            memory_compression_format: AtomicU8::new(0),
+            memory_compression_algorithm: AtomicU16::new(0),
             parquet_binary_statistics_truncate_length: AtomicU64::new(
                 DEFAULT_PARQUET_BINARY_STATISTICS_TRUNCATE_LENGTH,
             ),
@@ -504,6 +517,16 @@ impl Config {
             ENGINE_AFFINITY => self.engine_affinity.store(
                 val.and_then(|x| parse::parse_engine(var, x))
                     .unwrap_or(DEFAULT_ENGINE_AFFINITY) as u8,
+                Ordering::Relaxed,
+            ),
+            MEMORY_COMPRESSION_FORMAT => self.memory_compression_format.store(
+                val.and_then(|x| parse::parse_memory_format(var, x))
+                    .map_or(0, |format| format as u8),
+                Ordering::Relaxed,
+            ),
+            MEMORY_COMPRESSION_ALGORITHM => self.memory_compression_algorithm.store(
+                val.and_then(|x| parse::parse_memory_algorithm(var, x))
+                    .map_or(0, MemoryAlgorithm::to_bits),
                 Ordering::Relaxed,
             ),
             PARQUET_BINARY_STATISTICS_TRUNCATE_LENGTH => {
@@ -783,6 +806,23 @@ impl Config {
     #[inline(always)]
     pub fn engine_affinity(&self) -> Engine {
         Engine::from_discriminant(self.engine_affinity.load(Ordering::Relaxed))
+    }
+
+    /// The format of data that is kept compressed in memory. To choose an algorithm also chooses
+    /// the only format that has one, unless the format is set too.
+    pub fn memory_compression_format(&self) -> MemoryFormat {
+        let format = self.memory_compression_format.load(Ordering::Relaxed);
+        let algorithm = self.memory_compression_algorithm.load(Ordering::Relaxed);
+        MemoryFormat::from_discriminant(format).unwrap_or(match algorithm {
+            0 => MemoryFormat::Native,
+            _ => MemoryFormat::Parquet,
+        })
+    }
+
+    /// The algorithm for [`MemoryFormat::Parquet`].
+    pub fn memory_compression_algorithm(&self) -> MemoryAlgorithm {
+        let bits = self.memory_compression_algorithm.load(Ordering::Relaxed);
+        MemoryAlgorithm::from_bits(bits).unwrap_or(DEFAULT_MEMORY_COMPRESSION_ALGORITHM)
     }
 
     /// Target byte length to truncate statistics to for binary/string columns in parquet.
@@ -1110,4 +1150,33 @@ pub fn get_ooc_dirty_limit_bytes() -> u64 {
 #[inline(always)]
 pub fn get_ooc_max_dirty_bytes() -> u64 {
     OOC_MAX_DIRTY_BYTES_ATOMIC.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_memory_compression() {
+        let config = Config::new();
+        let set = |format, algorithm| {
+            config.apply_env_var(MEMORY_COMPRESSION_FORMAT, format);
+            config.apply_env_var(MEMORY_COMPRESSION_ALGORITHM, algorithm);
+            (
+                config.memory_compression_format(),
+                config.memory_compression_algorithm(),
+            )
+        };
+        let default = DEFAULT_MEMORY_COMPRESSION_ALGORITHM;
+        let zstd = MemoryAlgorithm::Zstd(Some(3));
+        use MemoryFormat::{Native, Parquet};
+        assert_eq!(set(None, None), (Native, default));
+        assert_eq!(set(Some("parquet"), None), (Parquet, default));
+        assert_eq!(set(Some("parquet"), Some("zstd:3")), (Parquet, zstd));
+        // Only one format has algorithms.
+        assert_eq!(set(None, Some("zstd:3")), (Parquet, zstd));
+        assert_eq!(set(Some("native"), Some("zstd:3")), (Native, zstd));
+        // These give a warning.
+        assert_eq!(set(Some("arrow"), Some("lz4:3")), (Native, default));
+    }
 }
