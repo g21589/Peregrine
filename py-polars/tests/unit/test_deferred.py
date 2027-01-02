@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         JoinStrategy,
         MaintainOrderJoin,
         MemoryCompression,
+        PolarsDataType,
     )
 
 N = 1000
@@ -177,6 +178,19 @@ def test_memory_compression_pyarrow(path: Path, df: pl.DataFrame) -> None:
         result = pl.read_parquet(path, use_pyarrow=True, memory_compression=policy)
         assert is_deferred(result) == (policy == "always")
         assert_frame_equal(result, df)
+
+
+@pytest.mark.parametrize("dtype", [pl.Float64, pl.Int64, pl.Duration])
+def test_memory_compression_of_few_values(
+    tmp_path: Path, dtype: PolarsDataType
+) -> None:
+    # What the few values that are looked at have in common is not true for all.
+    numbers = [None] * 20_000 + [1000 + i * i * 82 % 997 for i in range(1000)]
+    factor = 5.0 if dtype == pl.Float64 else 5 << 40
+    df = pl.DataFrame({"a": numbers}).select((pl.col("a") * factor).cast(dtype))
+    df.write_parquet(tmp_path / "few.parquet")
+    result = pl.read_parquet(tmp_path / "few.parquet", memory_compression="always")
+    assert_frame_equal(result, df, check_exact=True)
 
 
 def test_memory_compression_on_pinned_columns(path: Path) -> None:

@@ -419,12 +419,16 @@ pub fn cut_off(values: &mut [u64], base: u64, limit: u64, outside: &mut [u64]) {
 #[inline(never)]
 pub fn divide_exactly(values: &mut [u64], base: u64, odd: u32, shift: u32, inverse: u32) -> bool {
     const LOW: u64 = u32::MAX as u64;
-    // The quotient is right if the product is.
+    // The quotient is right if the product is. The bits that are shifted out are compared on their
+    // own, as a shifted product would lose its highest bits: if `shift` is large, any number would
+    // pass as a multiple, with a quotient that is too large for its range.
+    let rest = (1u64 << shift) - 1;
     let divide = |value: u64| {
         let distance = value.wrapping_sub(base);
-        let quotient = ((distance >> shift) as u32).wrapping_mul(inverse) as u64;
-        let product = (quotient & LOW).wrapping_mul(odd as u64) << shift;
-        (quotient, product ^ distance)
+        let shifted = distance >> shift;
+        let quotient = (shifted as u32).wrapping_mul(inverse) as u64;
+        let product = (quotient & LOW).wrapping_mul(odd as u64);
+        (quotient, (product ^ shifted) | (distance & rest))
     };
     for done in (0..values.len()).step_by(128) {
         let end = (done + 128).min(values.len());
