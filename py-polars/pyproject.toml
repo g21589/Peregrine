@@ -9,7 +9,7 @@ readme = "PYPI.md"
 # Polars is by Ritchie Vink and others, see LICENSE. They do not support this package.
 authors = [{ name = "The contributors of Peregrine and Polars" }]
 # The version of Polars that it is based on is `PYPOLARS_VERSION` in `crates/polars-python/src/lib.rs`.
-version = "0.0.7"
+version = "0.0.8"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 

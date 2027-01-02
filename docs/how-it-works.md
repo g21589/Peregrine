@@ -78,6 +78,8 @@ compressed, and the rest of the query reads it a few rows at a time.
 - Joins that keep the order of the rows hold one of their two tables in memory. After three joins
   with tables that are not much smaller than the DataFrame, the result is stored, so that many
   joins in a row do not hold all of these tables at once.
+- If the order of the rows does not matter in the end, as before a `group_by`, joins of several tables
+  run in the order that keeps the fewest rows, as in a lazy query.
 - `join_where` compares the rows of a file with each range if there are at most 32 of them, and keeps
   none. With more ranges it sorts the rows. `align_frames` sorts the DataFrames by their keys and
   goes through them together.

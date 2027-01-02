@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 506" width="960" height="506" role="img" aria-labelledby="title desc">
 <title id="title">Memory and time of Polars and Peregrine</title>
-<desc id="desc">Filter rows: Polars DataFrame 2,118 MB and 0.90 s, Polars LazyFrame 364 MB and 0.61 s, Peregrine 54 MB and 0.59 s; Group by, 5 million text keys: Polars DataFrame 4,489 MB and 2.66 s, Polars LazyFrame 1,613 MB and 1.47 s, Peregrine 225 MB and 1.06 s; Join with 4 million rows: Polars DataFrame 3,568 MB and 2.62 s, Polars LazyFrame 2,024 MB and 1.50 s, Peregrine 225 MB and 1.27 s; Sort: Polars DataFrame 4,692 MB and 3.46 s, Polars LazyFrame 3,795 MB and 2.37 s, Peregrine 438 MB and 2.36 s; Window function: Polars DataFrame 2,150 MB and 1.01 s, Polars LazyFrame 489 MB and 0.28 s, Peregrine 87 MB and 0.29 s.</desc>
+<desc id="desc">Filter rows: Polars DataFrame 2,122 MB and 0.90 s, Polars LazyFrame 367 MB and 0.65 s, Peregrine 48 MB and 0.60 s; Group by, 5 million text keys: Polars DataFrame 4,390 MB and 3.25 s, Polars LazyFrame 1,557 MB and 1.84 s, Peregrine 220 MB and 1.35 s; Join with 4 million rows: Polars DataFrame 3,552 MB and 3.09 s, Polars LazyFrame 1,985 MB and 1.96 s, Peregrine 231 MB and 1.52 s; Sort: Polars DataFrame 4,632 MB and 4.13 s, Polars LazyFrame 3,386 MB and 3.31 s, Peregrine 431 MB and 3.18 s; Window function: Polars DataFrame 2,152 MB and 1.07 s, Polars LazyFrame 487 MB and 0.30 s, Peregrine 86 MB and 0.32 s.</desc>
 <style>
 text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 14px; fill: #191919; }
 .title { font-size: 21px; font-weight: bold; }
@@ -32,68 +32,68 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
 <rect x="352" y="87" width="12" height="12" rx="2" class="ours"/>
 <text x="371" y="98">Peregrine</text>
 <text x="262" y="132" class="head">Peak memory, MB</text>
-<path d="M262 148h113.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-113.4z" class="first"/>
-<text x="385.4" y="159" class="mut small">2,118</text>
-<path d="M262 164h16.2a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-16.2z" class="second"/>
-<text x="288.2" y="175" class="mut small">364</text>
-<path d="M262 180h0.0a3.0 4 0 0 1 3.0 4v6a3.0 4 0 0 1 -3.0 4h-0.0z" class="ours"/>
-<text x="271.0" y="191" class="head small">54</text>
-<path d="M262 218h244.8a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-244.8z" class="first"/>
-<text x="516.8" y="229" class="mut small">4,489</text>
-<path d="M262 234h85.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-85.4z" class="second"/>
-<text x="357.4" y="245" class="mut small">1,613</text>
-<path d="M262 250h8.5a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-8.5z" class="ours"/>
-<text x="280.5" y="261" class="head small">225</text>
-<path d="M262 288h193.8a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-193.8z" class="first"/>
-<text x="465.8" y="299" class="mut small">3,568</text>
-<path d="M262 304h108.2a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-108.2z" class="second"/>
-<text x="380.2" y="315" class="mut small">2,024</text>
-<path d="M262 320h8.5a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-8.5z" class="ours"/>
-<text x="280.5" y="331" class="head small">225</text>
+<path d="M262 148h115.1a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-115.1z" class="first"/>
+<text x="387.1" y="159" class="mut small">2,122</text>
+<path d="M262 164h16.6a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-16.6z" class="second"/>
+<text x="288.6" y="175" class="mut small">367</text>
+<path d="M262 180h0.0a2.7 4 0 0 1 2.7 4v6a2.7 4 0 0 1 -2.7 4h-0.0z" class="ours"/>
+<text x="270.7" y="191" class="head small">48</text>
+<path d="M262 218h242.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-242.4z" class="first"/>
+<text x="514.4" y="229" class="mut small">4,390</text>
+<path d="M262 234h83.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-83.4z" class="second"/>
+<text x="355.4" y="245" class="mut small">1,557</text>
+<path d="M262 250h8.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-8.4z" class="ours"/>
+<text x="280.4" y="261" class="head small">220</text>
+<path d="M262 288h195.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-195.4z" class="first"/>
+<text x="467.4" y="299" class="mut small">3,552</text>
+<path d="M262 304h107.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-107.4z" class="second"/>
+<text x="379.4" y="315" class="mut small">1,985</text>
+<path d="M262 320h9.0a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-9.0z" class="ours"/>
+<text x="281.0" y="331" class="head small">231</text>
 <path d="M262 358h256.0a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-256.0z" class="first"/>
-<text x="528.0" y="369" class="mut small">4,692</text>
-<path d="M262 374h206.3a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-206.3z" class="second"/>
-<text x="478.3" y="385" class="mut small">3,795</text>
-<path d="M262 390h20.3a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-20.3z" class="ours"/>
-<text x="292.3" y="401" class="head small">438</text>
-<path d="M262 428h115.2a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-115.2z" class="first"/>
-<text x="387.2" y="439" class="mut small">2,150</text>
-<path d="M262 444h23.1a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-23.1z" class="second"/>
-<text x="295.1" y="455" class="mut small">489</text>
+<text x="528.0" y="369" class="mut small">4,632</text>
+<path d="M262 374h186.1a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-186.1z" class="second"/>
+<text x="458.1" y="385" class="mut small">3,386</text>
+<path d="M262 390h20.2a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-20.2z" class="ours"/>
+<text x="292.2" y="401" class="head small">431</text>
+<path d="M262 428h116.8a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-116.8z" class="first"/>
+<text x="388.8" y="439" class="mut small">2,152</text>
+<path d="M262 444h23.3a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-23.3z" class="second"/>
+<text x="295.3" y="455" class="mut small">487</text>
 <path d="M262 460h0.8a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-0.8z" class="ours"/>
-<text x="272.8" y="471" class="head small">87</text>
+<text x="272.8" y="471" class="head small">86</text>
 <path d="M261.5 144V478" class="base"/>
 <text x="622" y="132" class="head">Time, seconds</text>
-<path d="M622 148h60.7a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-60.7z" class="first"/>
-<text x="692.7" y="159" class="mut small">0.90</text>
-<path d="M622 164h40.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-40.4z" class="second"/>
-<text x="672.4" y="175" class="mut small">0.61</text>
-<path d="M622 180h38.9a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-38.9z" class="ours"/>
-<text x="670.9" y="191" class="head small">0.59</text>
-<path d="M622 218h188.0a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-188.0z" class="first"/>
-<text x="820.0" y="229" class="mut small">2.66</text>
-<path d="M622 234h102.0a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-102.0z" class="second"/>
-<text x="734.0" y="245" class="mut small">1.47</text>
-<path d="M622 250h72.3a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-72.3z" class="ours"/>
-<text x="704.3" y="261" class="head small">1.06</text>
-<path d="M622 288h185.0a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-185.0z" class="first"/>
-<text x="817.0" y="299" class="mut small">2.62</text>
-<path d="M622 304h104.0a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-104.0z" class="second"/>
-<text x="736.0" y="315" class="mut small">1.50</text>
-<path d="M622 320h87.7a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-87.7z" class="ours"/>
-<text x="719.7" y="331" class="head small">1.27</text>
+<path d="M622 148h50.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-50.4z" class="first"/>
+<text x="682.4" y="159" class="mut small">0.90</text>
+<path d="M622 164h35.3a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-35.3z" class="second"/>
+<text x="667.3" y="175" class="mut small">0.65</text>
+<path d="M622 180h32.1a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-32.1z" class="ours"/>
+<text x="664.1" y="191" class="head small">0.60</text>
+<path d="M622 218h192.5a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-192.5z" class="first"/>
+<text x="824.5" y="229" class="mut small">3.25</text>
+<path d="M622 234h107.2a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-107.2z" class="second"/>
+<text x="739.2" y="245" class="mut small">1.84</text>
+<path d="M622 250h77.7a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-77.7z" class="ours"/>
+<text x="709.7" y="261" class="head small">1.35</text>
+<path d="M622 288h183.3a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-183.3z" class="first"/>
+<text x="815.3" y="299" class="mut small">3.09</text>
+<path d="M622 304h114.6a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-114.6z" class="second"/>
+<text x="746.6" y="315" class="mut small">1.96</text>
+<path d="M622 320h87.9a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-87.9z" class="ours"/>
+<text x="719.9" y="331" class="head small">1.52</text>
 <path d="M622 358h246.0a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-246.0z" class="first"/>
-<text x="878.0" y="369" class="mut small">3.46</text>
-<path d="M622 374h166.9a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-166.9z" class="second"/>
-<text x="798.9" y="385" class="mut small">2.37</text>
-<path d="M622 390h166.9a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-166.9z" class="ours"/>
-<text x="798.9" y="401" class="head small">2.36</text>
-<path d="M622 428h68.7a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-68.7z" class="first"/>
-<text x="700.7" y="439" class="mut small">1.01</text>
-<path d="M622 444h16.2a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-16.2z" class="second"/>
-<text x="648.2" y="455" class="mut small">0.28</text>
-<path d="M622 460h16.8a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-16.8z" class="ours"/>
-<text x="648.8" y="471" class="head small">0.29</text>
+<text x="878.0" y="369" class="mut small">4.13</text>
+<path d="M622 374h196.4a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-196.4z" class="second"/>
+<text x="828.4" y="385" class="mut small">3.31</text>
+<path d="M622 390h188.5a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-188.5z" class="ours"/>
+<text x="820.5" y="401" class="head small">3.18</text>
+<path d="M622 428h60.7a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-60.7z" class="first"/>
+<text x="692.7" y="439" class="mut small">1.07</text>
+<path d="M622 444h13.9a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-13.9z" class="second"/>
+<text x="645.9" y="455" class="mut small">0.30</text>
+<path d="M622 460h15.1a4.0 4 0 0 1 4.0 4v6a4.0 4 0 0 1 -4.0 4h-15.1z" class="ours"/>
+<text x="647.1" y="471" class="head small">0.32</text>
 <path d="M621.5 144V478" class="base"/>
 <text x="32" y="176">Filter rows</text>
 <text x="32" y="246">Group by, 5 million text keys</text>
