@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 486" width="960" height="486" role="img" aria-labelledby="title desc">
 <title id="title">From a table to packs of 1,024 values</title>
-<desc id="desc">A table is cut into blocks of 98,304 rows, each column by itself. A block of a column is 96 packs of 1,024 values. Each pack has a header and values of a few bits each. 1,307 MB become 163 MB.</desc>
+<desc id="desc">A table is cut into blocks of 98,304 rows, each column by itself. A block of a column is 96 packs of 1,024 values. Each pack has a header and values of a few bits each. 1,307 MB become 130 MB.</desc>
 <style>
 text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 14px; fill: #191919; }
 .title { font-size: 21px; font-weight: bold; }
@@ -67,9 +67,9 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
 <polygon points="262,254 254,249.5 254,258.5" class="tip"/>
 <text x="276" y="104" class="head">2  Blocks</text>
 <text x="276" y="125" class="mut small">Each column by itself, 98,304 rows</text>
-<rect x="276" y="146" width="11" height="21" rx="1" class="packbar"/>
+<rect x="276" y="146" width="11" height="21" rx="1" class="raw"/>
 <rect x="289" y="146" width="11" height="21" rx="1" class="raw"/>
-<rect x="302" y="146" width="11" height="21" rx="1" class="raw"/>
+<rect x="302" y="146" width="11" height="21" rx="1" class="packbar"/>
 <rect x="315" y="146" width="11" height="21" rx="1" class="raw"/>
 <rect x="328" y="146" width="11" height="21" rx="1" class="raw"/>
 <rect x="341" y="146" width="11" height="21" rx="1" class="raw"/>
@@ -196,44 +196,44 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
 <rect x="458" y="314" width="11" height="21" rx="1" class="raw"/>
 <rect x="471" y="314" width="11" height="21" rx="1" class="raw"/>
 <text x="276" y="361" class="mut small">62 of them for each column</text>
-<path d="M281.5 144V136H526V232" class="arrow"/>
+<path d="M307.5 144V136H526V232" class="arrow"/>
 <path d="M526 232L550 232" class="arrow"/>
 <polygon points="550,232 542,227.5 542,236.5" class="tip"/>
 <text x="560" y="104" class="head">3  Packs</text>
-<text x="560" y="125" class="mut small">96 in a block, 1,024 values each. Here l_orderkey</text>
+<text x="560" y="125" class="mut small">96 in a block, 1,024 values each. Here l_suppkey</text>
 <rect x="560" y="146" width="92" height="24" rx="3" class="once"/>
 <text x="606" y="163" class="mid small">header</text>
-<rect x="656" y="146" width="204" height="24" rx="3" class="pack"/>
-<text x="758" y="163" class="mid small">1,024 × 6 bits</text>
+<rect x="656" y="146" width="238" height="24" rx="3" class="pack"/>
+<text x="775" y="163" class="mid small">1,024 × 14 bits</text>
 <rect x="560" y="175" width="92" height="24" rx="3" class="once"/>
 <text x="606" y="192" class="mid small">header</text>
-<rect x="656" y="175" width="204" height="24" rx="3" class="pack"/>
-<text x="758" y="192" class="mid small">1,024 × 6 bits</text>
+<rect x="656" y="175" width="238" height="24" rx="3" class="pack"/>
+<text x="775" y="192" class="mid small">1,024 × 14 bits</text>
 <rect x="560" y="204" width="92" height="24" rx="3" class="once"/>
 <text x="606" y="221" class="mid small">header</text>
-<rect x="656" y="204" width="204" height="24" rx="3" class="pack"/>
-<text x="758" y="221" class="mid small">1,024 × 6 bits</text>
+<rect x="656" y="204" width="238" height="24" rx="3" class="pack"/>
+<text x="775" y="221" class="mid small">1,024 × 14 bits</text>
 <rect x="560" y="233" width="92" height="24" rx="3" class="once"/>
 <text x="606" y="250" class="mid small">header</text>
-<rect x="656" y="233" width="204" height="24" rx="3" class="pack"/>
-<text x="758" y="250" class="mid small">1,024 × 6 bits</text>
+<rect x="656" y="233" width="238" height="24" rx="3" class="pack"/>
+<text x="775" y="250" class="mid small">1,024 × 14 bits</text>
 <rect x="560" y="262" width="92" height="24" rx="3" class="once"/>
 <text x="606" y="279" class="mid small">header</text>
 <rect x="656" y="262" width="238" height="24" rx="3" class="pack"/>
-<text x="775" y="279" class="mid small">1,024 × 7 bits</text>
+<text x="775" y="279" class="mid small">1,024 × 14 bits</text>
 <rect x="560" y="291" width="92" height="24" rx="3" class="once"/>
 <text x="606" y="308" class="mid small">header</text>
 <rect x="656" y="291" width="238" height="24" rx="3" class="pack"/>
-<text x="775" y="308" class="mid small">1,024 × 7 bits</text>
+<text x="775" y="308" class="mid small">1,024 × 14 bits</text>
 <text x="606" y="334" class="mid mut">⋮</text>
-<text x="758" y="334" class="mid mut">⋮</text>
-<text x="560" y="361" class="mut small">32 bytes</text>
-<text x="656" y="361" class="mut small">768 or 896 bytes, instead of 8,192</text>
+<text x="775" y="334" class="mid mut">⋮</text>
+<text x="560" y="361" class="mut small">16 bytes</text>
+<text x="656" y="361" class="mut small">1,792 bytes, instead of 8,192</text>
 <path d="M32 388H928" class="rule"/>
 <rect x="32" y="408" width="700" height="18" class="rawbar"/>
 <text x="742" y="422" class="num">1,307 MB</text>
 <text x="830" y="422" class="mut">in Polars</text>
-<rect x="32" y="440" width="87.3" height="18" class="packbar"/>
-<text x="129.3" y="454" class="num">163 MB</text>
-<text x="201.3" y="454" class="mut">compressed, and every value comes back the same to the last bit</text>
+<rect x="32" y="440" width="69.6" height="18" class="packbar"/>
+<text x="111.6" y="454" class="num">130 MB</text>
+<text x="183.6" y="454" class="mut">compressed, and every value comes back the same to the last bit</text>
 </svg>

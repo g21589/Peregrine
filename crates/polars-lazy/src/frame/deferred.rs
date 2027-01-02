@@ -41,7 +41,7 @@ use polars_plan::utils::{aexpr_to_leaf_names_iter, expr_to_leaf_column_names_ite
 use polars_stream::adds_floats;
 use polars_stream::compressed_table::{
     CompressedFrame, CompressedScan, CompressedTable, CompressedTableBuilder, PeakGuard, RowOrder,
-    constant_value, release_unused_memory, select_rows,
+    SharedTables, constant_value, release_unused_memory, select_rows,
 };
 use polars_utils::arena::{Arena, Node};
 #[cfg(feature = "range")]
@@ -2468,11 +2468,12 @@ impl LazyFrame {
         let sink: Arc<Mutex<(usize, Vec<GatherPart>)>> = Arc::new(Mutex::new((0, parts)));
         let callback = {
             let sink = sink.clone();
+            let tables = SharedTables::default();
             PlanCallback::new(move |df: DataFrame| {
                 let (offset, parts) = &mut *sink.lock().unwrap();
                 RAYON.install(|| {
                     let parts = parts.par_iter_mut();
-                    parts.try_for_each(|part| part.push(&df, *offset))
+                    parts.try_for_each(|part| part.push(&df, *offset, &tables))
                 })?;
                 *offset += df.height();
                 Ok(false)
@@ -3844,12 +3845,12 @@ impl GatherPart {
     }
 
     /// Takes the rows that this part needs from a part of the input that starts at `offset`.
-    fn push(&mut self, df: &DataFrame, offset: usize) -> PolarsResult<()> {
+    fn push(&mut self, df: &DataFrame, offset: usize, tables: &SharedTables) -> PolarsResult<()> {
         let is_needed = self.is_needed.clone().sliced(offset, df.height());
         if is_needed.set_bits() > 0 {
             let is_needed = BooleanChunked::from_bitmap(PlSmallStr::EMPTY, is_needed);
             let rows = df.filter_seq(&is_needed)?;
-            self.rows.push(CompressedFrame::new(&rows));
+            self.rows.push(CompressedFrame::new_similar(&rows, tables));
         }
         Ok(())
     }

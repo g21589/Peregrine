@@ -1,14 +1,14 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
-use polars_ooc::CompressedFrame;
+use polars_ooc::{CompressedFrame, SharedTables};
 
 use super::compute_node_prelude::*;
 use super::in_memory_source::spawn_in_memory_senders;
 use crate::morsel::InFlightLimit;
 
 enum ReverseState {
-    Buffering(Mutex<Vec<(MorselSeq, CompressedFrame)>>),
+    Buffering(Mutex<Vec<(MorselSeq, CompressedFrame)>>, SharedTables),
     /// Every frame is taken once, the last one first.
     Emitting {
         frames: Vec<Mutex<Option<CompressedFrame>>>,
@@ -25,7 +25,7 @@ pub struct ReverseNode {
 impl ReverseNode {
     pub fn new() -> Self {
         Self {
-            state: ReverseState::Buffering(Mutex::default()),
+            state: ReverseState::Buffering(Mutex::default(), SharedTables::default()),
         }
     }
 }
@@ -55,7 +55,7 @@ impl ComputeNode for ReverseNode {
         }
 
         if recv[0] == PortState::Done
-            && let ReverseState::Buffering(frames) = &mut self.state
+            && let ReverseState::Buffering(frames, _) = &mut self.state
         {
             // Stop buffering and become a source.
             let mut frames = std::mem::take(frames.get_mut());
@@ -76,7 +76,7 @@ impl ComputeNode for ReverseNode {
         }
 
         match &self.state {
-            ReverseState::Buffering(_) => {
+            ReverseState::Buffering(..) => {
                 recv[0] = PortState::Ready;
                 send[0] = PortState::Blocked;
             },
@@ -105,7 +105,7 @@ impl ComputeNode for ReverseNode {
     ) {
         assert!(recv_ports.len() == 1 && send_ports.len() == 1);
         match &self.state {
-            ReverseState::Buffering(frames) => {
+            ReverseState::Buffering(frames, tables) => {
                 assert!(send_ports[0].is_none());
                 for mut recv in recv_ports[0].take().unwrap().parallel() {
                     join_handles.push(scope.spawn_task(TaskPriority::High, async move {
@@ -113,7 +113,7 @@ impl ComputeNode for ReverseNode {
                             let seq = morsel.seq();
                             let df = morsel.into_df().await;
                             if df.height() > 0 {
-                                let df = CompressedFrame::new(&df);
+                                let df = CompressedFrame::new_similar(&df, tables);
                                 frames.lock().push((seq, df));
                             }
                         }

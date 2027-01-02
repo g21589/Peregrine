@@ -286,8 +286,7 @@ impl Sink {
             let others = (!params.other_columns.is_empty())
                 .then(|| df.select(params.other_columns.iter().cloned()))
                 .transpose()?;
-            let num_partitions = self.partitions.num_partitions();
-            let morsel = SplitMorsel::new(df.height(), &split, num_partitions, others.as_ref());
+            let morsel = (self.partitions).split_morsel(df.height(), &split, others.as_ref());
             self.morsels.lock().push((seq, morsel));
         }
         Ok(())

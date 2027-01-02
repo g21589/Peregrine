@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use polars_core::schema::SchemaRef;
-use polars_ooc::CompressedFrame;
+use polars_ooc::{CompressedFrame, SharedTables};
 
 use super::compute_node_prelude::*;
 use super::in_memory_source::spawn_in_memory_senders;
@@ -27,6 +27,7 @@ enum Frame {
 struct Block {
     frames: Mutex<Vec<(MorselSeq, Frame)>>,
     bytes: AtomicUsize,
+    tables: SharedTables,
 }
 
 impl Block {
@@ -35,7 +36,7 @@ impl Block {
         let frame = if self.bytes.fetch_add(size, Ordering::Relaxed) + size <= MAX_PLAIN_BYTES {
             Frame::Plain(df)
         } else {
-            Frame::Compressed(CompressedFrame::new(&df))
+            Frame::Compressed(CompressedFrame::new_similar(&df, &self.tables))
         };
         self.frames.lock().push((seq, frame));
     }

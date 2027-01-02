@@ -8,8 +8,10 @@ mod spill_context;
 mod spill_frame;
 mod spill_token;
 
+pub use codec::CompressedNumbers;
 pub use compressed_frame::{
-    AscendingRows, CompressedChunks, CompressedFrame, RowRef, RowRun, Rows, SharedTables,
+    AscendingRows, CompressedChunks, CompressedFrame, RowRange, RowRef, RowRun, Rows, SharedTables,
+    Split,
 };
 pub use dirty_limit::{PeakGuard, release_unused_memory};
 pub use global_alloc::{Allocator, estimate_memory_usage};

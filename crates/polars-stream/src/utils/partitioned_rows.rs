@@ -2,8 +2,8 @@
 //! that are computed per partition and put back in the order of the rows.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use polars_arrow::array::builder::ShareStrategy;
@@ -260,8 +260,9 @@ pub struct PartitionedRows {
     partitions: Vec<Mutex<Partition>>,
     /// The size of the frames before they are compressed.
     frame_bytes: usize,
-    /// The frames are small, and their rows similar.
-    tables: OnceLock<SharedTables>,
+    tables: SharedTables,
+    /// For the columns that are not divided.
+    kept_tables: SharedTables,
 }
 
 impl PartitionedRows {
@@ -270,7 +271,8 @@ impl PartitionedRows {
         Self {
             partitions: (0..num_partitions).map(|_| Mutex::default()).collect(),
             frame_bytes: buffer_bytes / num_partitions,
-            tables: OnceLock::new(),
+            tables: SharedTables::default(),
+            kept_tables: SharedTables::default(),
         }
     }
 
@@ -322,11 +324,23 @@ impl PartitionedRows {
                     let df = partition.freeze().unwrap();
                     (partition.frames.len() - 1, df)
                 };
-                let tables = self.tables.get_or_init(|| SharedTables::new(df.width()));
-                let rows = FrameRows::Compressed(CompressedFrame::new_similar(&df, tables));
+                let rows = CompressedFrame::new_similar(&df, &self.tables);
+                let rows = FrameRows::Compressed(rows);
                 self.partitions[p].lock().frames[frame].rows = rows;
             }
         }
+    }
+
+    /// What is needed to put the results for the rows of this morsel back in their order, after
+    /// the columns in `kept`.
+    pub fn split_morsel(
+        &self,
+        height: usize,
+        split: &SplitRows,
+        kept: Option<&DataFrame>,
+    ) -> SplitMorsel {
+        let kept = kept.map(|kept| CompressedFrame::new_similar(kept, &self.kept_tables));
+        SplitMorsel::new(height, split, self.num_partitions(), kept)
     }
 
     /// The partitions in the order of their numbers. Some may be empty.
@@ -357,11 +371,11 @@ pub struct SplitMorsel {
 }
 
 impl SplitMorsel {
-    pub fn new(
+    fn new(
         height: usize,
         split: &SplitRows,
         num_partitions: usize,
-        kept: Option<&DataFrame>,
+        kept: Option<CompressedFrame>,
     ) -> Self {
         let mut partition_of_row = vec![0 as IdxSize; height];
         let mut counts = Vec::with_capacity(num_partitions);
@@ -377,7 +391,7 @@ impl SplitMorsel {
             height,
             partitions: CompressedFrame::new(&partitions.into_frame()),
             counts,
-            kept: kept.map(CompressedFrame::new),
+            kept,
         }
     }
 
@@ -411,6 +425,7 @@ pub struct ResultsInOrder {
     ranges: Vec<Mutex<Option<RowRange>>>,
     /// For every range the number of rows in each partition.
     counts: Vec<Vec<usize>>,
+    tables: SharedTables,
 }
 
 impl ResultsInOrder {
@@ -438,7 +453,11 @@ impl ResultsInOrder {
                 results: (0..num_partitions).map(|_| Mutex::new(None)).collect(),
             })));
         }
-        Self { ranges, counts }
+        Self {
+            ranges,
+            counts,
+            tables: SharedTables::default(),
+        }
     }
 
     pub fn num_ranges(&self) -> usize {
@@ -465,7 +484,7 @@ impl ResultsInOrder {
             let count = kept.as_ref().map_or(num_rows, Bitmap::set_bits);
             let rows = (count > 0).then(|| {
                 let results = results.slice(start..start + count);
-                CompressedFrame::new(&results)
+                CompressedFrame::new_similar(&results, &self.tables)
             });
             start += count;
             *range.lock().as_ref().unwrap().results[p].lock() = Some(Results { kept, rows });

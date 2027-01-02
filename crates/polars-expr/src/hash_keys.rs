@@ -14,7 +14,7 @@ use polars_core::frame::column::{DictionaryColumn, SharedDictionary};
 use polars_core::prelude::row_encode::_get_rows_encoded_unordered;
 use polars_core::prelude::{ChunkedArray, DataType, PlRandomState, PolarsDataType, *};
 use polars_core::series::Series;
-use polars_ooc::{CompressedFrame, Spillable};
+use polars_ooc::{CompressedFrame, SharedTables, Spillable};
 use polars_utils::IdxSize;
 use polars_utils::cardinality_sketch::CardinalitySketch;
 use polars_utils::f2_sketch::F2Sketch;
@@ -703,11 +703,11 @@ impl HashKeys {
         !matches!(self, HashKeys::RowEncoded(_))
     }
 
-    /// Compresses the key data and the stored hashes.
-    pub fn compress(&self) -> CompressedHashKeys {
+    /// Compresses the key data and the stored hashes. The tables are for all keys of the same kind.
+    pub fn compress(&self, tables: &SharedTables) -> CompressedHashKeys {
         let (frame, kind) = self.to_frame();
         CompressedHashKeys {
-            frame: CompressedFrame::new(&frame),
+            frame: CompressedFrame::new_similar(&frame, tables),
             kind,
         }
     }

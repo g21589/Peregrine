@@ -11,7 +11,7 @@ use polars_core::prelude::*;
 use polars_core::runtime::RAYON;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_defs::join::{IEJoinOptions, InequalityOperator, JoinArgs, JoinBuildSide};
-use polars_ooc::{CompressedChunks, CompressedFrame};
+use polars_ooc::{CompressedChunks, CompressedFrame, SharedTables};
 use polars_ops::frame::_finish_join;
 use polars_ops::series::{SearchSortedSide, search_sorted};
 use rayon::prelude::*;
@@ -123,9 +123,9 @@ enum PointRows {
 }
 
 impl PointRows {
-    fn compress(self) -> CompressedFrame {
+    fn compress(self, tables: &SharedTables) -> CompressedFrame {
         match self {
-            Self::Plain(df) => CompressedFrame::new_indexable(&df),
+            Self::Plain(df) => CompressedFrame::new_indexable(&df, tables),
             Self::Compressed(df) => df,
         }
     }
@@ -136,6 +136,7 @@ struct BuildState {
     /// The size of the point rows so far.
     bytes: AtomicUsize,
     morsels: Mutex<Vec<PointMorsel>>,
+    tables: SharedTables,
 }
 
 impl BuildState {
@@ -153,7 +154,7 @@ impl BuildState {
         let size = df.estimated_size(false);
         let mut rows = PointRows::Plain(df);
         if self.bytes.fetch_add(size, Ordering::Relaxed) + size > MIN_COMPRESSED_BYTES {
-            rows = PointRows::Compressed(rows.compress());
+            rows = PointRows::Compressed(rows.compress(&self.tables));
         }
         self.morsels.lock().push(PointMorsel { seq, key, rows });
         Ok(())
@@ -184,9 +185,12 @@ impl BuildState {
         );
 
         let points = if is_compressed {
+            let tables = mem::take(&mut self.tables);
             let chunks = RAYON.install(|| {
                 let morsels = morsels.into_par_iter();
-                morsels.map(|morsel| morsel.rows.compress()).collect()
+                morsels
+                    .map(|morsel| morsel.rows.compress(&tables))
+                    .collect()
             });
             Points::Compressed {
                 chunks: CompressedChunks::new(chunks),

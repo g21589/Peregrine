@@ -4,7 +4,7 @@ use polars_arrow::array::{Utf8Array, ValueSize};
 use polars_compute::cast::utf8_to_utf8view;
 use polars_core::prelude::*;
 use polars_core::series::builder::SeriesBuilder;
-use polars_ooc::CompressedFrame;
+use polars_ooc::{CompressedFrame, SharedTables};
 
 use super::compute_node_prelude::*;
 use crate::morsel::{SourceToken, get_ideal_morsel_size};
@@ -50,6 +50,7 @@ pub struct IntoOneRowNode {
     dtype: DataType,
     kind: OneRowKind,
     state: OneRowState,
+    tables: SharedTables,
 }
 
 impl IntoOneRowNode {
@@ -60,6 +61,7 @@ impl IntoOneRowNode {
             dtype,
             kind,
             state: OneRowState::Buffering(Mutex::default()),
+            tables: SharedTables::default(),
         }
     }
 
@@ -124,9 +126,9 @@ impl IntoOneRowNode {
         StringChunked::with_chunk(self.name.clone(), row).into_series()
     }
 
-    fn part(kind: &OneRowKind, df: DataFrame) -> Part {
+    fn part(kind: &OneRowKind, df: DataFrame, tables: &SharedTables) -> Part {
         match kind {
-            OneRowKind::List => Part::Rows(CompressedFrame::new(&df)),
+            OneRowKind::List => Part::Rows(CompressedFrame::new_similar(&df, tables)),
             OneRowKind::Text { delimiter, .. } => {
                 let values = df.columns()[0].str().unwrap();
                 let num_values = values.len() - values.null_count();
@@ -198,14 +200,14 @@ impl ComputeNode for IntoOneRowNode {
         match &mut self.state {
             OneRowState::Buffering(parts) => {
                 assert!(send_ports[0].is_none());
-                let (parts, kind) = (&*parts, &self.kind);
+                let (parts, kind, tables) = (&*parts, &self.kind, &self.tables);
                 for mut recv in recv_ports[0].take().unwrap().parallel() {
                     join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                         while let Ok(morsel) = recv.recv().await {
                             let seq = morsel.seq();
                             let df = morsel.into_df().await;
                             if df.height() > 0 {
-                                let part = Self::part(kind, df);
+                                let part = Self::part(kind, df, tables);
                                 parts.lock().push((seq, part));
                             }
                         }

@@ -68,9 +68,10 @@ compressed, and the rest of the query reads it a few rows at a time.
 
 ## Sorts and joins
 
-- Sorts hold their rows compressed, and only sort the keys. They then decompress the rows
-  that are needed next. If the key is the only column, or if ranks or quantiles are computed, its
-  values are divided into ranges, which are sorted one after the other. Joins compress what they
+- Sorts hold their rows compressed. From the keys they work out up to 1,024 ranges with about as many
+  rows each, and divide the compressed rows by these. Then they sort one range after the other, and
+  free its rows as soon as they are in the result. If the key is the only column, or if ranks or
+  quantiles are computed, only its values are divided. Joins compress what they
   hold once a query uses more than 500 MB, and group-bys and window functions already from 300 MB
   on.
 - A left join, `update` and `join_asof` leave the columns of the first table where they are, and
@@ -127,48 +128,57 @@ is about to do that. Files on Windows network drives are read at once for the sa
 
 Everything that Peregrine keeps compressed stays in memory, and every value comes back the same to
 the last bit. The format is made for speed, and so that any value can be read without the others. It
-is implemented in [`codec.rs`](../crates/polars-ooc/src/codec.rs).
+is implemented in [`codec`](../crates/polars-ooc/src/codec).
 
 A stored table is cut into blocks of 98,304 rows, or fewer if they have lists and take more than
 16 MB. Every column of a block is compressed by itself, on all threads, in the format that fits its
 values. Numbers are divided into packs of 1,024, so an
 outlier only makes its own pack larger:
 
-![A table is cut into blocks of 98,304 rows, each column by itself. A block has 96 packs of 1,024 values, each with a header of 32 bytes and 6 or 7 bits per value. This makes 163 MB of 1,307 MB.](compression/overview.svg)
+![A table is cut into blocks of 98,304 rows, each column by itself. A block has 96 packs of 1,024 values, each with a header of 16 bytes and 14 bits per value. This makes 130 MB of 1,307 MB.](compression/overview.svg)
 
-**Numbers** become small integers: the distance from the smallest value of the pack, or from a line
-if the values ascend or descend. All values of a pack get as many bits as the largest distance
-needs. Floats with many digits, such as the results of a division, hardly get smaller.
+**Numbers** become small integers: the distance from the smallest value of the pack. All values of a
+pack get as many bits as the largest distance needs, except for a few outliers, which are stored
+separately. If the values ascend or descend, only the steps from one to the next count, and if many
+in a row are equal, each of these runs is stored once. If all values are multiples of a number, such as
+times in microseconds that are whole seconds, they are divided by it. Floats with up to ten decimals
+become integers, also if they are off by a rounding error, as `0.1 + 0.2` is. Other floats with many
+digits, such as the results of a division, hardly get smaller, unless they repeat: then each
+different one is stored once.
 
-![Three ways to pack numbers: as distances from the smallest value, 8 bytes become 1.78; as distances from a line, 8 bytes become 0.81; decimals as integers, 8 bytes become 3.03.](compression/numbers.svg)
+![Three ways to pack numbers: as distances from the smallest value, 8 bytes become 1.77; as steps from one value to the next, 8 bytes become 0.28; decimals as integers, 8 bytes become 3.02.](compression/numbers.svg)
 
-**Strings** get the first of three formats that fits. A dictionary is used if at most about a
-quarter of the values are different. [FSST](https://github.com/cwida/fsst) is used if it saves an
-eighth or more, and otherwise the text is stored as it is. The numbers in these formats, and the
-places where the texts start, are packed like any other numbers.
+**Strings** get the first of four formats that fits. A dictionary is used if at most about a
+quarter of the values are different. Values that only differ in some digits become numbers, and those
+that only differ in hexadecimal digits keep these. All other text is divided into pieces that are
+frequent in the column, such as words and parts of addresses, and a number of 8 to 12 bits stands for
+each of them. The blocks of a column share the table of these pieces. Text that does not get at least
+an eighth smaller is stored as it is. The numbers in these formats, and the places where the texts
+start, are packed like any other numbers.
 
-![Three ways to pack strings: a dictionary, 16 bytes become 0.41; a template and a number, 31 bytes become 4.78; symbols for frequent pieces of text, 41.61 bytes become 10.20.](compression/strings.svg)
+![Four ways to pack strings: a dictionary, 16 bytes become 0.39; a template and a number, 31 bytes become 4.77; hexadecimal digits, 52 bytes become 16; numbers for frequent pieces of text, 41.61 bytes become 6.42.](compression/strings.svg)
 
 | Other types | |
 |---|---|
 | `Date`, `Datetime`, `Duration`, `Time`, `Categorical`, `Enum` | The integers that they consist of, packed as numbers. |
-| `Decimal`, `Int128`, `UInt128` | The upper and the lower 64 bits, each packed as numbers. If a pack has values on both sides of zero, only the upper ones get smaller. |
-| `Boolean` | One bit per value, as in Polars. |
+| `Decimal`, `Int128`, `UInt128` | The upper and the lower 64 bits, each packed as numbers. |
+| `Boolean` | One bit per value, as in Polars, and less where most of 1,024 values are the same. |
 | `List` | Where the lists start, packed as numbers, and the values of all lists as a column of their type. |
 | `Struct` | Each field as a column of its type. |
 | `Array`, and what contains it | Arrow IPC with Zstandard. |
 | All nested types in sorts | As they are, because sorts read single rows. |
-| Nulls | One bit per value, only in columns that have nulls. |
+| Nulls | As `Boolean`, only in columns that have nulls. |
 
 **Reading** a number takes its row number, the header of its pack and eight bytes. A string takes a
-number and its text. This is what keeps the memory of a sort low, which needs the rows in another
-order. Other operations unpack a block per thread at a time, only the columns that they use, and
-drop it when they are done with it.
+number and its text. So rows can be read in any order, as joins and the last step of a sort do. Other
+operations unpack a block per thread at a time, only the columns that they use, and drop it when they
+are done with it. On x86-64, packing and unpacking use AVX2 and BMI2 instructions, which work on
+several values at once.
 
-![To read row 5,001, Peregrine finds pack 4 and value 905 in it, reads the header of the pack, and then 8 bytes that contain the 14 bits of the value. A sort packs the rows, unpacks and sorts only the key, and then reads the rows that are needed next.](compression/reading.svg)
+![To read row 5,001, Peregrine finds pack 4 and value 905 in it, reads the header of the pack, and then 8 bytes that contain the 14 bits of the value. A sort packs the rows, divides them by ranges of the key, and then unpacks and sorts one range at a time.](compression/reading.svg)
 
 The sizes were measured with the tables `lineitem` and `customer` of TPC-H at scale 1: the total
 with all rows of `lineitem`, all others with the first 98,304 rows of a column. Polars takes 16
 bytes for a string, and the text itself if it is longer than 12 bytes. After reading `lineitem` from
-a buffer, where Peregrine cannot leave the data in a file, a process holds 1,302 MB with Polars and
-198 MB with Peregrine.
+a buffer, where Peregrine cannot leave the data in a file, a process holds 1,307 MB with Polars and
+200 MB with Peregrine.

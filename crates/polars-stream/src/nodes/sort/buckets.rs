@@ -2,34 +2,35 @@
 
 use std::ops::Range;
 
+use polars_ooc::{CompressedNumbers, RowRange, RowRun};
 use polars_utils::IdxSize;
 use rayon::prelude::*;
 
 use super::keys::{KeyBlocks, KeyLayout, KeyPart, PartRange, SortKey};
 
-/// The numbers of buckets fit in a byte.
-const MAX_BUCKETS: usize = 256;
+/// With more buckets, a block would have few rows of each.
+const MAX_BUCKETS: usize = 1024;
 
 /// How many rows to look at for every bucket.
 pub const SAMPLES_PER_BUCKET: usize = 64;
 
-/// So many rows, whose numbers fit in two bytes, are put in the order of their buckets at a time.
-const ROWS_PER_PART: usize = 1 << 16;
-
 /// The rows of some blocks, divided so that the keys of a bucket come before those of the next one.
 /// Rows with equal keys are in the same bucket.
 ///
-/// This takes two bytes for each row, a small part of what the sorted keys or row numbers take.
+/// This takes about 12 bits for each row, a small part of what the sorted keys or row
+/// numbers take.
 #[derive(Default)]
 pub struct Buckets {
-    /// The rows of every part, those of the first bucket first, as numbers within the part.
-    rows: Vec<u16>,
-    /// The first row of every part, and the number of all rows.
+    /// The rows of each block, those of the first bucket first. To the number of the row in the block,
+    /// this adds the height of the block for every bucket before the one of the row, so that the sums
+    /// go up. Empty if the rows are not needed any more.
+    rows: Vec<CompressedNumbers>,
+    /// The first row of every block, and the number of all rows.
     offsets: Vec<usize>,
-    /// For every part, how many of its rows are in the buckets before each one, and the number of
+    /// For every block, how many of its rows are in the buckets before each one, and the number of
     /// its rows.
     starts: Vec<u32>,
-    /// For every part, how many rows the parts before it have in each bucket. The last entries
+    /// For every block, how many rows the blocks before it have in each bucket. The last entries
     /// are the sizes of the buckets.
     rows_before: Vec<IdxSize>,
     /// Whether all rows of a bucket have the same keys.
@@ -79,7 +80,7 @@ impl Bounds {
         Self { keys, short_keys }
     }
 
-    fn write_buckets(&self, keys: &[u128], buckets: &mut [u8]) {
+    fn write_buckets(&self, keys: &[u128], buckets: &mut [u16]) {
         if let Some(bounds) = &self.short_keys {
             let bounds = padded(bounds, u64::MAX);
             let keys = keys.iter().map(|key| *key as u64);
@@ -103,7 +104,7 @@ fn padded<T: Copy>(bounds: &[T], value: T) -> [T; MAX_BUCKETS] {
 
 /// The number of bounds that are not greater than the key.
 #[inline(always)]
-fn find<T: Copy + Ord>(bounds: &[T; MAX_BUCKETS], num_bounds: usize, key: T) -> u8 {
+fn find<T: Copy + Ord>(bounds: &[T; MAX_BUCKETS], num_bounds: usize, key: T) -> u16 {
     let mut num = 0;
     let mut step = MAX_BUCKETS / 2;
     while step > 0 {
@@ -114,7 +115,7 @@ fn find<T: Copy + Ord>(bounds: &[T; MAX_BUCKETS], num_bounds: usize, key: T) -> 
         };
         step /= 2;
     }
-    num.min(num_bounds) as u8
+    num.min(num_bounds) as u16
 }
 
 /// Tells the bucket of a row from its keys.
@@ -143,7 +144,7 @@ impl Splitter {
     }
 
     /// Writes the bucket of every row to `buckets`.
-    pub fn write_buckets(&self, parts: &[KeyPart], buckets: &mut [u8]) {
+    pub fn write_buckets(&self, parts: &[KeyPart], buckets: &mut [u16]) {
         let keys = self.layout.pack(parts, buckets.len());
         self.bounds.write_buckets(&keys, buckets);
     }
@@ -162,7 +163,7 @@ impl Splitter {
 
 /// Puts the numbers of the rows, given the bucket of each, in the order of the buckets. Writes the
 /// number of rows in each bucket to `counts`, and where they start to `starts`.
-fn order_rows(bucket_of: &[u8], rows: &mut [u16], counts: &mut [IdxSize], starts: &mut [u32]) {
+fn order_rows(bucket_of: &[u16], counts: &mut [IdxSize], starts: &mut [u32]) -> CompressedNumbers {
     let mut next = [0u32; MAX_BUCKETS];
     for bucket in bucket_of {
         next[*bucket as usize] += 1;
@@ -175,56 +176,34 @@ fn order_rows(bucket_of: &[u8], rows: &mut [u16], counts: &mut [IdxSize], starts
         next[bucket] = starts[bucket];
     }
     *starts.last_mut().unwrap() = start;
+    let mut rows = vec![0; bucket_of.len()];
     for (row, bucket) in bucket_of.iter().enumerate() {
         let next = &mut next[*bucket as usize];
-        rows[*next as usize] = row as u16;
+        rows[*next as usize] = (*bucket as usize * bucket_of.len() + row) as u64;
         *next += 1;
     }
+    CompressedNumbers::new(&rows)
 }
 
 impl Buckets {
     pub fn new(blocks: &impl KeyBlocks, splitter: &Splitter) -> Self {
         let num_buckets = splitter.num_buckets();
-        let heights = blocks.heights();
-        let num_rows: usize = heights.iter().sum();
-        let num_parts: usize = heights.iter().map(|h| h.div_ceil(ROWS_PER_PART)).sum();
-        let mut offsets = Vec::with_capacity(num_parts + 1);
-        offsets.push(0);
-        let mut rows = vec![0; num_rows];
-        let mut starts = vec![0; num_parts * (num_buckets + 1)];
-        let mut rows_before = vec![0 as IdxSize; (num_parts + 1) * num_buckets];
-        let mut slices = Vec::with_capacity(heights.len());
-        let mut rest = (
-            rows.as_mut_slice(),
-            starts.as_mut_slice(),
-            &mut rows_before[num_buckets..],
-        );
-        for height in heights {
-            let num_parts = height.div_ceil(ROWS_PER_PART);
-            let (rows, starts, counts);
-            (rows, rest.0) = rest.0.split_at_mut(height);
-            (starts, rest.1) = rest.1.split_at_mut(num_parts * (num_buckets + 1));
-            (counts, rest.2) = rest.2.split_at_mut(num_parts * num_buckets);
-            slices.push((rows, starts, counts));
-            for i in 0..num_parts {
-                offsets
-                    .push(offsets.last().unwrap() + ROWS_PER_PART.min(height - i * ROWS_PER_PART));
-            }
+        let mut offsets = vec![0];
+        for height in blocks.heights() {
+            offsets.push(offsets.last().unwrap() + height);
         }
-        slices
-            .into_par_iter()
+        let num_blocks = offsets.len() - 1;
+        let mut starts = vec![0; num_blocks * (num_buckets + 1)];
+        let mut rows_before = vec![0 as IdxSize; (num_blocks + 1) * num_buckets];
+        let rows = (starts.par_chunks_mut(num_buckets + 1))
+            .zip(rows_before[num_buckets..].par_chunks_mut(num_buckets))
             .enumerate()
-            .for_each(|(block, (rows, starts, counts))| {
-                let mut bucket_of = vec![0; rows.len()];
+            .map(|(block, (starts, counts))| {
+                let mut bucket_of = vec![0; offsets[block + 1] - offsets[block]];
                 splitter.write_buckets(&blocks.parts(block), &mut bucket_of);
-                (bucket_of.chunks(ROWS_PER_PART))
-                    .zip(rows.chunks_mut(ROWS_PER_PART))
-                    .zip(counts.chunks_mut(num_buckets))
-                    .zip(starts.chunks_mut(num_buckets + 1))
-                    .for_each(|(((bucket_of, rows), counts), starts)| {
-                        order_rows(bucket_of, rows, counts, starts)
-                    });
-            });
+                order_rows(&bucket_of, counts, starts)
+            })
+            .collect();
         for i in num_buckets..rows_before.len() {
             rows_before[i] += rows_before[i - num_buckets];
         }
@@ -251,32 +230,127 @@ impl Buckets {
         self.is_constant[bucket]
     }
 
-    /// The numbers of some rows of a bucket, which are in the order of the input.
-    pub fn rows(&self, bucket: usize, range: Range<usize>) -> Vec<IdxSize> {
-        let before = |part: usize| self.rows_before[part * self.len() + bucket] as usize;
-        let mut rows = Vec::with_capacity(range.len());
-        let num_parts = self.offsets.len() - 1;
-        // The parts up to the one that has the first row.
-        let (mut part, mut end) = (0, num_parts);
-        while part < end {
-            let middle = (part + end) / 2;
+    /// Calls `f` with the numbers that rows of a bucket have in the order of the buckets in their
+    /// block, for each block that has some of these.
+    fn for_each_block(
+        &self,
+        bucket: usize,
+        range: Range<usize>,
+        mut f: impl FnMut(usize, Range<usize>),
+    ) {
+        let before = |block: usize| self.rows_before[block * self.len() + bucket] as usize;
+        let num_blocks = self.offsets.len() - 1;
+        // The blocks up to the one that has the first row.
+        let (mut block, mut end) = (0, num_blocks);
+        while block < end {
+            let middle = (block + end) / 2;
             if before(middle + 1) <= range.start {
-                part = middle + 1;
+                block = middle + 1;
             } else {
                 end = middle;
             }
         }
-        let mut skip = range.start - before(part);
-        while rows.len() < range.len() {
-            let offset = self.offsets[part];
-            let starts = &self.starts[part * (self.len() + 1) + bucket..][..2];
-            let of_part = &self.rows[offset + starts[0] as usize..offset + starts[1] as usize];
-            let of_part = of_part[skip..].iter().take(range.len() - rows.len());
-            rows.extend(of_part.map(|row| (offset + *row as usize) as IdxSize));
-            skip = 0;
-            part += 1;
+        let mut next = range.start;
+        while next < range.end {
+            let start = self.starts(block)[bucket] as usize;
+            let places = start + next - before(block)
+                ..start + range.end.min(before(block + 1)) - before(block);
+            next += places.len();
+            if !places.is_empty() {
+                f(block, places);
+            }
+            block += 1;
         }
-        rows
+    }
+
+    /// How many rows of a block are in the buckets before each one, and the number of its rows.
+    fn starts(&self, block: usize) -> &[u32] {
+        &self.starts[block * (self.len() + 1)..][..self.len() + 1]
+    }
+
+    /// Calls `f` with the numbers in their block of some rows of a bucket, some at a time. These are
+    /// in the order of the input.
+    fn for_each_row(
+        &self,
+        bucket: usize,
+        range: Range<usize>,
+        mut f: impl FnMut(usize, &mut dyn Iterator<Item = usize>),
+    ) {
+        self.for_each_block(bucket, range, |block, places| {
+            let height = self.offsets[block + 1] - self.offsets[block];
+            let base = (bucket * height) as u64;
+            self.rows[block].for_each(places, |rows| {
+                f(block, &mut rows.iter().map(|row| (row - base) as usize))
+            });
+        });
+    }
+
+    /// The numbers of some rows of a bucket, which are in the order of the input.
+    pub fn rows(&self, bucket: usize, range: Range<usize>) -> Vec<IdxSize> {
+        let mut out = Vec::with_capacity(range.len());
+        self.for_each_row(bucket, range, |block, rows| {
+            let offset = self.offsets[block];
+            out.extend(rows.map(|row| (offset + row) as IdxSize));
+        });
+        out
+    }
+
+    /// The same as numbers within their blocks.
+    pub fn rows_of_blocks(&self, bucket: usize, range: Range<usize>) -> (Vec<u32>, Vec<RowRun>) {
+        let mut out = Vec::with_capacity(range.len());
+        let mut runs: Vec<RowRun> = Vec::new();
+        self.for_each_row(bucket, range, |block, rows| {
+            out.extend(rows.map(|row| row as u32));
+            let (chunk, end) = (block as u32, out.len() as u32);
+            match runs.last_mut() {
+                Some(run) if run.chunk == chunk => run.end = end,
+                _ => runs.push(RowRun { chunk, end }),
+            }
+        });
+        (out, runs)
+    }
+
+    /// Where these rows are in the parts that start with the bucket `first`, if [`order`](Self::order)
+    /// is used to divide the blocks.
+    pub fn places(&self, bucket: usize, range: Range<usize>, first: usize) -> Vec<RowRange> {
+        let mut out = Vec::new();
+        self.for_each_block(bucket, range, |block, places| {
+            let start = self.starts(block)[first];
+            out.push(RowRange {
+                chunk: block as u32,
+                start: places.start as u32 - start,
+                end: places.end as u32 - start,
+            })
+        });
+        out
+    }
+
+    /// The rows of a block in the order of their buckets, and where those of each part end, which
+    /// has so many buckets.
+    pub fn order(&self, block: usize, buckets_per_part: usize) -> (Vec<u32>, Vec<usize>) {
+        let starts = self.starts(block);
+        let height = (self.offsets[block + 1] - self.offsets[block]) as u64;
+        let mut rows = Vec::with_capacity(height as usize);
+        for bucket in 0..self.len() {
+            let places = starts[bucket] as usize..starts[bucket + 1] as usize;
+            let base = bucket as u64 * height;
+            self.rows[block].for_each(places, |numbers| {
+                rows.extend(numbers.iter().map(|number| (number - base) as u32));
+            });
+        }
+        let ends = starts[1..].chunks(buckets_per_part);
+        let ends = ends.map(|ends| *ends.last().unwrap() as usize);
+        (rows, ends.collect())
+    }
+
+    /// The bytes that are needed to know which rows of a block are in which bucket.
+    pub fn size_of_rows(&self, block: usize) -> usize {
+        self.rows[block].size()
+    }
+
+    /// After this, only places can be read.
+    pub fn forget_rows(&mut self) {
+        self.rows = Vec::new();
     }
 }
 
@@ -307,9 +381,9 @@ mod tests {
 
     #[test]
     fn test_rows() {
-        let heights = [100, 0, 1, 3 * ROWS_PER_PART + 5, ROWS_PER_PART];
+        let heights = [100, 0, 1, 200_005, 70_000];
         let num_rows = heights.iter().sum();
-        let bucket_of: Vec<u8> = (0..num_rows).map(|i| (i * i % 11 % 5) as u8).collect();
+        let bucket_of: Vec<u16> = (0..num_rows).map(|i| (i * i % 11 % 5) as u16).collect();
         let blocks = Blocks {
             heights: heights.to_vec(),
             keys: bucket_of.iter().map(|b| 2 * *b as i64 + 7).collect(),
@@ -331,8 +405,40 @@ mod tests {
             let height = buckets.height(bucket);
             let rows = buckets.rows(bucket, 0..height);
             assert!(rows.is_sorted() && rows.len() == height);
-            for range in [0..height / 3, height / 3..height, height / 2..height / 2] {
-                assert_eq!(buckets.rows(bucket, range.clone()), rows[range]);
+            for range in [
+                0..height / 3,
+                height / 3..height,
+                height / 2..height / 2,
+                0..height,
+            ] {
+                let rows = &rows[range.clone()];
+                assert_eq!(buckets.rows(bucket, range.clone()), rows);
+                let (numbers, runs) = buckets.rows_of_blocks(bucket, range.clone());
+                let mut numbers = numbers.into_iter();
+                let mut of_runs = Vec::new();
+                for run in runs {
+                    let offset = buckets.offsets[run.chunk as usize];
+                    let len = run.end as usize - of_runs.len();
+                    of_runs.extend(
+                        numbers
+                            .by_ref()
+                            .take(len)
+                            .map(|i| (offset + i as usize) as IdxSize),
+                    );
+                }
+                assert_eq!(of_runs, rows);
+                // Parts of two buckets.
+                let places = buckets.places(bucket, range, bucket / 2 * 2);
+                let of_places = places.iter().flat_map(|range| {
+                    let (order, ends) = buckets.order(range.chunk as usize, 2);
+                    let start = if bucket < 2 { 0 } else { ends[bucket / 2 - 1] };
+                    let offset = buckets.offsets[range.chunk as usize];
+                    let rows =
+                        order[start + range.start as usize..start + range.end as usize].to_vec();
+                    rows.into_iter()
+                        .map(move |row| (offset + row as usize) as IdxSize)
+                });
+                assert_eq!(of_places.collect::<Vec<_>>(), rows);
             }
             all.extend(rows);
         }

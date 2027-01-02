@@ -72,7 +72,7 @@ jobs:
       - run: python -m pytest acceptance/tests
 
   rust:
-    name: rust (${{ matrix.crate }})
+    name: rust (${{ matrix.name || matrix.crate }})
     needs: changes
     if: needs.changes.outputs.package
     strategy:
@@ -82,6 +82,13 @@ jobs:
           - crate: polars-ooc
             features: fast_alloc
             targets: --lib --tests
+          # The code for the processors that packages are built for, with checks of all memory accesses.
+          - crate: polars-ooc
+            name: polars-ooc with AVX2
+            targets: --lib --target x86_64-unknown-linux-gnu
+            rustflags: >-
+              -Z sanitizer=address -C
+              target-feature=+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cmpxchg16b,+avx,+avx2,+fma,+bmi1,+bmi2,+lzcnt,+pclmulqdq,+movbe
           - crate: polars-stream
             features: parquet # Without it, the tests of the file sources are left out.
           - crate: polars-plan
@@ -94,6 +101,10 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 'false'
     steps:
       - uses: actions/checkout@v7
+      - if: matrix.rustflags
+        run: |
+          echo 'RUSTFLAGS=${{ matrix.rustflags }}' >> $GITHUB_ENV
+          echo 'ASAN_OPTIONS=detect_leaks=0' >> $GITHUB_ENV
       - run: cargo test -p ${{ matrix.crate }} ${{ matrix.targets || '--lib' }} --features "${{ matrix.features }}"
 
   linux:

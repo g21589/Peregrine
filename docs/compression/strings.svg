@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" width="960" height="640" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 816" width="960" height="816" role="img" aria-labelledby="title desc">
 <title id="title">How strings are packed</title>
-<desc id="desc">Strings that repeat become numbers in a dictionary. Strings that differ only in some digits become a template and a number. All others are compressed with FSST, where one byte stands for a frequent piece of up to 8 bytes.</desc>
+<desc id="desc">Strings that repeat become numbers in a dictionary. Strings that differ only in some digits become a template and a number, and those that differ in hexadecimal digits these digits. All others become numbers of pieces of up to 16 bytes that are frequent.</desc>
 <style>
 text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 14px; fill: #191919; }
 .title { font-size: 21px; font-weight: bold; }
@@ -42,15 +42,15 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
   .grid { stroke: #191919; }
 }
 </style>
-<rect x="0.5" y="0.5" width="959" height="639" rx="10" class="page"/>
-<text x="32" y="44" class="title">Strings: the first of three formats that fits</text>
+<rect x="0.5" y="0.5" width="959" height="815" rx="10" class="page"/>
+<text x="32" y="44" class="title">Strings: the first of four formats that fits</text>
 <rect x="32" y="59" width="14" height="14" rx="3" class="raw"/>
 <text x="53" y="70" class="mut small">as Polars holds it</text>
 <rect x="192" y="59" width="14" height="14" rx="3" class="pack"/>
 <text x="213" y="70" class="mut small">stored for every value</text>
 <rect x="382" y="59" width="14" height="14" rx="3" class="once"/>
 <text x="403" y="70" class="mut small">stored once per block</text>
-<text x="928" y="70" class="end mut small">Examples: columns of the TPC-H benchmark</text>
+<text x="928" y="70" class="end mut small">Examples: columns of the TPC-H benchmark, and UUIDs</text>
 <path d="M32 92H928" class="rule"/>
 <text x="32" y="124" class="head">1  Dictionary</text>
 <text x="32" y="148" class="mut">Values that repeat. There are</text>
@@ -87,8 +87,8 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
 <text x="790" y="122" class="mut small">bytes per value</text>
 <rect x="790" y="133" width="136" height="16" class="rawbar"/>
 <text x="790" y="167" class="small">16.00 in Polars</text>
-<rect x="790" y="180" width="3.5" height="16" class="packbar"/>
-<text x="790" y="216" class="num">0.41</text>
+<rect x="790" y="180" width="3.3" height="16" class="packbar"/>
+<text x="790" y="216" class="num">0.39</text>
 <text x="828.4" y="216" class="small">compressed</text>
 <path d="M32 268H928" class="rule"/>
 <text x="32" y="300" class="head">2  Template and number</text>
@@ -117,55 +117,59 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
 <text x="790" y="298" class="mut small">bytes per value</text>
 <rect x="790" y="309" width="136" height="16" class="rawbar"/>
 <text x="790" y="343" class="small">31.00 in Polars</text>
-<rect x="790" y="356" width="21" height="16" class="packbar"/>
-<text x="790" y="392" class="num">4.78</text>
+<rect x="790" y="356" width="20.9" height="16" class="packbar"/>
+<text x="790" y="392" class="num">4.77</text>
 <text x="828.4" y="392" class="small">compressed</text>
-<path d="M32 450H928" class="rule"/>
-<text x="32" y="482" class="head">3  Symbols (FSST)</text>
-<text x="32" y="506" class="mut">All other text. One byte stands</text>
-<text x="32" y="525" class="mut">for a piece of up to 8 bytes that</text>
-<text x="32" y="544" class="mut">is frequent in this block. Here,</text>
-<text x="32" y="563" class="mut">23 bytes become 8.</text>
-<text x="32" y="596" class="mono">l_comment</text>
-<rect x="300" y="468" width="46" height="28" rx="4" class="raw"/>
-<text x="323" y="487" class="mid mono">e</text>
-<rect x="350" y="468" width="74" height="28" rx="4" class="raw"/>
-<text x="387" y="487" class="mid mono">gular·</text>
-<rect x="428" y="468" width="46" height="28" rx="4" class="raw"/>
-<text x="451" y="487" class="mid mono">co</text>
-<rect x="478" y="468" width="46" height="28" rx="4" class="raw"/>
-<text x="501" y="487" class="mid mono">ur</text>
-<rect x="528" y="468" width="46" height="28" rx="4" class="raw"/>
-<text x="551" y="487" class="mid mono">ts·</text>
-<rect x="578" y="468" width="46" height="28" rx="4" class="raw"/>
-<text x="601" y="487" class="mid mono">a</text>
-<rect x="628" y="468" width="46" height="28" rx="4" class="raw"/>
-<text x="651" y="487" class="mid mono">b</text>
-<rect x="678" y="468" width="74" height="28" rx="4" class="raw"/>
-<text x="715" y="487" class="mid mono">ove·the</text>
-<rect x="300" y="506" width="46" height="28" rx="4" class="pack"/>
-<text x="323" y="525" class="mid mono">190</text>
-<rect x="350" y="506" width="74" height="28" rx="4" class="pack"/>
-<text x="387" y="525" class="mid mono">130</text>
-<rect x="428" y="506" width="46" height="28" rx="4" class="pack"/>
-<text x="451" y="525" class="mid mono">3</text>
-<rect x="478" y="506" width="46" height="28" rx="4" class="pack"/>
-<text x="501" y="525" class="mid mono">12</text>
-<rect x="528" y="506" width="46" height="28" rx="4" class="pack"/>
-<text x="551" y="525" class="mid mono">67</text>
-<rect x="578" y="506" width="46" height="28" rx="4" class="pack"/>
-<text x="601" y="525" class="mid mono">193</text>
-<rect x="628" y="506" width="46" height="28" rx="4" class="pack"/>
-<text x="651" y="525" class="mid mono">204</text>
-<rect x="678" y="506" width="74" height="28" rx="4" class="pack"/>
-<text x="715" y="525" class="mid mono">153</text>
-<rect x="300" y="548" width="452" height="48" rx="4" class="once"/>
-<text x="526" y="568" class="mid small">Table of up to 255 symbols, learned from the block (· is a space):</text>
-<text x="526" y="587" class="mid mono">3 = co 12 = ur 67 = ts· 130 = gular· 153 = ove·the …</text>
-<text x="790" y="480" class="mut small">bytes per value</text>
-<rect x="790" y="491" width="136" height="16" class="rawbar"/>
-<text x="790" y="525" class="small">41.61 in Polars</text>
-<rect x="790" y="538" width="33.3" height="16" class="packbar"/>
-<text x="790" y="574" class="num">10.20</text>
-<text x="838" y="574" class="small">compressed</text>
+<path d="M32 444H928" class="rule"/>
+<text x="32" y="476" class="head">3  Hexadecimal digits</text>
+<text x="32" y="500" class="mut">UUIDs and hashes. They look</text>
+<text x="32" y="519" class="mut">random, so each digit takes 4</text>
+<text x="32" y="538" class="mut">bits. The dashes are in the</text>
+<text x="32" y="557" class="mut">template.</text>
+<text x="32" y="590" class="mono">UUID</text>
+<rect x="300" y="462" width="452" height="28" rx="4" class="raw"/>
+<text x="526" y="481" class="mid mono">7c9e6679-7425-40de-944b-e07fc1f90ae7</text>
+<rect x="300" y="500" width="452" height="26" rx="4" class="once"/>
+<text x="526" y="518" class="mid mono">xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx</text>
+<rect x="300" y="536" width="452" height="46" rx="4" class="pack"/>
+<text x="526" y="555" class="mid mono">7c9e6679742540de944be07fc1f90ae7</text>
+<text x="526" y="573" class="mid small">128 bits</text>
+<text x="790" y="474" class="mut small">bytes per value</text>
+<rect x="790" y="485" width="136" height="16" class="rawbar"/>
+<text x="790" y="519" class="small">52.00 in Polars</text>
+<rect x="790" y="532" width="41.8" height="16" class="packbar"/>
+<text x="790" y="568" class="num">16.00</text>
+<text x="838" y="568" class="small">compressed</text>
+<path d="M32 620H928" class="rule"/>
+<text x="32" y="652" class="head">4  Pieces of text</text>
+<text x="32" y="676" class="mut">All other text. A number of 8 to</text>
+<text x="32" y="695" class="mut">12 bits stands for a frequent</text>
+<text x="32" y="714" class="mut">piece of up to 16 bytes. Here,</text>
+<text x="32" y="733" class="mut">23 bytes become 5.5.</text>
+<text x="32" y="766" class="mono">l_comment</text>
+<rect x="300" y="638" width="104" height="28" rx="4" class="raw"/>
+<text x="352" y="657" class="mid mono">egular</text>
+<rect x="410" y="638" width="136" height="28" rx="4" class="raw"/>
+<text x="478" y="657" class="mid mono">·courts·</text>
+<rect x="552" y="638" width="136" height="28" rx="4" class="raw"/>
+<text x="620" y="657" class="mid mono">above·th</text>
+<rect x="694" y="638" width="58" height="28" rx="4" class="raw"/>
+<text x="723" y="657" class="mid mono">e</text>
+<rect x="300" y="676" width="104" height="28" rx="4" class="pack"/>
+<text x="352" y="695" class="mid mono">18</text>
+<rect x="410" y="676" width="136" height="28" rx="4" class="pack"/>
+<text x="478" y="695" class="mid mono">1,279</text>
+<rect x="552" y="676" width="136" height="28" rx="4" class="pack"/>
+<text x="620" y="695" class="mid mono">1,440</text>
+<rect x="694" y="676" width="58" height="28" rx="4" class="pack"/>
+<text x="723" y="695" class="mid mono">826</text>
+<rect x="300" y="718" width="452" height="48" rx="4" class="once"/>
+<text x="526" y="738" class="mid small">Table of up to 4,096 pieces, learned from the column (· is a space):</text>
+<text x="526" y="757" class="mid mono">18 = egular 1,279 = ·courts· 1,440 = above·th …</text>
+<text x="790" y="650" class="mut small">bytes per value</text>
+<rect x="790" y="661" width="136" height="16" class="rawbar"/>
+<text x="790" y="695" class="small">41.61 in Polars</text>
+<rect x="790" y="708" width="21" height="16" class="packbar"/>
+<text x="790" y="744" class="num">6.42</text>
+<text x="828.4" y="744" class="small">compressed</text>
 </svg>

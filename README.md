@@ -198,7 +198,7 @@ no official TPC-H results. [How it was measured](docs/benchmarks.md#how-it-was-m
 - **What has to be kept is compressed.** Results, sorts, joins and groups hold their rows in a compact
   format in memory, in which any value can be read without the others. Nothing is written to disk.
 
-![A table is cut into blocks of 98,304 rows, each column by itself. A block has 96 packs of 1,024 values, each with a header of 32 bytes and 6 or 7 bits per value. This makes 163 MB of 1,307 MB.](docs/compression/overview.svg)
+![A table is cut into blocks of 98,304 rows, each column by itself. A block has 96 packs of 1,024 values, each with a header of 16 bytes and 14 bits per value. This makes 130 MB of 1,307 MB.](docs/compression/overview.svg)
 
 Errors are still raised by the operation that causes them. A DataFrame keeps its contents when its
 file is deleted or replaced. [How Peregrine saves memory](docs/how-it-works.md) explains all of this

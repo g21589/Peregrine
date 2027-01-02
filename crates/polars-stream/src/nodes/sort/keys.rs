@@ -464,7 +464,8 @@ impl PartLayout {
     /// The first part does not read `out`, which is new memory. The system would map each of its
     /// pages twice, and interrupt the other threads for that.
     fn pack<const IS_FIRST: bool>(&self, part: &KeyPart, out: &mut [u128]) {
-        let mask = (1u128 << self.num_bits) - 1;
+        // All bits are set if there are 128 of them.
+        let mask = u128::MAX.checked_shr(128 - self.num_bits).unwrap_or(0);
         let flip = if self.descending { mask } else { 0 };
         let mut push = |i: usize, value: u128| {
             let mut bits = value ^ flip;
@@ -828,4 +829,53 @@ fn compare_rows(parts: &[KeyPart], keys: &[&SortKey], a: usize, b: usize) -> Ord
         }
     }
     Ordering::Equal
+}
+
+#[cfg(test)]
+mod tests {
+    use polars_core::prelude::{IntoColumn, NamedFrom, Series};
+
+    use super::*;
+
+    #[test]
+    fn test_packed_keys_have_the_order_of_the_values() {
+        const NUM_VALUES: usize = 1000;
+        // Strings that differ in the first bytes, from short ones up to those that do not fit.
+        for len in [3, 7, 8, 15, 16, 17, 40] {
+            for (descending, has_nulls) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let value = |i: usize| {
+                    let value = format!("{:03}{}", i * 7 % NUM_VALUES, "x".repeat(len - 3));
+                    (!has_nulls || i % 10 > 0).then_some(value)
+                };
+                let values: Vec<_> = (0..NUM_VALUES).map(value).collect();
+                let mut parts = Vec::new();
+                let column = Series::new("a".into(), &values).into_column();
+                KeyPart::from_column(&column, &mut parts);
+                let key = SortKey {
+                    name: "a".into(),
+                    descending,
+                    nulls_last: false,
+                };
+                for max_bits in [64, 128] {
+                    let range = PartRange::of(&parts[0]);
+                    let layout = KeyLayout::new([(&range, &key)].into_iter(), max_bits);
+                    let packed = layout.pack(&parts, NUM_VALUES);
+                    let mut rows: Vec<_> = (0..NUM_VALUES).collect();
+                    rows.sort_by(|a, b| {
+                        let order = values[*a].cmp(&values[*b]);
+                        // Nulls come first.
+                        let is_reversed =
+                            descending && values[*a].is_some() && values[*b].is_some();
+                        if is_reversed { order.reverse() } else { order }
+                    });
+                    assert!(
+                        rows.is_sorted_by_key(|row| packed[*row]),
+                        "{len} {descending} {has_nulls} {max_bits}"
+                    );
+                }
+            }
+        }
+    }
 }
