@@ -2,7 +2,7 @@
 
 use parking_lot::Mutex;
 use polars_core::prelude::*;
-use polars_ooc::{CompressedChunks, CompressedFrame};
+use polars_ooc::{CompressedChunks, CompressedFrame, SharedTables};
 use polars_ops::series::convert_and_bound_index;
 
 use super::compute_node_prelude::*;
@@ -11,6 +11,7 @@ use super::compute_node_prelude::*;
 #[derive(Default)]
 struct RowSink {
     morsels: Mutex<Vec<(MorselSeq, CompressedFrame)>>,
+    tables: SharedTables,
 }
 
 impl RowSink {
@@ -26,7 +27,7 @@ impl RowSink {
                     let seq = morsel.seq();
                     let df = morsel.into_df().await;
                     if df.height() > 0 {
-                        let df = CompressedFrame::new_indexable(&df);
+                        let df = CompressedFrame::new_indexable(&df, &self.tables);
                         self.morsels.lock().push((seq, df));
                     }
                 }

@@ -4,7 +4,9 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use polars_async::executor::{self, TaskMetricAggregator};
 use polars_async::primitives::wait_group::WaitGroup;
-use polars_ooc::{CompressedFrame, MostRecentSpillContext, ParameterFreeSpillContext, SpillFrame};
+use polars_ooc::{
+    CompressedFrame, MostRecentSpillContext, ParameterFreeSpillContext, SharedTables, SpillFrame,
+};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use super::compute_node_prelude::*;
@@ -24,14 +26,14 @@ enum BufferedFrame {
 
 impl BufferedFrame {
     /// Starts to compress the rows.
-    fn compress(sf: SpillFrame) -> (Self, JoinHandle<()>) {
+    fn compress(sf: SpillFrame, tables: Arc<SharedTables>) -> (Self, JoinHandle<()>) {
         let slot = Arc::new(Mutex::new(Err(sf.clone())));
         let weak = Arc::downgrade(&slot);
         let task = executor::spawn(TaskPriority::High, None, async move {
             if weak.strong_count() == 0 {
                 return;
             }
-            let compressed = CompressedFrame::new(&*sf.get().await);
+            let compressed = CompressedFrame::new_similar(&*sf.get().await, &tables);
             if let Some(slot) = weak.upgrade() {
                 *slot.lock() = Ok(compressed);
             }
@@ -68,6 +70,8 @@ impl BufferedStream {
 #[derive(Default)]
 pub struct MultiplexerNode {
     buffers: Vec<BufferedStream>,
+    /// For the frames that are compressed.
+    tables: Arc<SharedTables>,
     recv_done: bool,
 }
 
@@ -214,6 +218,7 @@ impl ComputeNode for MultiplexerNode {
         if let Some(mut receiver) = recv_ports[0].take().map(|r| r.serial()) {
             let buffered_source_token = buffered_source_token.clone();
             let max_tasks = state.num_pipelines;
+            let tables = self.tables.clone();
             join_handles.push(scope.spawn_task(TaskPriority::High, async move {
                 let mut tasks = VecDeque::new();
                 loop {
@@ -252,7 +257,8 @@ impl ComputeNode for MultiplexerNode {
                                     BufferedFrame::Plain(sf)
                                 } else {
                                     let compress = || {
-                                        let (frame, task) = BufferedFrame::compress(sf);
+                                        let (frame, task) =
+                                            BufferedFrame::compress(sf, tables.clone());
                                         tasks.push_back(task);
                                         frame
                                     };

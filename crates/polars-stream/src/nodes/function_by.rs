@@ -18,7 +18,7 @@ use polars_core::prelude::*;
 use polars_core::series::IsSorted;
 use polars_core::utils::accumulate_dataframes_vertical_unchecked;
 use polars_defs::time::duration::Duration;
-use polars_ooc::CompressedFrame;
+use polars_ooc::{CompressedFrame, SharedTables};
 use polars_ops::series::SeriesMethods;
 use polars_plan::dsl::ColumnsUdf;
 
@@ -75,7 +75,7 @@ struct Rows {
 }
 
 impl Rows {
-    fn new(df: &DataFrame, needed: NeededRows) -> PolarsResult<Self> {
+    fn new(df: &DataFrame, needed: NeededRows, tables: &SharedTables) -> PolarsResult<Self> {
         let by = &df.columns()[BY];
         let is_sorted = !by.has_nulls()
             && by
@@ -96,7 +96,7 @@ impl Rows {
         };
         Ok(Self {
             height: df.height(),
-            df: Mutex::new(Some(Arc::new(CompressedFrame::new(df)))),
+            df: Mutex::new(Some(Arc::new(CompressedFrame::new_similar(df, tables)))),
             num_uses: AtomicUsize::new(0),
             ends,
             valued,
@@ -301,6 +301,7 @@ struct Params {
     output_name: PlSmallStr,
     output_dtype: DataType,
     input_schema: SchemaRef,
+    tables: SharedTables,
 }
 
 impl Params {
@@ -508,6 +509,7 @@ impl FunctionByNode {
                 output_name,
                 output_dtype,
                 input_schema,
+                tables: SharedTables::default(),
             },
             state: State::Sink(Sink::default()),
         }
@@ -596,7 +598,7 @@ impl ComputeNode for FunctionByNode {
                             let seq = morsel.seq();
                             let df = morsel.into_df().await;
                             if df.height() > 0 {
-                                morsels.push((seq, Rows::new(&df, params.needed)?));
+                                morsels.push((seq, Rows::new(&df, params.needed, &params.tables)?));
                             }
                         }
                         sink.morsels.lock().append(&mut morsels);

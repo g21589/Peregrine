@@ -12,7 +12,7 @@ use polars_core::runtime::RAYON;
 use polars_core::series::IsSorted;
 use polars_core::series::builder::SeriesBuilder;
 use polars_core::utils::accumulate_dataframes_vertical;
-pub use polars_ooc::{CompressedFrame, PeakGuard, release_unused_memory};
+pub use polars_ooc::{CompressedFrame, PeakGuard, SharedTables, release_unused_memory};
 use polars_ooc::{RowRef, RowRun, Rows};
 use polars_plan::dsl::{FileScanIR, ScanSources};
 use polars_plan::plans::{AnonymousScan, AnonymousScanArgs, FileInfo, IR, ScanStats};
@@ -54,6 +54,8 @@ pub struct CompressedTableBuilder {
     schema: SchemaRef,
     /// The blocks of every column, if they are compressed already.
     columns: Vec<Vec<Option<CompressedFrame>>>,
+    /// For every column.
+    tables: Vec<Arc<SharedTables>>,
     /// Where the threads that compress blocks send them.
     compressed: Option<(Sender<CompressedBlock>, Receiver<CompressedBlock>)>,
     num_pending: usize,
@@ -109,6 +111,7 @@ impl CompressedTableBuilder {
         if self.offsets.is_empty() {
             self.schema = df.schema().clone();
             self.columns.resize_with(df.width(), Vec::new);
+            self.tables.resize_with(df.width(), Default::default);
         }
         self.offsets.push(self.height);
         self.height += df.height();
@@ -119,10 +122,11 @@ impl CompressedTableBuilder {
             let block = self.columns[i].len();
             self.columns[i].push(None);
             let (sender, _) = self.compressed.get_or_insert_with(unbounded);
-            let sender = sender.clone();
+            let (sender, tables) = (sender.clone(), self.tables[i].clone());
             self.num_pending += 1;
             RAYON.spawn(move || {
-                let compressed = catch_unwind(AssertUnwindSafe(|| CompressedFrame::new(&df)));
+                let compress = || CompressedFrame::new_similar(&df, &tables);
+                let compressed = catch_unwind(AssertUnwindSafe(compress));
                 drop(df);
                 // Nobody receives it if the query has failed.
                 _ = sender.send((i, block, compressed));
@@ -520,10 +524,11 @@ impl CompressedTable {
                 continue;
             }
             let column = self.select(std::iter::once(&name));
-            let schema = column.schema();
+            let (schema, tables) = (column.schema(), SharedTables::default());
             let compress = |block| {
                 let rows = column.read(new.rows_of(block), &schema);
-                CompressedFrame::new(&rows.expect("the blocks have the same columns"))
+                let rows = rows.expect("the blocks have the same columns");
+                CompressedFrame::new_similar(&rows, &tables)
             };
             let compressed: Vec<_> =
                 RAYON.install(|| (new_blocks.clone().into_par_iter().map(compress)).collect());

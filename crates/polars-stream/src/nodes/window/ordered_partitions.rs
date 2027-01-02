@@ -90,12 +90,7 @@ impl OrderedPartitions {
         let kept = (!params.kept_columns.is_empty())
             .then(|| df.select(params.kept_columns.iter().cloned()))
             .transpose()?;
-        let morsel = SplitMorsel::new(
-            df.height(),
-            &split,
-            self.rows.num_partitions(),
-            kept.as_ref(),
-        );
+        let morsel = (self.rows).split_morsel(df.height(), &split, kept.as_ref());
         self.morsels.lock().push((seq, morsel));
         Ok(())
     }

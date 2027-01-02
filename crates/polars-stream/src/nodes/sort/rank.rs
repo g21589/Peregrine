@@ -101,9 +101,10 @@ impl RankNode {
         let null_count: usize = blocks.iter().map(|block| block.key_nulls).sum();
         // The nulls come last.
         let num_values = height - null_count;
-        let (chunks, keys) = compress_blocks(blocks, &self.keys);
+        let (mut chunks, keys) = compress_blocks(blocks, &self.keys);
         let morsel_size = in_memory_morsel_size(height, num_pipelines);
-        let sort = BucketSort::new(keys, &chunks, height.div_ceil(morsel_size));
+        let mut sort = BucketSort::new(keys, &chunks, height.div_ceil(morsel_size));
+        sort.divide(&mut chunks, &[], true);
 
         let mut parts: Vec<_> = (0..height)
             .step_by(ROWS_PER_PART)
@@ -167,7 +168,7 @@ impl RankNode {
                 }
                 return 1;
             }
-            let SortedRows { rows, is_tie } = sort.sorted_rows(&chunks, bucket, true);
+            let SortedRows { rows, is_tie } = sort.sorted_rows(&chunks, bucket);
             let (rows, is_tie) = (&rows[..num_values], &is_tie[..num_values]);
             let mut first = 0;
             let mut num_different = 0;

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use futures::future::join;
 use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::bitmap::Bitmap;
@@ -7,7 +9,7 @@ use polars_core::frame::builder::DataFrameBuilder;
 use polars_core::prelude::IntoColumn;
 use polars_core::schema::SchemaRef;
 use polars_expr::hash_keys::{CompressedHashKeys, HashKeys, HashKeysBuilder, SpilledHashKeys};
-use polars_ooc::{CompressedFrame, ParameterFreeSpillContext, SpillToken, Spillable};
+use polars_ooc::{CompressedFrame, ParameterFreeSpillContext, SharedTables, SpillToken, Spillable};
 use polars_utils::IdxSize;
 use polars_utils::pl_str::PlSmallStr;
 
@@ -83,12 +85,25 @@ pub enum StoredFrameWithKeys {
     },
 }
 
+/// What the frames of one input have in common when they are compressed.
+#[derive(Default)]
+pub struct StoredFrameTables {
+    frame: SharedTables,
+    keys: SharedTables,
+}
+
+impl StoredFrameTables {
+    pub fn of_inputs(num_inputs: usize) -> Arc<[Self]> {
+        (0..num_inputs).map(|_| Self::default()).collect()
+    }
+}
+
 impl StoredFrameWithKeys {
-    fn compress(frame: &FrameWithKeys) -> Self {
+    fn compress(frame: &FrameWithKeys, tables: &StoredFrameTables) -> Self {
         let (with_mask, mask_column) = frame.frame_with_mask();
         Self::Compressed {
-            frame: CompressedFrame::new(&with_mask),
-            keys: frame.keys.compress(),
+            frame: CompressedFrame::new_similar(&with_mask, &tables.frame),
+            keys: frame.keys.compress(&tables.keys),
             mask_column,
         }
     }
@@ -187,14 +202,14 @@ impl SpillFrameWithKeys {
 
     /// Like [`Self::new_unregistered`], for one of many frames that wait: compresses it, unless it
     /// is small.
-    pub fn new_compressed(frame: FrameWithKeys) -> Self {
+    pub fn new_compressed(frame: FrameWithKeys, tables: &StoredFrameTables) -> Self {
         if frame.estimated_size() < MIN_COMPRESSED_BYTES || !frame.keys.is_compressible() {
             return Self::new_unregistered(frame);
         }
         Self {
             num_rows: frame.num_rows(),
             estimated_size: frame.estimated_size(),
-            token: SpillToken::new(StoredFrameWithKeys::compress(&frame)),
+            token: SpillToken::new(StoredFrameWithKeys::compress(&frame, tables)),
         }
     }
 

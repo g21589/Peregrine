@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 588" width="960" height="588" role="img" aria-labelledby="title desc">
 <title id="title">How single values are read</title>
-<desc id="desc">The place of a value follows from its row number, so one value is read without the others. A sort therefore only unpacks the key, and then the rows that are needed next.</desc>
+<desc id="desc">The place of a value follows from its row number, so one value is read without the others. A sort therefore divides the packed rows by ranges of the key, and then only unpacks and sorts the rows of one range at a time.</desc>
 <style>
 text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 14px; fill: #191919; }
 .title { font-size: 21px; font-weight: bold; }
@@ -206,74 +206,111 @@ text { font-family: Arial, Helvetica, "Liberation Sans", sans-serif; font-size: 
 <rect x="208" y="534" width="19" height="18" rx="2" class="packbar"/>
 <path d="M248 466L298 466" class="arrow"/>
 <polygon points="298,466 290,461.5 290,470.5" class="tip"/>
-<text x="330" y="338" class="head">2  Sort the key</text>
-<text x="330" y="359" class="mut small">Only this column is unpacked</text>
-<rect x="330" y="380" width="100" height="18" rx="4" class="raw"/>
-<text x="380" y="394" class="mid small">1994-02-02</text>
-<rect x="434" y="380" width="60" height="18" rx="4" class="raw"/>
-<text x="464" y="394" class="mid small">row 7</text>
-<rect x="330" y="402" width="100" height="18" rx="4" class="raw"/>
-<text x="380" y="416" class="mid small">1996-01-29</text>
-<rect x="434" y="402" width="60" height="18" rx="4" class="raw"/>
-<text x="464" y="416" class="mid small">row 2</text>
-<rect x="330" y="424" width="100" height="18" rx="4" class="raw"/>
-<text x="380" y="438" class="mid small">1996-01-30</text>
-<rect x="434" y="424" width="60" height="18" rx="4" class="raw"/>
-<text x="464" y="438" class="mid small">row 5</text>
-<rect x="330" y="446" width="100" height="18" rx="4" class="raw"/>
-<text x="380" y="460" class="mid small">1996-03-13</text>
-<rect x="434" y="446" width="60" height="18" rx="4" class="raw"/>
-<text x="464" y="460" class="mid small">row 0</text>
-<rect x="330" y="468" width="100" height="18" rx="4" class="raw"/>
-<text x="380" y="482" class="mid small">1996-03-30</text>
-<rect x="434" y="468" width="60" height="18" rx="4" class="raw"/>
-<text x="464" y="482" class="mid small">row 4</text>
-<rect x="330" y="490" width="100" height="18" rx="4" class="raw"/>
-<text x="380" y="504" class="mid small">1996-04-12</text>
-<rect x="434" y="490" width="60" height="18" rx="4" class="raw"/>
-<text x="464" y="504" class="mid small">row 1</text>
-<rect x="330" y="512" width="100" height="18" rx="4" class="raw"/>
-<text x="380" y="526" class="mid small">1996-04-21</text>
-<rect x="434" y="512" width="60" height="18" rx="4" class="raw"/>
-<text x="464" y="526" class="mid small">row 3</text>
-<rect x="330" y="534" width="100" height="18" rx="4" class="raw"/>
-<text x="380" y="548" class="mid small">1997-01-28</text>
-<rect x="434" y="534" width="60" height="18" rx="4" class="raw"/>
-<text x="464" y="548" class="mid small">row 6</text>
-<path d="M502 380h8v62h-8" class="arrow"/>
-<path d="M510 411L598 411" class="arrow"/>
+<text x="330" y="338" class="head">2  Divide them by the key</text>
+<text x="330" y="359" class="mut small">Into ranges, without unpacking text</text>
+<text x="344" y="394" class="end small mut">2</text>
+<rect x="352" y="380" width="19" height="18" rx="2" class="packbar"/>
+<rect x="374" y="380" width="19" height="18" rx="2" class="packbar"/>
+<rect x="396" y="380" width="19" height="18" rx="2" class="packbar"/>
+<rect x="418" y="380" width="19" height="18" rx="2" class="packbar"/>
+<rect x="440" y="380" width="19" height="18" rx="2" class="packbar"/>
+<rect x="462" y="380" width="19" height="18" rx="2" class="packbar"/>
+<rect x="484" y="380" width="19" height="18" rx="2" class="packbar"/>
+<rect x="506" y="380" width="19" height="18" rx="2" class="packbar"/>
+<text x="344" y="416" class="end small mut">5</text>
+<rect x="352" y="402" width="19" height="18" rx="2" class="packbar"/>
+<rect x="374" y="402" width="19" height="18" rx="2" class="packbar"/>
+<rect x="396" y="402" width="19" height="18" rx="2" class="packbar"/>
+<rect x="418" y="402" width="19" height="18" rx="2" class="packbar"/>
+<rect x="440" y="402" width="19" height="18" rx="2" class="packbar"/>
+<rect x="462" y="402" width="19" height="18" rx="2" class="packbar"/>
+<rect x="484" y="402" width="19" height="18" rx="2" class="packbar"/>
+<rect x="506" y="402" width="19" height="18" rx="2" class="packbar"/>
+<text x="344" y="438" class="end small mut">7</text>
+<rect x="352" y="424" width="19" height="18" rx="2" class="packbar"/>
+<rect x="374" y="424" width="19" height="18" rx="2" class="packbar"/>
+<rect x="396" y="424" width="19" height="18" rx="2" class="packbar"/>
+<rect x="418" y="424" width="19" height="18" rx="2" class="packbar"/>
+<rect x="440" y="424" width="19" height="18" rx="2" class="packbar"/>
+<rect x="462" y="424" width="19" height="18" rx="2" class="packbar"/>
+<rect x="484" y="424" width="19" height="18" rx="2" class="packbar"/>
+<rect x="506" y="424" width="19" height="18" rx="2" class="packbar"/>
+<text x="344" y="468" class="end small mut">0</text>
+<rect x="352" y="454" width="19" height="18" rx="2" class="pack"/>
+<rect x="374" y="454" width="19" height="18" rx="2" class="pack"/>
+<rect x="396" y="454" width="19" height="18" rx="2" class="pack"/>
+<rect x="418" y="454" width="19" height="18" rx="2" class="pack"/>
+<rect x="440" y="454" width="19" height="18" rx="2" class="pack"/>
+<rect x="462" y="454" width="19" height="18" rx="2" class="pack"/>
+<rect x="484" y="454" width="19" height="18" rx="2" class="pack"/>
+<rect x="506" y="454" width="19" height="18" rx="2" class="pack"/>
+<text x="344" y="490" class="end small mut">1</text>
+<rect x="352" y="476" width="19" height="18" rx="2" class="pack"/>
+<rect x="374" y="476" width="19" height="18" rx="2" class="pack"/>
+<rect x="396" y="476" width="19" height="18" rx="2" class="pack"/>
+<rect x="418" y="476" width="19" height="18" rx="2" class="pack"/>
+<rect x="440" y="476" width="19" height="18" rx="2" class="pack"/>
+<rect x="462" y="476" width="19" height="18" rx="2" class="pack"/>
+<rect x="484" y="476" width="19" height="18" rx="2" class="pack"/>
+<rect x="506" y="476" width="19" height="18" rx="2" class="pack"/>
+<text x="344" y="512" class="end small mut">4</text>
+<rect x="352" y="498" width="19" height="18" rx="2" class="pack"/>
+<rect x="374" y="498" width="19" height="18" rx="2" class="pack"/>
+<rect x="396" y="498" width="19" height="18" rx="2" class="pack"/>
+<rect x="418" y="498" width="19" height="18" rx="2" class="pack"/>
+<rect x="440" y="498" width="19" height="18" rx="2" class="pack"/>
+<rect x="462" y="498" width="19" height="18" rx="2" class="pack"/>
+<rect x="484" y="498" width="19" height="18" rx="2" class="pack"/>
+<rect x="506" y="498" width="19" height="18" rx="2" class="pack"/>
+<text x="344" y="542" class="end small mut">3</text>
+<rect x="352" y="528" width="19" height="18" rx="2" class="pack"/>
+<rect x="374" y="528" width="19" height="18" rx="2" class="pack"/>
+<rect x="396" y="528" width="19" height="18" rx="2" class="pack"/>
+<rect x="418" y="528" width="19" height="18" rx="2" class="pack"/>
+<rect x="440" y="528" width="19" height="18" rx="2" class="pack"/>
+<rect x="462" y="528" width="19" height="18" rx="2" class="pack"/>
+<rect x="484" y="528" width="19" height="18" rx="2" class="pack"/>
+<rect x="506" y="528" width="19" height="18" rx="2" class="pack"/>
+<text x="344" y="564" class="end small mut">6</text>
+<rect x="352" y="550" width="19" height="18" rx="2" class="pack"/>
+<rect x="374" y="550" width="19" height="18" rx="2" class="pack"/>
+<rect x="396" y="550" width="19" height="18" rx="2" class="pack"/>
+<rect x="418" y="550" width="19" height="18" rx="2" class="pack"/>
+<rect x="440" y="550" width="19" height="18" rx="2" class="pack"/>
+<rect x="462" y="550" width="19" height="18" rx="2" class="pack"/>
+<rect x="484" y="550" width="19" height="18" rx="2" class="pack"/>
+<rect x="506" y="550" width="19" height="18" rx="2" class="pack"/>
+<path d="M546 411L598 411" class="arrow"/>
 <polygon points="598,411 590,406.5 590,415.5" class="tip"/>
-<text x="554" y="400" class="mid small">next</text>
-<text x="630" y="338" class="head">3  Read the next rows</text>
-<text x="630" y="359" class="mut small">A few at a time, straight from the packs</text>
+<text x="572" y="400" class="mid small">next</text>
+<text x="630" y="338" class="head">3  Sort one range at a time</text>
+<text x="630" y="359" class="mut small">Only its rows are unpacked</text>
 <text x="644" y="394" class="end small mut">7</text>
-<rect x="652" y="380" width="30" height="18" rx="2" class="raw"/>
-<rect x="685" y="380" width="30" height="18" rx="2" class="raw"/>
-<rect x="718" y="380" width="30" height="18" rx="2" class="raw"/>
-<rect x="751" y="380" width="30" height="18" rx="2" class="raw"/>
-<rect x="784" y="380" width="30" height="18" rx="2" class="raw"/>
-<rect x="817" y="380" width="30" height="18" rx="2" class="raw"/>
-<rect x="850" y="380" width="30" height="18" rx="2" class="raw"/>
-<rect x="883" y="380" width="30" height="18" rx="2" class="raw"/>
+<rect x="652" y="380" width="84" height="18" rx="4" class="raw"/>
+<text x="694" y="394" class="mid small">1994-02-02</text>
+<rect x="739" y="380" width="30" height="18" rx="2" class="raw"/>
+<rect x="772" y="380" width="30" height="18" rx="2" class="raw"/>
+<rect x="805" y="380" width="30" height="18" rx="2" class="raw"/>
+<rect x="838" y="380" width="30" height="18" rx="2" class="raw"/>
+<rect x="871" y="380" width="30" height="18" rx="2" class="raw"/>
 <text x="644" y="416" class="end small mut">2</text>
-<rect x="652" y="402" width="30" height="18" rx="2" class="raw"/>
-<rect x="685" y="402" width="30" height="18" rx="2" class="raw"/>
-<rect x="718" y="402" width="30" height="18" rx="2" class="raw"/>
-<rect x="751" y="402" width="30" height="18" rx="2" class="raw"/>
-<rect x="784" y="402" width="30" height="18" rx="2" class="raw"/>
-<rect x="817" y="402" width="30" height="18" rx="2" class="raw"/>
-<rect x="850" y="402" width="30" height="18" rx="2" class="raw"/>
-<rect x="883" y="402" width="30" height="18" rx="2" class="raw"/>
+<rect x="652" y="402" width="84" height="18" rx="4" class="raw"/>
+<text x="694" y="416" class="mid small">1996-01-29</text>
+<rect x="739" y="402" width="30" height="18" rx="2" class="raw"/>
+<rect x="772" y="402" width="30" height="18" rx="2" class="raw"/>
+<rect x="805" y="402" width="30" height="18" rx="2" class="raw"/>
+<rect x="838" y="402" width="30" height="18" rx="2" class="raw"/>
+<rect x="871" y="402" width="30" height="18" rx="2" class="raw"/>
 <text x="644" y="438" class="end small mut">5</text>
-<rect x="652" y="424" width="30" height="18" rx="2" class="raw"/>
-<rect x="685" y="424" width="30" height="18" rx="2" class="raw"/>
-<rect x="718" y="424" width="30" height="18" rx="2" class="raw"/>
-<rect x="751" y="424" width="30" height="18" rx="2" class="raw"/>
-<rect x="784" y="424" width="30" height="18" rx="2" class="raw"/>
-<rect x="817" y="424" width="30" height="18" rx="2" class="raw"/>
-<rect x="850" y="424" width="30" height="18" rx="2" class="raw"/>
-<rect x="883" y="424" width="30" height="18" rx="2" class="raw"/>
-<text x="652" y="480" class="mut">Memory holds the packed rows, a</text>
-<text x="652" y="500" class="mut">row number per row, and the rows</text>
-<text x="652" y="520" class="mut">that are read right now.</text>
+<rect x="652" y="424" width="84" height="18" rx="4" class="raw"/>
+<text x="694" y="438" class="mid small">1996-01-30</text>
+<rect x="739" y="424" width="30" height="18" rx="2" class="raw"/>
+<rect x="772" y="424" width="30" height="18" rx="2" class="raw"/>
+<rect x="805" y="424" width="30" height="18" rx="2" class="raw"/>
+<rect x="838" y="424" width="30" height="18" rx="2" class="raw"/>
+<rect x="871" y="424" width="30" height="18" rx="2" class="raw"/>
+<text x="652" y="480" class="mut">Memory holds the packed rows that</text>
+<text x="652" y="500" class="mut">are not sorted yet, and the rows of a</text>
+<text x="652" y="520" class="mut">few ranges. A range is freed when its</text>
+<text x="652" y="540" class="mut">rows are done.</text>
 </svg>

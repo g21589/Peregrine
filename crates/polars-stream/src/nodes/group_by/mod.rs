@@ -44,6 +44,7 @@ use crate::graph::PortState;
 use crate::hash_shuffle::batches::{
     BatchFrame, BuildPartition, LoadedFrame, build_from_batches, make_batches,
 };
+use crate::hash_shuffle::frame_with_keys::StoredFrameTables;
 use crate::hash_shuffle::split::NullRows;
 use crate::hash_shuffle::store::StoredPartition;
 use crate::metrics::{Metric, MetricUnit, NodeMetricsRegistry, kind};
@@ -393,8 +394,9 @@ impl GroupByNode {
     ) -> PolarsResult<Vec<StoredPartition>> {
         let spill_ctx =
             MostRecentSpillContext::new("group-by-partition".into(), state.task_metrics.clone());
+        let tables = StoredFrameTables::of_inputs(self.num_inputs);
         let mut stored: Vec<StoredPartition> = (0..partitioner.num_partitions())
-            .map(|p| StoredPartition::new(p, self.num_inputs, spill_ctx.clone()))
+            .map(|p| StoredPartition::new(p, tables.clone(), spill_ctx.clone()))
             .collect();
         build_from_batches(
             batches,

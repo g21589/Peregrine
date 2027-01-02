@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use polars_ooc::{MostRecentSpillContext, ParameterFreeSpillContext};
 
 use super::batches::LoadedFrame;
-use super::frame_with_keys::{FrameWithKeysBuilder, SpillFrameWithKeys};
+use super::frame_with_keys::{FrameWithKeysBuilder, SpillFrameWithKeys, StoredFrameTables};
 use super::split::rows_or_all;
 
 /// The frames of one partition, per input.
@@ -13,17 +14,25 @@ pub struct StoredPartition {
     /// The rows and estimated bytes of the frames added for each input.
     rows_per_input: Vec<u64>,
     bytes_per_input: Vec<u64>,
+    /// Shared with the other partitions.
+    tables_per_input: Arc<[StoredFrameTables]>,
     /// Keeps the frames registered, so they stay spillable while the partition exists.
     spill_ctx: MostRecentSpillContext,
 }
 
 impl StoredPartition {
-    pub fn new(index: usize, num_inputs: usize, spill_ctx: MostRecentSpillContext) -> Self {
+    pub fn new(
+        index: usize,
+        tables_per_input: Arc<[StoredFrameTables]>,
+        spill_ctx: MostRecentSpillContext,
+    ) -> Self {
+        let num_inputs = tables_per_input.len();
         Self {
             index,
             frames_per_input: (0..num_inputs).map(|_| VecDeque::new()).collect(),
             rows_per_input: vec![0; num_inputs],
             bytes_per_input: vec![0; num_inputs],
+            tables_per_input,
             spill_ctx,
         }
     }
@@ -84,7 +93,10 @@ impl StoredPartition {
                 }
             }
 
-            let frame = SpillFrameWithKeys::new_compressed(builder.freeze_reset());
+            let frame = SpillFrameWithKeys::new_compressed(
+                builder.freeze_reset(),
+                &self.tables_per_input[input],
+            );
             self.spill_ctx.register_no_spill_check(&frame);
             self.push(input, frame);
         }

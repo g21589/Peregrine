@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use polars_arrow::bitmap::MutableBitmap;
 use polars_async::executor::{JoinHandle, TaskPriority, TaskScope};
 use polars_async::parallel::for_each_parallel;
@@ -21,7 +23,7 @@ use super::tuning::{InputStats, budget};
 use crate::execute::StreamingExecutionState;
 use crate::expression::StreamExpr;
 use crate::hash_shuffle::frame_with_keys::{
-    FrameWithKeys, FrameWithKeysBuilder, SpillFrameWithKeys,
+    FrameWithKeys, FrameWithKeysBuilder, SpillFrameWithKeys, StoredFrameTables,
 };
 use crate::hash_shuffle::split::rows_or_all;
 use crate::morsel::{Morsel, get_ideal_morsel_size};
@@ -111,6 +113,8 @@ struct LocalSink {
     all_row_idxs: Vec<IdxSize>,
     // Each frame with the input it came from.
     cold_frames: Vec<(usize, SpillFrameWithKeys)>,
+    // For those that are compressed, shared with the other pipelines.
+    cold_tables_per_input: Arc<[StoredFrameTables]>,
     // The estimated bytes of `cold_frames`.
     cold_bytes: u64,
     // In creation order.
@@ -123,7 +127,11 @@ struct LocalSink {
 }
 
 impl LocalSink {
-    fn new(params: &GroupByParams, hot_table_size: usize) -> Self {
+    fn new(
+        params: &GroupByParams,
+        hot_table_size: usize,
+        cold_tables_per_input: Arc<[StoredFrameTables]>,
+    ) -> Self {
         let num_inputs = params.reductions_per_input.len();
         Self {
             hot_grouper_per_input: (0..num_inputs).map(|_| None).collect(),
@@ -138,6 +146,7 @@ impl LocalSink {
             cold_row_builders: (0..num_inputs).map(|_| None).collect(),
             all_row_idxs: Vec::new(),
             cold_frames: Vec::new(),
+            cold_tables_per_input,
             cold_bytes: 0,
             pre_aggs: Vec::new(),
             pre_agg_work: 0,
@@ -352,18 +361,18 @@ impl LocalSink {
             frame
         };
 
-        let frame = self.new_cold_frame(frame);
+        let frame = self.new_cold_frame(input_idx, frame);
         spill_ctx.register(&frame).await;
         self.cold_frames.push((input_idx, frame));
     }
 
     /// Counts these cold rows, and compresses them if there are many.
-    fn new_cold_frame(&mut self, frame: FrameWithKeys) -> SpillFrameWithKeys {
+    fn new_cold_frame(&mut self, input_idx: usize, frame: FrameWithKeys) -> SpillFrameWithKeys {
         self.cold_bytes += frame.estimated_size() as u64;
         if self.cold_bytes < MIN_COMPRESSED_COLD_BYTES {
             SpillFrameWithKeys::new_unregistered(frame)
         } else {
-            SpillFrameWithKeys::new_compressed(frame)
+            SpillFrameWithKeys::new_compressed(frame, &self.cold_tables_per_input[input_idx])
         }
     }
 
@@ -492,6 +501,7 @@ pub struct SinkState {
     max_hot_table_size: usize,
     // Per pipeline, created when it first receives a non-empty morsel.
     locals: Vec<Option<LocalSink>>,
+    cold_tables_per_input: Arc<[StoredFrameTables]>,
 }
 
 impl SinkState {
@@ -503,6 +513,7 @@ impl SinkState {
         num_pipelines: usize,
     ) -> Self {
         Self {
+            cold_tables_per_input: StoredFrameTables::of_inputs(key_selectors_per_input.len()),
             key_selectors_per_input,
             random_state,
             hot_table_size,
@@ -527,6 +538,7 @@ impl SinkState {
         for (mut recv, opt_local) in receivers.into_iter().zip(&mut self.locals) {
             let key_selectors_per_input = &self.key_selectors_per_input;
             let random_state = &self.random_state;
+            let cold_tables = &self.cold_tables_per_input;
             let hot_table_size = self.hot_table_size;
             let max_hot_table_size = self.max_hot_table_size;
             join_handles.push(scope.spawn_task(TaskPriority::High, async move {
@@ -550,8 +562,9 @@ impl SinkState {
                     if morsel.height() == 0 {
                         continue;
                     }
-                    let local =
-                        opt_local.get_or_insert_with(|| LocalSink::new(params, hot_table_size));
+                    let local = opt_local.get_or_insert_with(|| {
+                        LocalSink::new(params, hot_table_size, cold_tables.clone())
+                    });
                     let cold_only = local.growing_states_per_input[input_idx].cold_only;
                     if !cold_only && local.hot_grouper_per_input[input_idx].is_none() {
                         local.hot_grouper_per_input[input_idx] = Some(new_hash_hot_grouper(

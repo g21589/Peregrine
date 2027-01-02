@@ -1,10 +1,10 @@
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use polars_arrow::array::builder::ShareStrategy;
 use polars_arrow::array::{
     Array, BinaryViewArray, BooleanArray, ListArray, PrimitiveArray, StructArray, Utf8ViewArray,
 };
-use polars_arrow::bitmap::Bitmap;
 use polars_arrow::datatypes::ArrowDataType;
 use polars_arrow::offset::OffsetsBuffer;
 use polars_arrow::types::NativeType;
@@ -16,11 +16,8 @@ use polars_io::ipc::{IpcCompression, IpcStreamReader, IpcStreamWriter};
 use polars_io::{SerReader, SerWriter};
 use polars_utils::compression::ZstdLevel;
 
-use crate::codec::{
-    CompressedBinary, CompressedPrimitive, SharedSymbols, compact, slice_validity, take_bits,
-    take_validity, validity_size,
-};
-pub use crate::codec::{RowRef, RowRun, Rows};
+use crate::codec::{CompressedBinary, CompressedBits, CompressedPrimitive, SharedTokens};
+pub use crate::codec::{RowRange, RowRef, RowRun, Rows, Split};
 
 /// A [`DataFrame`] that is packed into less memory.
 ///
@@ -32,18 +29,24 @@ pub struct CompressedFrame {
     size: usize,
 }
 
-/// What similar frames have in common when they are compressed.
+/// What frames with the same columns and similar values have in common when they are compressed.
+///
+/// To find it for every frame would take longer than to compress most of them.
 #[derive(Default)]
 pub struct SharedTables {
-    columns: Vec<SharedSymbols>,
+    columns: OnceLock<Vec<SharedColumn>>,
 }
 
-impl SharedTables {
-    pub fn new(num_columns: usize) -> Self {
-        let mut columns = Vec::new();
-        columns.resize_with(num_columns, Default::default);
-        Self { columns }
-    }
+#[derive(Default)]
+struct SharedColumn {
+    tokens: SharedTokens,
+    /// For the fields of structs.
+    fields: OnceLock<Vec<SharedColumn>>,
+}
+
+/// Returns a default value for each of `len` columns.
+fn defaults<T: Default>(len: usize) -> Vec<T> {
+    std::iter::repeat_with(T::default).take(len).collect()
 }
 
 struct CompressedColumn {
@@ -55,20 +58,19 @@ struct CompressedColumn {
 
 enum Values {
     Primitive(CompressedPrimitive),
-    /// The upper and lower halves of 128-bit integers.
+    /// The upper and lower halves of 128-bit integers, see [`split_wide`].
     Wide(CompressedPrimitive, CompressedPrimitive),
-    Boolean(Bitmap, Option<Bitmap>),
+    Boolean(CompressedBits, Option<CompressedBits>),
     Binary(CompressedBinary),
     /// The offsets of the lists, and the values of all of them. Only the whole column can be read.
     List {
         offsets: CompressedPrimitive,
-        validity: Option<Bitmap>,
+        validity: Option<CompressedBits>,
         values: Box<Values>,
     },
     /// The fields. Only the whole column can be read.
     Struct {
-        len: usize,
-        validity: Option<Bitmap>,
+        validity: Option<CompressedBits>,
         fields: Vec<Values>,
     },
     /// For types that have no format of their own. Only the whole column can be read.
@@ -107,23 +109,25 @@ impl CompressedFrame {
         Self::compress(df, false, &SharedTables::default())
     }
 
-    /// As [`new`](Self::new), for one of many frames with the same columns and similar values. This
-    /// is faster for small ones.
+    /// As [`new`](Self::new), for one of many frames with the same columns. This is faster.
     pub fn new_similar(df: &DataFrame, tables: &SharedTables) -> Self {
         Self::compress(df, false, tables)
     }
 
     /// Unlike a frame from [`new`](Self::new), this one can be used in [`CompressedChunks`].
-    /// Columns of nested types are not compressed.
-    pub fn new_indexable(df: &DataFrame) -> Self {
-        Self::compress(df, true, &SharedTables::default())
+    /// Columns of nested types are not compressed. The tables are for all frames with the same
+    /// columns, as for [`new_similar`](Self::new_similar).
+    pub fn new_indexable(df: &DataFrame, tables: &SharedTables) -> Self {
+        Self::compress(df, true, tables)
     }
 
     fn compress(df: &DataFrame, indexable: bool, tables: &SharedTables) -> Self {
-        let columns = df.columns().iter().enumerate().map(|(i, column)| {
-            let own = SharedSymbols::default();
-            let symbols = tables.columns.get(i).unwrap_or(&own);
-            CompressedColumn::new(column, indexable, symbols)
+        let shared = tables.columns.get_or_init(|| defaults(df.width()));
+        let columns = df.columns().iter().enumerate();
+        let columns = columns.map(|(i, c)| match shared.get(i) {
+            Some(shared) => CompressedColumn::new(c, indexable, shared),
+            // The first frame had fewer columns.
+            None => CompressedColumn::new(c, indexable, &SharedColumn::default()),
         });
         let columns: Vec<_> = columns.collect();
         Self {
@@ -203,6 +207,58 @@ impl CompressedFrame {
         })
     }
 
+    /// The number of bytes that a column takes up.
+    pub fn size_of_column(&self, i: usize) -> usize {
+        self.columns[i].values.size()
+    }
+
+    /// Whether [`split`](Self::split) supports a column.
+    pub fn can_split(&self, i: usize) -> bool {
+        match self.columns[i].values {
+            Values::Primitive(_) | Values::Wide(..) | Values::Boolean(..) | Values::Binary(_) => {
+                true
+            },
+            Values::List { .. } | Values::Struct { .. } | Values::Ipc(_) | Values::Raw(_) => false,
+        }
+    }
+
+    /// Divides the rows of some columns. This is faster than to compress the rows again. Panics if it
+    /// does not support one of the columns, or if a row is out of bounds.
+    pub fn split(&self, columns: &[usize], split: Split) -> Vec<Self> {
+        let heights = split.parts().map(|rows| rows.len());
+        let mut frames: Vec<_> = heights
+            .map(|height| Self {
+                height,
+                columns: Vec::with_capacity(columns.len()),
+                size: 0,
+            })
+            .collect();
+        for i in columns {
+            let column = &self.columns[*i];
+            for (frame, values) in frames.iter_mut().zip(column.split(split)) {
+                frame.size += values.size();
+                frame.columns.push(CompressedColumn {
+                    name: column.name.clone(),
+                    dtype: column.dtype.clone(),
+                    sorted: IsSorted::Not,
+                    values,
+                });
+            }
+        }
+        frames
+    }
+
+    /// Keeps only the columns at these positions, which go up.
+    pub fn select(&mut self, columns: &[usize]) {
+        let mut i = 0;
+        let mut columns = columns.iter().copied().peekable();
+        self.columns.retain(|_| {
+            i += 1;
+            columns.next_if_eq(&(i - 1)).is_some()
+        });
+        self.size = self.columns.iter().map(|column| column.values.size()).sum();
+    }
+
     /// Reads rows of the first column from frames with the same columns, which have to be
     /// [indexable](Self::is_indexable).
     ///
@@ -254,6 +310,21 @@ impl CompressedChunks {
 
     pub fn chunks(&self) -> &[CompressedFrame] {
         &self.chunks
+    }
+
+    /// The position of a column in the chunks.
+    pub fn position(&self, name: &str) -> Option<usize> {
+        let mut columns = self.chunks[0].columns.iter();
+        columns.position(|column| column.name == name)
+    }
+
+    /// The name of a column. Panics if there are not so many.
+    pub fn name(&self, i: usize) -> &PlSmallStr {
+        &self.chunks[0].columns[i].name
+    }
+
+    pub fn chunks_mut(&mut self) -> &mut [CompressedFrame] {
+        &mut self.chunks
     }
 
     pub fn into_chunks(self) -> Vec<CompressedFrame> {
@@ -316,18 +387,45 @@ impl CompressedChunks {
                 end: in_chunk.len() as u32,
             });
         }
-        AscendingRows {
-            rows: in_chunk,
-            runs,
+        AscendingRows::new(in_chunk, runs)
+    }
+
+    /// For rows that follow each other in their chunks, with the numbers that they have there. Panics
+    /// if they are out of bounds.
+    pub fn ranges(&self, ranges: Vec<RowRange>) -> AscendingRows {
+        let mut height = 0;
+        for RowRange { chunk, start, end } in &ranges {
+            assert!(start <= end && *end as usize <= self.chunks[*chunk as usize].height);
+            height += (end - start) as usize;
         }
+        AscendingRows::Ranges(ranges, height)
+    }
+
+    /// For rows with the numbers that they have in their chunks. Those of each run should go up.
+    /// Panics if they are out of bounds.
+    pub fn runs(&self, rows: Vec<u32>, runs: Vec<RowRun>) -> AscendingRows {
+        let mut start = 0;
+        for RowRun { chunk, end } in &runs {
+            let height = self.chunks[*chunk as usize].height;
+            let max = rows[start..*end as usize].iter().max();
+            assert!(max.is_none_or(|row| (*row as usize) < height));
+            start = *end as usize;
+        }
+        assert_eq!(start, rows.len());
+        AscendingRows::new(rows, runs)
     }
 
     /// Reads a column of rows that were found in these chunks. This is faster than
     /// [`take`](Self::take), as the values are read in the order in which they are stored. Panics if
     /// the column does not exist.
     pub fn take_ascending(&self, rows: &AscendingRows, name: &PlSmallStr) -> Column {
-        // SAFETY: `find_ascending` checks the bounds.
-        unsafe { self.take_column(Rows::Runs(&rows.rows, &rows.runs), name) }
+        let rows = match rows {
+            AscendingRows::Runs(rows, runs) => Rows::Runs(rows, runs),
+            AscendingRows::Ranges(ranges, height) => Rows::Ranges(ranges, *height),
+            AscendingRows::Single(rows) => Rows::Single(rows),
+        };
+        // SAFETY: the functions that return these rows check the bounds.
+        unsafe { self.take_column(rows, name) }
     }
 
     /// # Safety
@@ -340,11 +438,32 @@ impl CompressedChunks {
     }
 }
 
-/// Where rows of [`CompressedChunks`] are, in the order of the chunks.
-pub struct AscendingRows {
+/// Where rows of [`CompressedChunks`] are, in the order of the chunks. Only for these chunks.
+pub enum AscendingRows {
     /// The numbers of the rows in their chunks.
-    rows: Vec<u32>,
-    runs: Vec<RowRun>,
+    Runs(Vec<u32>, Vec<RowRun>),
+    /// The same for rows that follow each other, and the number of all of them.
+    Ranges(Vec<RowRange>, usize),
+    /// Rows of which few are in the same chunk.
+    Single(Vec<RowRef>),
+}
+
+impl AscendingRows {
+    fn new(rows: Vec<u32>, runs: Vec<RowRun>) -> Self {
+        /// With fewer rows, much of the time goes into waiting for the first ones of the next chunk,
+        /// which are loaded into the cache early if they are on their own.
+        const MIN_ROWS_PER_RUN: usize = 512;
+
+        if rows.len() >= MIN_ROWS_PER_RUN * runs.len() {
+            return Self::Runs(rows, runs);
+        }
+        let mut places = Vec::with_capacity(rows.len());
+        for RowRun { chunk, end } in runs {
+            let rows = rows[places.len()..end as usize].iter();
+            places.extend(rows.map(|row| RowRef { chunk, row: *row }));
+        }
+        Self::Single(places)
+    }
 }
 
 /// All chunks of a column have the same type, and so the same kind of values.
@@ -360,22 +479,26 @@ macro_rules! unwrap_chunks {
     };
 }
 
-fn join_halves(
-    high: &PrimitiveArray<i64>,
-    low: &PrimitiveArray<u64>,
-) -> impl Iterator<Item = i128> {
-    let halves = high.values().iter().zip(low.values().iter());
-    halves.map(|(high, low)| ((*high as i128) << 64) | *low as i128)
+/// The halves of a 128-bit integer. The lower one is signed, and the upper one is that of the
+/// difference. So both are close to zero if the integer is, above it or below.
+fn split_wide(value: i128) -> (i64, i64) {
+    let low = value as i64;
+    ((value.wrapping_sub(low as i128) >> 64) as i64, low)
+}
+
+fn join_wide(high: i64, low: i64) -> i128 {
+    ((high as i128) << 64).wrapping_add(low as i128)
 }
 
 /// The array of 128-bit integers with these halves.
 fn wide_array(
     physical: &DataType,
     high: PrimitiveArray<i64>,
-    low: PrimitiveArray<u64>,
+    low: PrimitiveArray<i64>,
 ) -> Box<dyn Array> {
     let arrow_dtype = physical.to_arrow(CompatLevel::newest());
-    let values = join_halves(&high, &low);
+    let halves = high.values().iter().zip(low.values().iter());
+    let values = halves.map(|(high, low)| join_wide(*high, *low));
     let validity = high.validity().cloned();
     if matches!(physical, DataType::UInt128) {
         let values: Vec<u128> = values.map(|v| v as u128).collect();
@@ -396,12 +519,12 @@ unsafe fn binary_array(physical: &DataType, array: BinaryViewArray) -> Box<dyn A
 }
 
 impl CompressedColumn {
-    fn new(column: &Column, indexable: bool, symbols: &SharedSymbols) -> Self {
+    fn new(column: &Column, indexable: bool, shared: &SharedColumn) -> Self {
         Self {
             name: column.name().clone(),
             dtype: column.dtype().clone(),
             sorted: column.is_sorted_flag(),
-            values: Values::new(column, indexable, symbols),
+            values: Values::new(column, indexable, shared),
         }
     }
 
@@ -430,6 +553,36 @@ impl CompressedColumn {
         column
     }
 
+    fn split(&self, split: Split) -> Vec<Values> {
+        match &self.values {
+            Values::Primitive(values) => {
+                let physical = self.dtype.to_physical();
+                let values = with_packable!(physical, unreachable!(), |$T| {
+                    values.split::<$T>(split)
+                });
+                values.into_iter().map(Values::Primitive).collect()
+            },
+            Values::Wide(high, low) => {
+                let (high, low) = (high.split::<i64>(split), low.split::<i64>(split));
+                let halves = high.into_iter().zip(low);
+                halves.map(|(high, low)| Values::Wide(high, low)).collect()
+            },
+            Values::Boolean(values, validity) => {
+                let validity = CompressedBits::split_validity(validity.as_ref(), split);
+                let values = values.split(split).into_iter().zip(validity);
+                values
+                    .map(|(values, validity)| Values::Boolean(values, validity))
+                    .collect()
+            },
+            Values::Binary(values) => values
+                .split(split)
+                .into_iter()
+                .map(Values::Binary)
+                .collect(),
+            _ => panic!("cannot divide a column that is not compressed"),
+        }
+    }
+
     /// # Safety
     /// The rows must be in-bounds.
     unsafe fn take(chunks: &[&Self], rows: Rows) -> Column {
@@ -441,6 +594,7 @@ impl CompressedColumn {
                 return match rows {
                     Rows::Single(rows) => take_raw(chunks, rows),
                     Rows::Runs(rows, runs) => unsafe { take_raw_runs(chunks, rows, runs) },
+                    Rows::Ranges(ranges, height) => take_raw_ranges(chunks, ranges, height),
                 }
                 .into();
             },
@@ -457,21 +611,17 @@ impl CompressedColumn {
             Values::Wide(..) => {
                 let high = unwrap_chunks!(chunks, Values::Wide(high, _) => high);
                 let low = unwrap_chunks!(chunks, Values::Wide(_, low) => low);
-                let [int, uint] = [DataType::Int64, DataType::UInt64]
-                    .map(|dtype| dtype.to_arrow(CompatLevel::newest()));
-                unsafe {
-                    wide_array(
-                        &physical,
-                        CompressedPrimitive::take(high, rows, int),
-                        CompressedPrimitive::take(low, rows, uint),
-                    )
-                }
+                let take = |chunks: &[&CompressedPrimitive]| unsafe {
+                    CompressedPrimitive::take(chunks, rows, ArrowDataType::Int64)
+                };
+                wide_array(&physical, take(high), take(low))
             },
             Values::Boolean(..) => {
                 let values = unwrap_chunks!(chunks, Values::Boolean(values, _) => Some(values));
-                let values = unsafe { take_bits(values, rows) };
+                let values = unsafe { CompressedBits::take(values, rows) };
                 let chunks = unwrap_chunks!(chunks, Values::Boolean(_, validity) => validity);
-                let validity = unsafe { take_validity(chunks, rows, |v| v.as_ref()) };
+                let validity =
+                    unsafe { CompressedBits::take_validity(chunks, rows, |v| v.as_ref()) };
                 let dtype = physical.to_arrow(CompatLevel::newest());
                 BooleanArray::new(dtype, values, validity).boxed()
             },
@@ -483,6 +633,16 @@ impl CompressedColumn {
         // SAFETY: the array has the physical type of the column.
         unsafe { this.to_column(array) }
     }
+}
+
+fn take_raw_ranges(chunks: &[&Series], ranges: &[RowRange], height: usize) -> Series {
+    let mut builder = SeriesBuilder::new(chunks[0].dtype().clone());
+    builder.reserve(height);
+    for range in ranges {
+        let (chunk, rows) = (chunks[range.chunk as usize], range.rows());
+        builder.subslice_extend(chunk, rows.start, rows.len(), ShareStrategy::Always);
+    }
+    builder.freeze(chunks[0].name().clone())
 }
 
 /// # Safety
@@ -555,7 +715,7 @@ fn has_ipc_format(dtype: &ArrowDataType) -> bool {
 }
 
 impl Values {
-    fn new(column: &Column, indexable: bool, symbols: &SharedSymbols) -> Self {
+    fn new(column: &Column, indexable: bool, shared: &SharedColumn) -> Self {
         let series = column.as_materialized_series().rechunk();
         let physical = series.to_physical_repr();
         let array = physical.chunks()[0].as_ref();
@@ -563,7 +723,7 @@ impl Values {
             && (!indexable || !series.dtype().is_nested())
             && has_format(physical.dtype());
         if has_format {
-            Self::from_array(array, physical.dtype(), symbols)
+            Self::from_array(array, physical.dtype(), shared)
         } else if indexable || !has_ipc_format(array.dtype()) || series.dtype().contains_objects() {
             Self::Raw(series)
         } else {
@@ -571,9 +731,8 @@ impl Values {
         }
     }
 
-    /// The array must have this type, which must have a format of its own. `symbols` are for the
-    /// values of strings, or of lists of them.
-    fn from_array(array: &dyn Array, physical: &DataType, symbols: &SharedSymbols) -> Self {
+    /// The array must have this type, which must have a format of its own.
+    fn from_array(array: &dyn Array, physical: &DataType, shared: &SharedColumn) -> Self {
         match physical {
             DataType::List(inner) => {
                 let array: &ListArray<i64> = array.as_any().downcast_ref().unwrap();
@@ -582,40 +741,39 @@ impl Values {
                 let offsets = PrimitiveArray::from_vec(offsets.collect::<Vec<i64>>());
                 let len = array.offsets().range() as usize;
                 let values = array.values().sliced(first as usize, len);
-                let validity = array.validity().filter(|v| v.unset_bits() > 0);
                 return Self::List {
                     offsets: CompressedPrimitive::new(&offsets),
-                    validity: validity.map(compact),
-                    values: Box::new(Self::from_array(values.as_ref(), inner, symbols)),
+                    validity: CompressedBits::of_validity(array.validity()),
+                    values: Box::new(Self::from_array(values.as_ref(), inner, shared)),
                 };
             },
             DataType::Struct(fields) => {
                 let array: &StructArray = array.as_any().downcast_ref().unwrap();
-                let validity = array.validity().filter(|v| v.unset_bits() > 0);
-                let arrays = array.values().iter().zip(fields);
+                let shared = shared.fields.get_or_init(|| defaults(fields.len()));
+                let arrays = array.values().iter().zip(fields).zip(shared);
                 return Self::Struct {
-                    len: array.len(),
-                    validity: validity.map(compact),
+                    validity: CompressedBits::of_validity(array.validity()),
                     fields: arrays
-                        .map(|(array, field)| {
-                            let symbols = SharedSymbols::default();
-                            Self::from_array(array.as_ref(), field.dtype(), &symbols)
+                        .map(|((array, field), shared)| {
+                            Self::from_array(array.as_ref(), field.dtype(), shared)
                         })
                         .collect(),
                 };
             },
             DataType::String => {
                 let array: &Utf8ViewArray = array.as_any().downcast_ref().unwrap();
-                return Self::Binary(CompressedBinary::new(&array.to_binview(), symbols));
+                return Self::Binary(CompressedBinary::new(&array.to_binview(), &shared.tokens));
             },
             DataType::Binary => {
                 let array: &BinaryViewArray = array.as_any().downcast_ref().unwrap();
-                return Self::Binary(CompressedBinary::new(array, symbols));
+                return Self::Binary(CompressedBinary::new(array, &shared.tokens));
             },
             DataType::Boolean => {
                 let array: &BooleanArray = array.as_any().downcast_ref().unwrap();
-                let validity = array.validity().filter(|v| v.unset_bits() > 0);
-                return Self::Boolean(compact(array.values()), validity.map(compact));
+                return Self::Boolean(
+                    CompressedBits::new(array.values()),
+                    CompressedBits::of_validity(array.validity()),
+                );
             },
             DataType::Int128 => {
                 let array: &PrimitiveArray<i128> = array.as_any().downcast_ref().unwrap();
@@ -643,20 +801,13 @@ impl Values {
             }),
             Self::Wide(high, low) => wide_array(
                 physical,
-                high.decompress(
-                    DataType::Int64.to_arrow(CompatLevel::newest()),
-                    rows.clone(),
-                ),
-                low.decompress(DataType::UInt64.to_arrow(CompatLevel::newest()), rows),
+                high.decompress(ArrowDataType::Int64, rows.clone()),
+                low.decompress(ArrowDataType::Int64, rows),
             ),
             Self::Boolean(values, validity) => {
-                let values = values.clone().sliced(rows.start, rows.len());
-                BooleanArray::new(
-                    arrow_dtype(),
-                    values,
-                    slice_validity(validity.as_ref(), rows),
-                )
-                .boxed()
+                let values = values.decompress(rows.clone());
+                let validity = CompressedBits::slice_validity(validity.as_ref(), rows);
+                BooleanArray::new(arrow_dtype(), values, validity).boxed()
             },
             // SAFETY: the values are those of an array of this type.
             Self::Binary(values) => unsafe { binary_array(physical, values.decompress(rows)) },
@@ -676,12 +827,10 @@ impl Values {
                 let offsets: Vec<i64> = offsets.iter().map(|offset| offset - first).collect();
                 let offsets = OffsetsBuffer::try_from(offsets).unwrap();
                 let values = values.decompress(inner, first as usize..last as usize);
-                let validity = slice_validity(validity.as_ref(), rows);
+                let validity = CompressedBits::slice_validity(validity.as_ref(), rows);
                 ListArray::<i64>::new(arrow_dtype(), offsets, values, validity).boxed()
             },
-            Self::Struct {
-                validity, fields, ..
-            } => {
+            Self::Struct { validity, fields } => {
                 let DataType::Struct(dtypes) = physical else {
                     unreachable!()
                 };
@@ -689,7 +838,7 @@ impl Values {
                 let arrays =
                     arrays.map(|(values, field)| values.decompress(field.dtype(), rows.clone()));
                 let arrays = arrays.collect();
-                let validity = slice_validity(validity.as_ref(), rows.clone());
+                let validity = CompressedBits::slice_validity(validity.as_ref(), rows.clone());
                 StructArray::new(arrow_dtype(), rows.len(), arrays, validity).boxed()
             },
         }
@@ -697,11 +846,8 @@ impl Values {
 
     fn wide<T: NativeType>(array: &PrimitiveArray<T>, to_int: impl Fn(T) -> i128) -> Self {
         let validity = array.validity().cloned();
-        let high: Vec<i64> = array
-            .values_iter()
-            .map(|v| (to_int(*v) >> 64) as i64)
-            .collect();
-        let low: Vec<u64> = array.values_iter().map(|v| to_int(*v) as u64).collect();
+        let halves = array.values_iter().map(|value| split_wide(to_int(*value)));
+        let (high, low): (Vec<i64>, Vec<i64>) = halves.unzip();
         let high = PrimitiveArray::from_vec(high).with_validity(validity.clone());
         let low = PrimitiveArray::from_vec(low).with_validity(validity);
         Self::Wide(
@@ -716,17 +862,20 @@ impl Values {
             Self::Primitive(values) => values.size(),
             Self::Wide(high, low) => high.size() + low.size(),
             Self::Boolean(values, validity) => {
-                validity_size(Some(values)) + validity_size(validity.as_ref())
+                values.size() + CompressedBits::size_of_validity(validity.as_ref())
             },
             Self::Binary(values) => values.size(),
             Self::List {
                 offsets,
                 validity,
                 values,
-            } => offsets.size() + validity_size(validity.as_ref()) + values.size(),
-            Self::Struct {
-                validity, fields, ..
-            } => validity_size(validity.as_ref()) + fields.iter().map(Self::size).sum::<usize>(),
+            } => {
+                offsets.size() + CompressedBits::size_of_validity(validity.as_ref()) + values.size()
+            },
+            Self::Struct { validity, fields } => {
+                CompressedBits::size_of_validity(validity.as_ref())
+                    + fields.iter().map(Self::size).sum::<usize>()
+            },
             Self::Ipc(ipc) => ipc.len(),
         }
     }
@@ -742,7 +891,7 @@ impl Values {
                 },
                 DataType::List(inner),
             ) => {
-                let len_of_values = offsets.last() as usize;
+                let len_of_values = offsets.last::<i64>() as usize;
                 len * size_of::<i64>() + values.decompressed_size(inner, len_of_values)
             },
             (Self::Struct { fields, .. }, DataType::Struct(dtypes)) => {
@@ -819,7 +968,7 @@ mod tests {
         assert!(compressed.size() * 4 < df.estimated_size(false));
         assert!(compressed.decompress().equals_missing(&df));
         assert_eq!(compressed.decompress().schema(), df.schema());
-        let compressed = CompressedFrame::new_indexable(&df);
+        let compressed = CompressedFrame::new_indexable(&df, &SharedTables::default());
         assert!(compressed.decompress().equals_missing(&df));
 
         for (i, column) in df.columns().iter().enumerate() {
@@ -857,10 +1006,14 @@ mod tests {
     #[test]
     fn test_take() {
         let df = some_df();
+        let tables = SharedTables::default();
         let mut chunks = Vec::new();
         let mut start = 0;
         for len in [0, 1, 7000, 0, 0, 12_000, 999, 0] {
-            chunks.push(CompressedFrame::new_indexable(&df.slice((start, len))));
+            chunks.push(CompressedFrame::new_indexable(
+                &df.slice((start, len)),
+                &tables,
+            ));
             start += len;
         }
         let chunks = CompressedChunks::new(chunks);

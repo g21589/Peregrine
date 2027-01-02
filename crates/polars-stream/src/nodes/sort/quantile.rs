@@ -502,7 +502,8 @@ impl InputBlocks {
         if let Some(buckets) = buckets.get() {
             count(values, buckets, &mut self.heights);
         }
-        self.blocks.push(CompressedFrame::new_indexable(df));
+        self.blocks
+            .push(CompressedFrame::new_indexable(df, &SharedTables::default()));
     }
 
     fn append(mut self, mut other: Self) -> Self {

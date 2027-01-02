@@ -17,7 +17,7 @@ use super::{EquiJoinParams, JoinPartition, select_keys_with_columns, select_payl
 use crate::hash_shuffle::batches::{
     BuildPartition, build_from_batches, make_batches, make_ordered_batches,
 };
-use crate::hash_shuffle::frame_with_keys::{FrameWithKeys, SpillFrameWithKeys};
+use crate::hash_shuffle::frame_with_keys::{FrameWithKeys, SpillFrameWithKeys, StoredFrameTables};
 use crate::hash_shuffle::split::{NullRows, rows_or_all, unhashed_validity};
 use crate::hash_shuffle::store::StoredPartition;
 use crate::hash_shuffle::writer::PartitionedWriter;
@@ -290,6 +290,7 @@ impl BuildState {
 
         let spill_ctx =
             MostRecentSpillContext::new("equi-join-partition".into(), state.task_metrics.clone());
+        let tables = StoredFrameTables::of_inputs(2);
         // With `NullRows::Separate` the rows without a hash are stored after the last partition.
         let mut targets: Vec<BuildTarget> = (0..num_partitions + usize::from(null_frames))
             .map(|index| {
@@ -297,7 +298,11 @@ impl BuildState {
                     let schema = payload_schema.clone();
                     BuildTarget::Table(PartitionBuilder::new(index, table, schema, table_size))
                 } else {
-                    BuildTarget::Stored(StoredPartition::new(index, 2, spill_ctx.clone()))
+                    BuildTarget::Stored(StoredPartition::new(
+                        index,
+                        tables.clone(),
+                        spill_ctx.clone(),
+                    ))
                 }
             })
             .collect();
@@ -339,7 +344,8 @@ impl BuildState {
             .into_iter()
             .map(|target| match target {
                 BuildTarget::Table(builder) => {
-                    let stored = StoredPartition::new(builder.index, 2, spill_ctx.clone());
+                    let stored =
+                        StoredPartition::new(builder.index, tables.clone(), spill_ctx.clone());
                     let table = builder.finish();
                     let share = table.payload.height() as f64 / table_rows.max(1) as f64;
                     JoinPartition {
