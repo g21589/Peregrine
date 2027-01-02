@@ -58,7 +58,7 @@ In the median of 797 operations, it takes 97% less memory than a `DataFrame` of 
 than a `LazyFrame`. It is 3.9 times as fast as the former and a little faster than the latter. A query that
 joins many tables is still best written with a `LazyFrame`, which Peregrine has too.
 
-[All results](https://github.com/g21589/Peregrine/blob/0.0.8/docs/benchmarks.md) lists about 800
+[All results](https://github.com/g21589/Peregrine/blob/0.0.9/docs/benchmarks.md) lists about 800
 operations, also those in which Polars is as good or better.
 
 ## Next to Polars
@@ -90,7 +90,7 @@ import polars as pl  # Peregrine, in this program only.
 ## More
 
 - [Documentation](https://github.com/g21589/Peregrine#documentation)
-- [Differences from Polars](https://github.com/g21589/Peregrine/blob/0.0.8/docs/differences.md)
+- [Differences from Polars](https://github.com/g21589/Peregrine/blob/0.0.9/docs/differences.md)
 - [Report a problem](https://github.com/g21589/Peregrine/issues), here and not to Polars
 
 Peregrine is in beta. It is an independent project, not affiliated with or endorsed by the makers of

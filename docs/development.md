@@ -58,7 +58,7 @@ To release a version:
 1. Change it in `py-polars/pyproject.toml`, in a pull request. PyPI does not take a version twice. Its
    page there is [`PYPI.md`](../py-polars/PYPI.md), which cannot be changed afterwards.
 2. Start [Publish](https://github.com/g21589/Peregrine/actions/workflows/publish.yml) on `main` with
-   `release`, or push the tag: `git tag 0.0.8 && git push origin 0.0.8`.
+   `release`, or push the tag: `git tag 0.0.9 && git push origin 0.0.9`.
 
 This builds and tests the wheels, installs them on every version of Python, tags the commit, uploads
 the wheels to PyPI, installs them again from there, and adds them to a
