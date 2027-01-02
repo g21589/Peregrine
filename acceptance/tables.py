@@ -179,9 +179,9 @@ def results(outcomes: dict[str, Outcome]) -> str:
     lines += [
         "",
         f"Of the {len(single)} single operations, {reached} take at least {limit:.0%} less memory "
-        f"than with a DataFrame of Polars, and {slower or 'none'} take longer. {len(lazy)} of them "
-        f"can be written with a LazyFrame. Compared with that, {faster} are faster in Peregrine, "
-        f"{sum(_slower(o, o.lazy_s) for o in lazy)} take longer, and "
+        f"than with a DataFrame of Polars, and {slower or 'none'} take{'s' if slower == 1 else ''} "
+        f"longer. {len(lazy)} of them can be written with a LazyFrame. Compared with that, {faster} "
+        f"are faster in Peregrine, {sum(_slower(o, o.lazy_s) for o in lazy)} take longer, and "
         f"{sum(map(_more_memory, lazy))} take more memory, by more than what counts as noise.",
     ]
     lines += _list(
