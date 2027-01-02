@@ -3165,24 +3165,25 @@ def test_wrapping_cast_of_sorted_column() -> None:
     assert floats.sort().to_list() == [0, 1, 2]
 
 
-@pytest.mark.parametrize("length", [4, 15, 16, 17, 40])
+@pytest.mark.parametrize("length", [7, 16, 40])
 @pytest.mark.parametrize("descending", [False, True])
 def test_sort_long_strings(
     tmp_path: Path, length: int, descending: bool, plmonkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # So that the rows are divided into many ranges, by as many bytes of the keys as fit.
-    plmonkeypatch.setenv("POLARS_IDEAL_MORSEL_SIZE", "100")
-    row = pl.int_range(5000)
+    plmonkeypatch.setenv("PEREG_COMPRESS_MIN_MB", "0")
+    # So many that they are divided into ranges, by as many bytes of the keys as fit.
+    n = 1_200_000
+    row = pl.int_range(n)
     df = pl.select(
-        s=(row * 7919 % 5000).cast(pl.String).str.zfill(4) + "x" * (length - 4),
+        s=(row * 7919 % n).cast(pl.String).str.zfill(7) + "x" * (length - 7),
         row=row,
     )
     path = tmp_path / "strings.parquet"
-    df.write_parquet(path, row_group_size=1000)
+    df.write_parquet(path)
     result = pl.read_parquet(path).sort("s", descending=descending)
     assert is_deferred(result)
-    order = range(4999, -1, -1) if descending else range(5000)
-    assert result["s"].str.head(4).cast(pl.Int64).to_list() == list(order)
+    order = range(n - 1, -1, -1) if descending else range(n)
+    assert result["s"].str.head(7).cast(pl.Int64).to_list() == list(order)
     assert_frame_equal(result, df.sort("s", descending=descending))
 
 
